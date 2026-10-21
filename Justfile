@@ -360,6 +360,13 @@ luajit-mcode benchmark times='10':
     just _luajitc {{benchmark}}
     luajit tools/luajit_mcode.lua working/{{benchmark}}.luajit.bin {{times}}
 
+# LuaJIT's traces for a benchmark, as `-jdump` prints them with `flags` (by default each trace's
+# bytecode, IR and machine code), in working/luajit-dump-<benchmark>.txt.
+luajit-dump benchmark times='10' flags='bim':
+    just _luajitc {{benchmark}}
+    cd working && luajit -jdump={{flags}},luajit-dump-{{benchmark}}.txt ../bench.lua -- {{benchmark}}.luajit.bin {{times}} > /dev/null
+    @echo working/luajit-dump-{{benchmark}}.txt
+
 # Profile a benchmark with IBS (AMD's precise sampling: a sample is the
 # instruction that ran, with no skid), every `period` cycles, built as
 # `jit-disasm` builds with the perf map too, and join the samples on the JIT's
