@@ -519,47 +519,26 @@ pub fn licm() -> Box<dyn Pass> {
     )
 }
 
-/// A store sinks to its readers: a copy before each use of its memory that no other copy
-/// dominates, each replacing its memory where it dominates, if one of them is past its node. A
-/// copy before an exit is the exit's snapshot; on the other paths the store is only where
-/// something reads it, and gone where the slot is stored again first.
-pub fn sink_stores() -> Box<dyn Pass> {
+/// An exit takes a copy of each store whose memory it observes from another node, just before it:
+/// its snapshot of that slot. The copy replaces the store's memory there. A store only exits
+/// observed then has no use left, and is dead.
+pub fn snapshot_stores() -> Box<dyn Pass> {
     Box::new(
         #[coroutine]
         |_: Answer| {
-            let Answer::At(store) = yield Ask::Accept(|op| matches!(op, JitResidual::Store(_))) else { return };
-            let Answer::Inst(view) = yield Ask::Inst(store) else { return };
-            let [(var, memory)] = view.defs[..] else { return };
-            // Its uses are in dominator-tree preorder, so those of the copies dominating one are on the
-            // tree's path to it: a stack, the nearest on top.
-            let Answer::Uses(uses) = yield Ask::Uses(memory) else { return };
-            let (mut copies, mut path, mut moves): (Vec<InstId>, Vec<NodeId>, bool) = (Vec::new(), Vec::new(), false);
-            for used in uses {
-                let Answer::Inst(reader) = yield Ask::Inst(used) else { return };
-                let covered = loop {
-                    let Some(&node) = path.last() else { break false };
-                    let Answer::Dominates(dominates) = yield Ask::Dominates(node, reader.node) else { return };
-                    if dominates {
-                        break true;
-                    }
-                    path.pop();
-                };
-                if !covered {
-                    // Only a copy past its node takes it off a path; one in its node is where it is.
-                    moves |= reader.node != view.node;
-                    copies.push(used);
-                    path.push(reader.node);
+            let Answer::At(exit) = yield Ask::Accept(|op| op.leaves()) else { return };
+            let Answer::Inst(view) = yield Ask::Inst(exit) else { return };
+            for k in 0..view.uses.len() {
+                let memory = view.uses[k];
+                let Answer::At(def) = yield Ask::Def(memory) else { return };
+                let Answer::Inst(store) = yield Ask::Inst(def) else { return };
+                if !matches!(store.op, JitResidual::Store(_)) || store.node == view.node {
+                    continue;
                 }
+                let place = Place::Before(exit);
+                let var = store.defs[0].0;
+                yield Ask::Rewrite(Rewrite::Insert { place, op: store.op, uses: store.uses, defs: vec![var], replaces: vec![memory], offset: store.offset });
             }
-            if !moves {
-                return;
-            }
-            let Answer::Ok = yield Ask::Claim(vec![store]) else { return };
-            for at in copies {
-                let place = Place::Before(at);
-                yield Ask::Rewrite(Rewrite::Insert { place, op: view.op.clone(), uses: view.uses.clone(), defs: vec![var], replaces: vec![memory], offset: view.offset });
-            }
-            yield Ask::Rewrite(Rewrite::Remove(store));
         },
     )
 }
@@ -837,71 +816,58 @@ mod tests {
         ssa.nodes.iter().position(|n| matches!(n.kind, NodeKind::Ebb(ebb) if ebb.block == BlockId(block) && ebb.start == start)).unwrap()
     }
 
+    /// The number of `op`s in a node.
+    fn count(ssa: &Ssa, node: NodeId, op: &str) -> usize {
+        ops_of(ssa, node).iter().filter(|o| *o == op).count()
+    }
+
     #[test]
-    fn store_stored_again_sinks_into_the_exit_only() {
+    fn store_stored_again_goes_into_the_exit_only() {
         // Slot 1 is stored, then the guard, then stored again: only the side exit observes the
-        // first store.
+        // first store, which it takes, so the store is dead.
         let residuals = [exec(Copy::new(&[0, 1])), guard(0), thunk(), exec(Copy::new(&[2, 1])), thunk()];
-        let ssa = fixpoint(build(&[block(0, &residuals)]), &[sink_stores], |ssa| ssa.verify());
+        let ssa = fixpoint(build(&[block(0, &residuals)]), &[snapshot_stores, dead_defs], |ssa| ssa.verify());
         ssa.verify();
-        let stores = |node: NodeId| ops_of(&ssa, node).iter().filter(|op| *op == "store s1").count();
         let (guarded, exit, after) = (segment(&ssa, 0, 0), segment(&ssa, 0, 2), segment(&ssa, 0, 3));
-        assert_eq!((stores(guarded), stores(exit), stores(after)), (0, 1, 1));
+        assert_eq!((count(&ssa, guarded, "store s1"), count(&ssa, exit, "store s1"), count(&ssa, after, "store s1")), (0, 1, 1));
         // The exit's store is its snapshot, before it.
         let exit_ops = ops_of(&ssa, exit);
         assert!(exit_ops.iter().position(|op| op == "store s1") < exit_ops.iter().position(|op| op == "thunk"));
     }
 
     #[test]
-    fn store_sinks_through_a_jump_to_the_guard_after() {
+    fn exit_past_a_jump_takes_the_store() {
         let entry = [exec(Copy::new(&[0, 1])), Residual::Jump(BlockId(1))];
         let next = [guard(0), thunk(), exec(Copy::new(&[2, 1])), thunk()];
-        let ssa = fixpoint(build(&[block(0, &entry), block(1, &next)]), &[sink_stores], |ssa| ssa.verify());
+        let ssa = fixpoint(build(&[block(0, &entry), block(1, &next)]), &[snapshot_stores, dead_defs], |ssa| ssa.verify());
         ssa.verify();
-        assert!(!ops_of(&ssa, segment(&ssa, 0, 0)).contains(&"store s1".to_string()));
-        assert!(ops_of(&ssa, segment(&ssa, 1, 1)).contains(&"store s1".to_string()));
+        assert_eq!(count(&ssa, segment(&ssa, 0, 0), "store s1"), 0);
+        assert_eq!(count(&ssa, segment(&ssa, 1, 1), "store s1"), 1);
     }
 
     #[test]
-    fn store_sinks_onto_a_guards_fail_path_into_the_region() {
-        // The guard fails to block 1, compiled in the region: a path like any other, whose reader
-        // the store sinks to, as the hot path stores the slot again.
-        let residuals = [exec(Copy::new(&[0, 1])), guard(0), Residual::Jump(BlockId(1)), exec(Copy::new(&[2, 1])), thunk()];
-        let other = [exec(Store::new(&[1])), thunk()];
-        let ssa = fixpoint(build(&[block(0, &residuals), block(1, &other)]), &[sink_stores], |ssa| ssa.verify());
-        ssa.verify();
-        let stored = |node: NodeId| ops_of(&ssa, node).iter().filter(|op| *op == "store s1").count();
-        assert_eq!((stored(segment(&ssa, 0, 0)), stored(segment(&ssa, 0, 2)), stored(segment(&ssa, 1, 0))), (0, 0, 1));
-        let after = ops_of(&ssa, segment(&ssa, 1, 0));
-        assert!(after.iter().position(|op| op == "store s1") < after.iter().position(|op| op == "load s1"), "{after:?}");
-    }
-
-    #[test]
-    fn store_at_its_reader_stays() {
-        // Sunk to the load the hot path reads it by, the store stays there: the exits past the load
-        // are covered by its copy there, so sinking it again would only make the same copy.
-        let residuals = [exec(Copy::new(&[0, 1])), guard(0), thunk(), exec(Store::new(&[1])), guard(2), thunk(), thunk()];
+    fn store_read_on_the_hot_path_stays_and_exits_take_copies() {
+        // The load of slot 1 keeps the store where it is; each exit past another node takes its own.
+        let residuals = [exec(Copy::new(&[0, 1])), guard(0), thunk(), exec(Konst::new(&[3])), exec(Store::new(&[1])), thunk()];
         let mut rounds = 0;
-        let ssa = fixpoint(build(&[block(0, &residuals)]), &[sink_stores], |ssa| {
+        let ssa = fixpoint(build(&[block(0, &residuals)]), &[snapshot_stores, dead_defs], |ssa| {
             ssa.verify();
             rounds += 1;
-            assert!(rounds < 4, "sinking doesn't settle");
         });
-        assert_eq!(rounds, 1);
-        let after = ops_of(&ssa, segment(&ssa, 0, 3));
-        assert!(after.iter().position(|op| op == "store s1").unwrap() + 1 == after.iter().position(|op| op == "load s1").unwrap(), "{after:?}");
+        assert_eq!(rounds, 1, "the exits' copies are in their nodes, so they take nothing again");
+        let (guarded, exit, after) = (segment(&ssa, 0, 0), segment(&ssa, 0, 2), segment(&ssa, 0, 3));
+        assert_eq!((count(&ssa, guarded, "store s1"), count(&ssa, exit, "store s1"), count(&ssa, after, "store s1")), (1, 1, 1));
     }
 
     #[test]
-    fn store_read_on_the_hot_path_sinks_to_its_reader() {
-        let residuals = [exec(Copy::new(&[0, 1])), guard(0), thunk(), exec(Konst::new(&[3])), exec(Store::new(&[1])), thunk()];
-        let ssa = fixpoint(build(&[block(0, &residuals)]), &[sink_stores], |ssa| ssa.verify());
+    fn exit_past_a_guards_fail_path_into_the_region_takes_the_store() {
+        // The guard fails to block 1, compiled in the region, which reads slot 1 and exits: the read
+        // keeps the store, and the exit takes its own.
+        let residuals = [exec(Copy::new(&[0, 1])), guard(0), Residual::Jump(BlockId(1)), exec(Copy::new(&[2, 1])), thunk()];
+        let other = [exec(Store::new(&[1])), thunk()];
+        let ssa = fixpoint(build(&[block(0, &residuals), block(1, &other)]), &[snapshot_stores, dead_defs], |ssa| ssa.verify());
         ssa.verify();
-        let after = ops_of(&ssa, segment(&ssa, 0, 3));
-        let (store, load) = (after.iter().position(|op| op == "store s1").unwrap(), after.iter().position(|op| op == "load s1").unwrap());
-        assert_eq!(store + 1, load, "{after:?}");
-        assert!(after.iter().position(|op| op.contains("Konst")).unwrap() < store, "{after:?}");
-        assert!(!ops_of(&ssa, segment(&ssa, 0, 0)).contains(&"store s1".to_string()));
+        assert_eq!((count(&ssa, segment(&ssa, 0, 0), "store s1"), count(&ssa, segment(&ssa, 1, 0), "store s1")), (1, 1));
     }
 
     #[test]
