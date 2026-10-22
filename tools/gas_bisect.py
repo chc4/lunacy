@@ -6,7 +6,9 @@ JIT's code; the least gas that goes wrong ends just past the JIT code that misco
 
     tools/gas_bisect.py BYTECODE SOURCE LUNACY [--max N] [--signature TEXT] [--reference LUA]
 
-BYTECODE is SOURCE compiled by luac5.1, LUNACY a `lunacy` binary built with `gas`. A run
+BYTECODE is SOURCE compiled by luac5.1, LUNACY a `lunacy` binary built with `gas`. With
+`--reference expect` the right output is SOURCE's `-- EXPECT:` lines, as a golden test's is, for
+a program Lua 5.1 can't run (one marking its functions `__jit`). A run
 stopped by gas at a point it can't stop at cleanly can fail otherwise: `--signature` counts
 only the failures whose stderr has it (a panic's location). Prints
 each run tried, then the least gas going wrong: its output, and the residuals it ran as its
@@ -32,7 +34,7 @@ def main():
     ap.add_argument('source')
     ap.add_argument('lunacy')
     ap.add_argument('--max', type=int, default=1 << 40)
-    ap.add_argument('--reference', default='lua5.1', help="the Lua whose output is right: luajit for a program needing `bit`")
+    ap.add_argument('--reference', default='lua5.1', help="the Lua whose output is right: luajit for a program needing `bit`, or `expect` for the source's `-- EXPECT:` lines")
     ap.add_argument('--scan', help="FROM:TO[:STEP]: instead of bisecting, where each gas in the range stops the JIT's code, and its report there (the frame base it held, against the interpreter's)")
     ap.add_argument('--signature', default='', help='only a run whose stderr has this goes wrong: one failure of several')
     args = ap.parse_args()
@@ -43,7 +45,10 @@ def main():
             stop = [l for l in low if l.startswith(('out of gas at', 'out of gas run state'))]
             print(f'gas {gas} (exit {code}): ' + ' | '.join(l[len('out of gas '):][:150] for l in stop))
         return
-    _, expected, _, _ = output([args.reference, args.source])
+    if args.reference == 'expect':
+        expected = [l[len('-- EXPECT: '):].rstrip('\n') for l in open(args.source) if l.startswith('-- EXPECT: ')]
+    else:
+        _, expected, _, _ = output([args.reference, args.source])
 
     def wrong(gas):
         code, lines, err, low = output([args.lunacy, args.bytecode], dict(os.environ, LUNACY_GAS=str(gas), RUST_BACKTRACE='1'))

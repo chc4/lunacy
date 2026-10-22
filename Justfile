@@ -501,7 +501,8 @@ gas-log source gas lines='400':
     -cd working && RUST_LOG=debug LUNACY_GAS={{gas}} {{SAMPLED}} ../target/release/lunacy gas-bisect.bin 2>&1 | tail -n {{lines}} > gas-log.txt
 
 # The least gas with which `source`'s run goes wrong, against `reference`'s
-# (Lua 5.1, or luajit for a program needing `bit`; tools/gas_bisect.py): where
+# (Lua 5.1, luajit for a program needing `bit`, or `expect` for a golden test's
+# `-- EXPECT:` lines; tools/gas_bisect.py): where
 # JIT code miscompiles, run by the release `lunacy` with `gas`, and none of the
 # test features' checks, which slow a long run past the bisection's limit.
 gas-bisect source signature='' reference='lua5.1':
