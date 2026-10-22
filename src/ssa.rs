@@ -317,6 +317,17 @@ fn touch(res: &Residual, at: usize) -> Touch {
         }
         // The base moved, or the caller's frame back.
         Residual::Enter(_) | Residual::Leave(_) => touch.state = Some(Access::Update),
+        // The call's results are in place already: it pads them with nil to the `c - 1` it wants,
+        // and sets the top. See Note [Returns].
+        Residual::Arrive { a, c } | Residual::Arrived { a, c, .. } => {
+            if *c != 0 {
+                for slot in *a as usize..*a as usize + *c as usize - 1 {
+                    touch.reads.insert(slot + at);
+                    touch.writes.insert(slot + at);
+                }
+                touch.state = Some(Access::Update);
+            }
+        }
         res if keeps_frame(res) => touch.state = Some(Access::Update),
         // Each edge leaving the region is a bailout of its own, an exit node.
         Residual::Jump(_) | Residual::Select(_) | Residual::Branch { .. } => {}
@@ -1178,6 +1189,26 @@ mod tests {
         assert!(moved.uses.iter().all(|&value| ssa.values[value.0 as usize].1 != Var::State));
         assert_eq!(used(&ssa, exit, Var::State), stored);
         assert_eq!(exit.uses.len(), ssa.vars.len());
+    }
+
+    #[test]
+    fn arrive_writes_only_the_results_it_pads() {
+        let residuals = [exec(Move::new(&[0, 1])), Residual::Arrive { a: 2, c: 3 }, exec(Store::new(&[4])), thunk()];
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        ssa.verify();
+        let node = segment(&ssa, 0, 0);
+        let arrive = residual(&ssa, node, 1);
+        let mut defined: Vec<Var> = arrive.defs.iter().map(|&(var, _)| var).collect();
+        defined.sort();
+        assert_eq!(defined, vec![Var::Slot(2), Var::Slot(3), Var::State]);
+        // The slots below the call keep their values.
+        let exit = residual(&ssa, node, 3);
+        assert_eq!(used(&ssa, exit, Var::Slot(1)), self::defined(residual(&ssa, node, 0), Var::Slot(1)));
+        // With C = 0 it keeps every result the callee returned, and touches nothing.
+        let all = [Residual::Arrive { a: 2, c: 0 }, exec(Store::new(&[2])), thunk()];
+        let ssa = Ssa::build(&[block(0, &all)]);
+        let arrive = residual(&ssa, segment(&ssa, 0, 0), 0);
+        assert!(arrive.defs.is_empty() && arrive.uses.is_empty());
     }
 
     #[test]
