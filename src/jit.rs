@@ -609,7 +609,7 @@ enum Stub {
 /// How many slots past the base of the frame of the code a window is of the frame of the code
 /// past `res` is, `offset` before it: the window names slots from that base, so a value keeps its
 /// name across an inlined call. See Note [Inlined calls].
-fn offset_past(res: &Residual, offset: usize) -> usize {
+pub(crate) fn offset_past(res: &Residual, offset: usize) -> usize {
     match res {
         Residual::Inline { a, .. } => offset + *a as usize + 1,
         Residual::InlineReturn { call, .. } => offset - (*call as usize + 1),
@@ -976,7 +976,7 @@ macro_rules! frame_op {
 /// The window op an `Inline` moves to the callee's frame by, keeping the window, if its call has a
 /// fixed count of arguments, past which its code nils the frame itself; else the frame op does,
 /// flushing the window. See Note [Inlined calls].
-fn inline_shift(res: &Residual) -> Option<Rc<dyn Window>> {
+pub(crate) fn inline_shift(res: &Residual) -> Option<Rc<dyn Window>> {
     let &Residual::Inline { a, b, stack, .. } = res else { return None };
     let passed = (b as usize).checked_sub(1)?;
     if (stack as usize).saturating_sub(passed) > INLINE_NILS {
@@ -989,7 +989,7 @@ fn inline_shift(res: &Residual) -> Option<Rc<dyn Window>> {
 
 /// The slots, as the window names them at `offset`, that an `Inline`'s window op kills: the
 /// callee's frame past its arguments, which its code nils. See Note [Inlined calls].
-fn inline_kills(res: &Residual, offset: usize) -> Slots {
+pub(crate) fn inline_kills(res: &Residual, offset: usize) -> Slots {
     let mut kills = Slots::default();
     if let &Residual::Inline { a, b, stack, .. } = res {
         let base = offset + a as usize + 1;
@@ -1030,7 +1030,7 @@ fn slots_below(offset: usize) -> Slots {
 
 /// The slots of the frames below the one the window names at `offset` a cell an op touches may be
 /// open onto: all but those `cells` has apart. See Note [Window memory].
-fn cell_homes(cells: &crate::window::Cells, offset: usize) -> Slots {
+pub(crate) fn cell_homes(cells: &crate::window::Cells, offset: usize) -> Slots {
     let mut slots = slots_below(offset);
     for distance in cells.apart.iter().filter(|&distance| distance < offset) {
         slots.remove(offset - 1 - distance);
@@ -1047,7 +1047,7 @@ fn slots_from(end: usize, offset: usize) -> Slots {
 
 /// Whether an `InlineReturn` keeps the window: its results moved by the window ops after it, and
 /// no upvalue to close, it only puts the caller's frame back. See Note [Inlined calls].
-fn keeps_frame(res: &Residual) -> bool {
+pub(crate) fn keeps_frame(res: &Residual) -> bool {
     matches!(res, Residual::InlineReturn { moves: false, closes: false, .. })
 }
 
@@ -1265,6 +1265,9 @@ pub struct JitContext {
     /// The loop headers of the region being compiled, which start aligned
     /// (`LOOP_ALIGN`) with feature `align_loops`.
     region_headers: std::collections::HashSet<BlockId, FxBuildHasher>,
+    /// The blocks a region exposes, which other regions enter rather than copy. See Note [Region
+    /// SSA].
+    exposed: std::collections::HashSet<BlockId, FxBuildHasher>,
     /// The line of the function a region being compiled is of, for its
     /// planning's trace events.
     #[cfg(feature = "tracing")]
@@ -1540,7 +1543,7 @@ fn emit_type_test(ops: &mut Assembler, v: u8, expected: LType, numeric: bool, pa
 
 /// A guard tested inline, in the window register caching its slot: a type guard, or a function's
 /// identity guard.
-fn inline_guard(res: &Residual) -> bool {
+pub(crate) fn inline_guard(res: &Residual) -> bool {
     matches!(res, Residual::Guard {
         expected: LType::Integer | LType::Double | LType::Nil | LType::Bool | LType::Table | LType::Closure | LType::String | LType::Userdata,
         ..
@@ -1548,7 +1551,7 @@ fn inline_guard(res: &Residual) -> bool {
 }
 
 /// The slot an inline guard tests.
-fn guarded_slot(res: &Residual) -> usize {
+pub(crate) fn guarded_slot(res: &Residual) -> usize {
     match res {
         Residual::Guard { idx, .. } | Residual::NumericGuard { idx, .. } | Residual::LuaGuard { idx, .. } | Residual::NativeGuard { idx, .. } => *idx,
         res => unreachable!("not a guard: {res}"),
@@ -1610,22 +1613,27 @@ fn pad(ops: &mut Assembler, base: usize, align: usize) -> usize {
 
 /// How many of a block's residuals its code runs: up to its first jump or thunk no guard before
 /// it can skip. See Note [Contraction].
-fn runs_to(residuals: &[Residual]) -> usize {
+pub(crate) fn runs_to(residuals: &[Residual]) -> usize {
     // Whether the residual before can skip this one: a guard's side exit.
     let mut guarded = false;
     for (off, res) in residuals.iter().enumerate() {
         if matches!(res, Residual::Jump(_) | Residual::PatchableJump(_) | Residual::Thunk(_) | Residual::Tripped(_)) && !guarded {
             return off + 1;
         }
-        guarded = matches!(res, Residual::Guard { .. } | Residual::NumericGuard { .. } | Residual::NativeGuard { .. }
-            | Residual::LuaGuard { .. } | Residual::GuardWitness { .. } | Residual::EpochCheck { .. } | Residual::HashGuard { .. }
-            | Residual::GuardDynamic(_) | Residual::ReturnedFrom(_));
+        guarded = is_guard(res);
     }
     residuals.len()
 }
 
+/// Whether a residual is a guard: passing, it skips the residual after it, its side exit.
+pub(crate) fn is_guard(res: &Residual) -> bool {
+    matches!(res, Residual::Guard { .. } | Residual::NumericGuard { .. } | Residual::NativeGuard { .. }
+        | Residual::LuaGuard { .. } | Residual::GuardWitness { .. } | Residual::EpochCheck { .. } | Residual::HashGuard { .. }
+        | Residual::GuardDynamic(_) | Residual::ReturnedFrom(_))
+}
+
 /// The blocks a residual jumps to.
-fn jump_targets(res: &Residual) -> SmallVec<[BlockId; 2]> {
+pub(crate) fn jump_targets(res: &Residual) -> SmallVec<[BlockId; 2]> {
     match res {
         Residual::Jump(target) | Residual::PatchableJump(target) => smallvec::smallvec![*target],
         Residual::Select(targets) => targets.iter().map(|target| target.1).collect(),
@@ -1670,6 +1678,7 @@ impl JitContext {
             frame_sites: HashMap::default(),
             region_frames: Vec::new(),
             region_headers: Default::default(),
+            exposed: Default::default(),
             #[cfg(feature = "tracing")]
             traced_line: 0,
             region_base: 0,
@@ -1947,6 +1956,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             ; jmp extern block.ptr.0 as usize
             );
         } else {
+            self.region_ssa(id, offset);
             // Load the window the block is entered with, clean from the stack
             // (empty, streaming).
             // A thunk waiting to be linked into the block is the one whose path
@@ -2357,6 +2367,24 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     /// the thunk's `window` to `target`'s entry window, then a jump into it.
     /// The blocks of the region compiled from `root`: those reached from it, without code, that ran
     /// recently enough. See Note [Region selection].
+    /// Build the SSA form of the region entered at `entry`, and record the blocks it exposes. See
+    /// Note [Region SSA].
+    fn region_ssa(&mut self, entry: BlockId, offset: usize) {
+        let jctx = &self.jctx;
+        let blocks = &self.blocks;
+        let region = crate::ssa::discover(
+            entry,
+            offset,
+            |block| (blocks[block.0].pc, &blocks[block.0].instructions[..]),
+            |block| crate::ssa::reach(jctx.region_set.as_ref().is_none_or(|set| set.contains(&block)), jctx.blocks.contains_key(&block), jctx.exposed.contains(&block)),
+        );
+        let ssa = crate::ssa::Ssa::build(&region);
+        #[cfg(debug_assertions)]
+        ssa.verify();
+        debug!("SSA of the region entered at block {}:\n{ssa}", entry.0);
+        self.jctx.exposed.extend(ssa.exposed);
+    }
+
     fn select_region(&self, root: BlockId) -> std::collections::HashSet<BlockId, FxBuildHasher> {
         let targets = |block: BlockId| {
             let residuals = &self.blocks[block.0].instructions;

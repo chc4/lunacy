@@ -247,7 +247,7 @@ extern "rust-cold" fn index_value<'src, 'intern>(owner: &mut Owner, state: &mut 
 }
 
 // A field through its hash key's witness.
-windowed!(GetTableHref, [href: u8], [], |owner, state, base| (out dest) {
+windowed!(reads GetTableHref, [href: u8], [], |owner, state, base| (out dest) {
     // Written by the frame's `href_init` already. See Note [Hash
     // witnesses].
     let witness = state.hash_witnesses[state.witness_base + href as usize];

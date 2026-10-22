@@ -1009,7 +1009,7 @@ fn native_op(ctx: &Context, nf: &NClosure, a: usize, b: usize, c: usize) -> Opti
 
 // The frame's top, at `slot`: after a native's window op with C = 0. See Note
 // [Known top].
-windowed!(SetTop, [slot: usize], [], |owner, state, base| () {
+windowed!(writes SetTop, [slot: usize], [], |owner, state, base| () {
     state.top = state.base + slot;
 });
 

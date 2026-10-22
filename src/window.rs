@@ -322,6 +322,8 @@ pub trait Window: std::fmt::Debug {
     fn closure(&self) -> bool {
         false
     }
+    /// What it may do to memory besides its operands. See Note [Window memory].
+    fn memory(&self) -> Memory;
     /// Whether it reads, or writes, upvalues' cells. See Note [Window memory].
     fn cells(&self) -> Option<Cells<'_>> {
         None
@@ -434,7 +436,8 @@ pub(crate) use bind_record;
 // and only an op declaring it is given the owner, shared to read or not to write: without it, its
 // body can't reach the heap. One reaching memory through the running closure, its upvalues,
 // declares `upvalues` or `sets_upvalues` instead. One reading upvalues through a closure it is
-// given declares `cells`.
+// given declares `cells`. Interpreter state off the stack that a later op or a bailout observes,
+// such as the frame's top, is memory too.
 //
 // An upvalue's cell may be open onto a slot of a frame below the op's own, which JIT code inlining
 // that frame may hold in a register. So the window stores those slots before an op touching
@@ -489,6 +492,17 @@ pub struct NoMemory;
 /// What an op touching upvalues' cells does to them, and the slots of the frames below its own
 /// no cell is open onto, by their distance below its frame's base, less one. See Note [Window
 /// memory].
+/// What a window op may do to memory besides its operands, as it declares. See Note [Window
+/// memory].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Memory {
+    None,
+    Reads,
+    Writes,
+    /// A frame op: it changes the frames, and the stack slots they hold.
+    Frame,
+}
+
 pub struct Cells<'a> {
     pub access: Access,
     pub apart: &'a crate::window::Slots,
@@ -684,6 +698,13 @@ macro_rules! windowed {
     (@owner upvalues, $owner:ident) => { &*$owner };
     (@owner sets_upvalues, $owner:ident) => { $owner };
     (@owner cells, $owner:ident) => { &*$owner };
+    (@memory frame $mem:ident) => { $crate::window::Memory::Frame };
+    (@memory window none) => { $crate::window::Memory::None };
+    (@memory window reads) => { $crate::window::Memory::Reads };
+    (@memory window upvalues) => { $crate::window::Memory::Reads };
+    (@memory window cells) => { $crate::window::Memory::Reads };
+    (@memory window writes) => { $crate::window::Memory::Writes };
+    (@memory window sets_upvalues) => { $crate::window::Memory::Writes };
     (@closure upvalues) => { true };
     (@closure sets_upvalues) => { true };
     (@closure $other:ident) => { false };
@@ -906,6 +927,7 @@ macro_rules! windowed {
             fn operands(&self) -> &[usize] { &self.operands }
             fn accesses(&self) -> &'static [$crate::window::Access] { Self::ACCESSES }
             fn closure(&self) -> bool { $crate::window::windowed!(@closure $mem) }
+            fn memory(&self) -> $crate::window::Memory { $crate::window::windowed!(@memory $kind $mem) }
             fn cells(&self) -> Option<$crate::window::Cells<'_>> { $crate::window::windowed!(@cells $mem, self) }
             fn with_apart(&self, apart: $crate::window::Slots) -> std::rc::Rc<dyn $crate::window::Window> {
                 let _ = &apart;

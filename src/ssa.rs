@@ -1,0 +1,870 @@
+//! A region's residuals in SSA form, with Phis and Upsilons. See Note [Region SSA] and
+//! docs/jit-ssa.md.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+use rustc_hash::FxBuildHasher;
+use smallvec::SmallVec;
+
+use crate::jit::{cell_homes, guarded_slot, inline_guard, inline_kills, inline_shift, is_guard, jump_targets, keeps_frame, offset_past, runs_to};
+use crate::specialize::Residual;
+use crate::vm::BlockId;
+use crate::trace::{Block as TraceBlock, Event, Region};
+use crate::window::{Access, Memory, Slots};
+
+// Note [Region SSA]
+// ~~~~~~~~~~~~~~~~~
+// A region's SSA names the value of each of its frame's stack slots, and of its state, at every
+// point of its code. Its state is everything a residual may observe or change besides those slots:
+// the heap, upvalues' cells, the interpreter's frames. State is linear. A residual that may change
+// it uses the state before it and defines the next, so effects keep their order. A bailout uses
+// every slot and the state, so the interpreter it resumes in sees what the residuals before it
+// left.
+//
+// Code from outside a region enters it only at its exposed blocks: its entry and its loop headers.
+// Any other block is entered only from inside its region, and another region reaching it copies it.
+// Every cycle passes through an exposed block, so copying stops there. Each exposed block has a
+// virtual entry before it, which defines every variable as it is on entry and stores it into the
+// block's Phis.
+//
+// A guard's side exit is the residual after it. So a block is split into segments at each guard,
+// and dominance is over segments: a value defined past a guard is not available at its side exit.
+
+/// A variable: a slot of the region's frame, or its state.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Var {
+    Slot(usize),
+    State,
+}
+
+impl std::fmt::Display for Var {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Var::Slot(slot) => write!(f, "s{slot}"),
+            Var::State => write!(f, "state"),
+        }
+    }
+}
+
+/// An SSA value, which one instruction defines.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct Value(pub u32);
+
+impl std::fmt::Display for Value {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "v{}", self.0)
+    }
+}
+
+pub type InstId = usize;
+pub type NodeId = usize;
+
+/// A residual of the region, or one of the pseudo-instructions of its SSA form.
+#[derive(Debug, Clone)]
+pub enum JitResidual {
+    Residual(Residual),
+    /// The variable's value as its virtual entry is entered.
+    Incoming(Var),
+    /// The variable's value its shadow variable holds.
+    Phi(Var),
+    /// Stores the value it uses into the shadow variable of `phi`, which it doesn't use.
+    Upsilon { phi: Value },
+}
+
+impl JitResidual {
+    /// What it does to SSAState, the heap of the Phis' shadow variables: a Phi reads it, an Upsilon
+    /// writes it.
+    pub fn ssa_state(&self) -> Option<Access> {
+        match self {
+            JitResidual::Phi(_) => Some(Access::Read),
+            JitResidual::Upsilon { .. } => Some(Access::Write),
+            _ => None,
+        }
+    }
+
+    pub fn is_phi(&self) -> bool {
+        matches!(self, JitResidual::Phi(_))
+    }
+
+    /// The Phi an Upsilon stores into.
+    pub fn upsilon_phi(&self) -> Option<Value> {
+        match self {
+            JitResidual::Upsilon { phi } => Some(*phi),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for JitResidual {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            JitResidual::Residual(res) => write!(f, "{res}"),
+            JitResidual::Incoming(var) => write!(f, "incoming {var}"),
+            JitResidual::Phi(var) => write!(f, "phi {var}"),
+            JitResidual::Upsilon { phi } => write!(f, "upsilon ^{phi}"),
+        }
+    }
+}
+
+/// An instruction: what it does, the values it uses, and those it defines, each of a variable.
+#[derive(Debug, Clone)]
+pub struct Inst {
+    pub op: JitResidual,
+    pub uses: Vec<Value>,
+    pub defs: Vec<(Var, Value)>,
+}
+
+/// The residuals `start..end` of a block, which run in order once the first does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Ebb {
+    pub block: BlockId,
+    pub start: usize,
+    pub end: usize,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NodeKind {
+    /// Before every virtual entry: the root of dominance.
+    Start,
+    /// The virtual entry of an exposed block.
+    Entry(BlockId),
+    Ebb(Ebb),
+}
+
+#[derive(Debug, Clone)]
+pub struct Node {
+    pub kind: NodeKind,
+    pub insts: Vec<InstId>,
+    pub succs: Vec<NodeId>,
+    pub preds: Vec<NodeId>,
+}
+
+/// A block of a region: its residuals that run, and its frame's offset (`offset_past`) where it
+/// is entered.
+#[derive(Debug, Clone, Copy)]
+pub struct RegionBlock<'a> {
+    pub id: BlockId,
+    pub pc: usize,
+    pub residuals: &'a [Residual],
+    pub offset: usize,
+}
+
+/// Whether an edge to a block stays in the region or leaves it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reach {
+    Inside,
+    Leaves,
+}
+
+/// Where an edge to a block goes, by whether the block is selected for the region, has code, and
+/// is exposed by its region. A block with code that isn't exposed is copied into this region.
+pub fn reach(selected: bool, compiled: bool, exposed: bool) -> Reach {
+    match (compiled, exposed) {
+        (true, false) => Reach::Inside,
+        (false, _) if selected => Reach::Inside,
+        _ => Reach::Leaves,
+    }
+}
+
+/// The blocks of the region entered at `entry`, with frame offset `offset`: those its edges
+/// reach without leaving, the entry first.
+pub fn discover<'a>(
+    entry: BlockId,
+    offset: usize,
+    block: impl Fn(BlockId) -> (usize, &'a [Residual]),
+    reach: impl Fn(BlockId) -> Reach,
+) -> Vec<RegionBlock<'a>> {
+    let region_block = |id: BlockId, offset: usize| {
+        let (pc, residuals) = block(id);
+        RegionBlock { id, pc, residuals: &residuals[..runs_to(residuals)], offset }
+    };
+    let mut blocks = vec![region_block(entry, offset)];
+    let mut seen: HashSet<BlockId, FxBuildHasher> = HashSet::default();
+    seen.insert(entry);
+    let mut next = 0;
+    while let Some(&RegionBlock { residuals, mut offset, .. }) = blocks.get(next) {
+        next += 1;
+        for res in residuals {
+            offset = offset_past(res, offset);
+            for target in jump_targets(res) {
+                if reach(target) == Reach::Inside && seen.insert(target) {
+                    blocks.push(region_block(target, offset));
+                }
+            }
+        }
+    }
+    blocks
+}
+
+/// Whether a residual ends its segment: control goes somewhere other than the residual after it.
+fn ends_segment(res: &Residual) -> bool {
+    is_guard(res)
+        || matches!(
+            res,
+            Residual::Jump(_)
+                | Residual::PatchableJump(_)
+                | Residual::Select(_)
+                | Residual::Branch { .. }
+                | Residual::Thunk(_)
+                | Residual::Tripped(_)
+                | Residual::Ret(..)
+                | Residual::TailCall { .. }
+        )
+}
+
+/// What a residual does to the region's variables.
+#[derive(Default)]
+struct Touch {
+    reads: Slots,
+    writes: Slots,
+    /// How it touches the state.
+    state: Option<Access>,
+    /// It may read and write every variable.
+    opaque: bool,
+    /// It leaves the region, reading every variable.
+    bailout: bool,
+}
+
+impl Touch {
+    /// An op's operands at frame offset `at`, each read or written as its access says.
+    fn operands(&mut self, operands: &[usize], accesses: &[Access], at: usize) {
+        for (&slot, access) in operands.iter().zip(accesses) {
+            if access.reads() {
+                self.reads.insert(slot.wrapping_add(at));
+            }
+            if access.writes() {
+                self.writes.insert(slot.wrapping_add(at));
+            }
+        }
+    }
+}
+
+/// What `res`, at frame offset `at`, does to the region's variables. `leaves` says whether a
+/// jump to a block leaves the region.
+fn touch(res: &Residual, at: usize, leaves: impl Fn(BlockId) -> bool) -> Touch {
+    let mut touch = Touch::default();
+    match res {
+        Residual::ExecWindow(w) | Residual::GuardDynamic(w) => {
+            touch.operands(w.operands(), w.accesses(), at);
+            // A cell may be open onto a slot below the frame. See Note [Window memory].
+            if let Some(cells) = w.cells() {
+                let homes = cell_homes(&cells, at);
+                touch.reads.union(&homes);
+                if cells.access.writes() {
+                    touch.writes.union(&homes);
+                }
+            }
+            match w.memory() {
+                Memory::None => {}
+                Memory::Reads => touch.state = Some(Access::Read),
+                Memory::Writes => touch.state = Some(Access::Update),
+                Memory::Frame => touch.opaque = true,
+            }
+        }
+        Residual::Emit(e) => touch.operands(e.operands(), e.accesses(), at),
+        res if inline_guard(res) => touch.reads.insert(guarded_slot(res) + at),
+        Residual::GuardWitness { .. } | Residual::ReturnedFrom(_) => touch.state = Some(Access::Read),
+        Residual::HashGuard { tab, .. } | Residual::EpochCheck { tab, .. } => {
+            touch.reads.insert(tab + at);
+            touch.state = Some(Access::Read);
+        }
+        // The callee's frame made by a window op, which nils the frame past its arguments.
+        Residual::Inline { a, .. } if inline_shift(res).is_some() => {
+            touch.reads.insert(*a as usize + at);
+            touch.writes = inline_kills(res, at);
+            touch.state = Some(Access::Update);
+        }
+        // The base moved, or the caller's frame back.
+        Residual::Enter(_) | Residual::Leave(_) => touch.state = Some(Access::Update),
+        res if keeps_frame(res) => touch.state = Some(Access::Update),
+        Residual::Jump(_) | Residual::Select(_) | Residual::Branch { .. } => {
+            touch.bailout = jump_targets(res).into_iter().any(|target| leaves(target));
+        }
+        // A trip can unlink it into an exit. See Note [Watched tables].
+        Residual::PatchableJump(_) => touch.bailout = true,
+        Residual::Thunk(_) | Residual::Tripped(_) | Residual::Ret(..) | Residual::TailCall { .. } => touch.bailout = true,
+        _ => touch.opaque = true,
+    }
+    touch
+}
+
+/// A region's residuals in SSA form. See Note [Region SSA].
+pub struct Ssa {
+    pub nodes: Vec<Node>,
+    pub insts: Vec<Inst>,
+    /// Each value's instruction and variable.
+    pub values: Vec<(InstId, Var)>,
+    /// The blocks other regions may enter: the entry and the loop headers.
+    pub exposed: Vec<BlockId>,
+    /// Each node's immediate dominator; the start's is itself.
+    pub idom: Vec<NodeId>,
+    /// The variables, in order: the stack slots, then the state.
+    pub vars: Vec<Var>,
+}
+
+const START: NodeId = 0;
+
+impl Ssa {
+    /// The SSA form of the region of `blocks`, the entry first. A jump to a block not among them
+    /// leaves the region.
+    pub fn build(blocks: &[RegionBlock]) -> Ssa {
+        let index: HashMap<BlockId, usize, FxBuildHasher> = blocks.iter().enumerate().map(|(b, block)| (block.id, b)).collect();
+        let leaves = |target: BlockId| !index.contains_key(&target);
+
+        // The exposed blocks: the entry and the targets of retreating edges. See Note [Region root].
+        let region = Region::new(
+            blocks
+                .iter()
+                .map(|block| TraceBlock {
+                    events: block.residuals.iter().flat_map(jump_targets).filter_map(|target| index.get(&target).map(|&b| Event::Edge(b))).collect(),
+                    weight: 0,
+                    weights: SmallVec::new(),
+                    id: block.id.0,
+                    pc: block.pc,
+                    ran: true,
+                })
+                .collect(),
+        );
+        let mut exposed = vec![0];
+        for header in region.loop_headers() {
+            if !exposed.contains(&header) {
+                exposed.push(header);
+            }
+        }
+
+        // Each block's segments and their frame offsets.
+        let mut nodes = vec![Node { kind: NodeKind::Start, insts: Vec::new(), succs: Vec::new(), preds: Vec::new() }];
+        let entries: Vec<NodeId> = exposed.iter().map(|&b| {
+            nodes.push(Node { kind: NodeKind::Entry(blocks[b].id), insts: Vec::new(), succs: Vec::new(), preds: Vec::new() });
+            nodes.len() - 1
+        }).collect();
+        let mut segment_at: Vec<BTreeMap<usize, NodeId>> = vec![BTreeMap::new(); blocks.len()];
+        let mut touches: Vec<Vec<Touch>> = Vec::with_capacity(blocks.len());
+        for (b, block) in blocks.iter().enumerate() {
+            let residuals = block.residuals;
+            let mut starts = BTreeSet::from([0]);
+            for (off, res) in residuals.iter().enumerate() {
+                if ends_segment(res) {
+                    starts.insert(off + 1);
+                }
+                if is_guard(res) {
+                    starts.insert(off + 2);
+                }
+            }
+            starts.retain(|&start| start < residuals.len());
+            let starts: Vec<usize> = starts.into_iter().collect();
+            for (i, &start) in starts.iter().enumerate() {
+                let end = starts.get(i + 1).copied().unwrap_or(residuals.len());
+                segment_at[b].insert(start, nodes.len());
+                nodes.push(Node { kind: NodeKind::Ebb(Ebb { block: block.id, start, end }), insts: Vec::new(), succs: Vec::new(), preds: Vec::new() });
+            }
+            let mut offset = block.offset;
+            touches.push(residuals.iter().map(|res| {
+                let at = offset;
+                offset = offset_past(res, offset);
+                touch(res, at, leaves)
+            }).collect());
+        }
+
+        // The edges.
+        let mut edges = Vec::new();
+        for &entry in &entries {
+            edges.push((START, entry));
+        }
+        for (&b, &entry) in exposed.iter().zip(&entries) {
+            edges.push((entry, segment_at[b][&0]));
+        }
+        for (b, block) in blocks.iter().enumerate() {
+            for (&start, &node) in &segment_at[b] {
+                let NodeKind::Ebb(Ebb { end, .. }) = nodes[node].kind else { unreachable!() };
+                debug_assert!(end > start);
+                let last = &block.residuals[end - 1];
+                let at = |off: usize| segment_at[b].get(&off).copied();
+                if is_guard(last) {
+                    // Failing to the residual after it, passing to the one after that.
+                    edges.extend([at(end), at(end + 1)].into_iter().flatten().map(|to| (node, to)));
+                } else if ends_segment(last) {
+                    for target in jump_targets(last) {
+                        if let Some(&t) = index.get(&target) {
+                            edges.push((node, segment_at[t][&0]));
+                        }
+                    }
+                } else if let Some(to) = at(end) {
+                    edges.push((node, to));
+                }
+            }
+        }
+        for (from, to) in edges {
+            if !nodes[from].succs.contains(&to) {
+                nodes[from].succs.push(to);
+                nodes[to].preds.push(from);
+            }
+        }
+
+        // The variables: every slot a residual names, then the state.
+        let mut named = Slots::default();
+        for touch in touches.iter().flatten() {
+            named.union(&touch.reads);
+            named.union(&touch.writes);
+        }
+        let mut vars: Vec<Var> = named.iter().map(Var::Slot).collect();
+        vars.push(Var::State);
+        let var_index: HashMap<Var, usize, FxBuildHasher> = vars.iter().enumerate().map(|(i, &var)| (var, i)).collect();
+        let all: Vec<usize> = (0..vars.len()).collect();
+        let state = var_index[&Var::State];
+
+        // Each residual's uses and definitions, by variable.
+        let mut residual_vars: Vec<Vec<(Vec<usize>, Vec<usize>)>> = vec![Vec::new(); nodes.len()];
+        for (node, residual_vars) in residual_vars.iter_mut().enumerate() {
+            let NodeKind::Ebb(Ebb { block, start, end }) = nodes[node].kind else { continue };
+            let b = index[&block];
+            for touch in &touches[b][start..end] {
+                let (mut uses, mut defs) = (Vec::new(), Vec::new());
+                if touch.opaque {
+                    (uses, defs) = (all.clone(), all.clone());
+                } else if touch.bailout {
+                    uses = all.clone();
+                } else {
+                    uses.extend(touch.reads.iter().map(|slot| var_index[&Var::Slot(slot)]));
+                    defs.extend(touch.writes.iter().map(|slot| var_index[&Var::Slot(slot)]));
+                    if touch.state.is_some() {
+                        uses.push(state);
+                    }
+                    if touch.state.is_some_and(Access::writes) {
+                        defs.push(state);
+                    }
+                }
+                residual_vars.push((uses, defs));
+            }
+        }
+
+        let idom = dominators(&nodes);
+        let frontiers = frontiers(&nodes, &idom);
+
+        // Phis: one for every variable at each exposed block, and at the iterated dominance
+        // frontier of each variable's definitions.
+        let mut phis: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nodes.len()];
+        for &b in &exposed {
+            phis[segment_at[b][&0]].extend(all.iter().copied());
+        }
+        let mut defined: Vec<BTreeSet<NodeId>> = vec![entries.iter().copied().collect(); vars.len()];
+        for node in 0..nodes.len() {
+            for (_, defs) in &residual_vars[node] {
+                defs.iter().for_each(|&var| _ = defined[var].insert(node));
+            }
+            phis[node].iter().for_each(|&var| _ = defined[var].insert(node));
+        }
+        for (var, defined) in defined.iter_mut().enumerate() {
+            let mut work: Vec<NodeId> = defined.iter().copied().collect();
+            while let Some(node) = work.pop() {
+                for &frontier in &frontiers[node] {
+                    if phis[frontier].insert(var) && defined.insert(frontier) {
+                        work.push(frontier);
+                    }
+                }
+            }
+        }
+
+        let mut ssa = Ssa { nodes, insts: Vec::new(), values: Vec::new(), exposed: exposed.iter().map(|&b| blocks[b].id).collect(), idom, vars };
+        let mut phi_values: Vec<HashMap<usize, Value, FxBuildHasher>> = vec![HashMap::default(); ssa.nodes.len()];
+        for node in 0..ssa.nodes.len() {
+            for &var in &phis[node] {
+                let inst = ssa.inst(JitResidual::Phi(ssa.vars[var]), Vec::new(), &[var]);
+                ssa.nodes[node].insts.push(inst);
+                phi_values[node].insert(var, ssa.insts[inst].defs[0].1);
+            }
+        }
+
+        // Rename along the dominator tree, each variable's current value on top of its stack.
+        let mut children = vec![Vec::new(); ssa.nodes.len()];
+        for node in 1..ssa.nodes.len() {
+            children[ssa.idom[node]].push(node);
+        }
+        let mut current: Vec<Vec<Value>> = vec![Vec::new(); ssa.vars.len()];
+        let mut walk = vec![(START, false)];
+        let mut pushed: Vec<Vec<usize>> = vec![Vec::new(); ssa.nodes.len()];
+        while let Some((node, done)) = walk.pop() {
+            if done {
+                for &var in &pushed[node] {
+                    current[var].pop();
+                }
+                continue;
+            }
+            let mut defined = Vec::new();
+            for &var in &phis[node] {
+                current[var].push(phi_values[node][&var]);
+                defined.push(var);
+            }
+            if let NodeKind::Entry(_) = ssa.nodes[node].kind {
+                for var in 0..ssa.vars.len() {
+                    let inst = ssa.inst(JitResidual::Incoming(ssa.vars[var]), Vec::new(), &[var]);
+                    ssa.nodes[node].insts.push(inst);
+                    current[var].push(ssa.insts[inst].defs[0].1);
+                    defined.push(var);
+                }
+            }
+            // Where the Upsilons go: before a residual ending the segment.
+            let mut upsilons_at = ssa.nodes[node].insts.len();
+            if let NodeKind::Ebb(Ebb { block, start, .. }) = ssa.nodes[node].kind {
+                let residuals = blocks[index[&block]].residuals;
+                for (i, (uses, defs)) in residual_vars[node].iter().enumerate() {
+                    let res = &residuals[start + i];
+                    let uses = uses.iter().map(|&var| *current[var].last().expect("a value for every variable")).collect();
+                    if ends_segment(res) {
+                        debug_assert!(defs.is_empty(), "a residual ending its segment defines a value: {res}");
+                        upsilons_at = ssa.nodes[node].insts.len();
+                    }
+                    let inst = ssa.inst(JitResidual::Residual(res.clone()), uses, defs);
+                    ssa.nodes[node].insts.push(inst);
+                    for &(var, value) in &ssa.insts[inst].defs.clone() {
+                        current[var_index[&var]].push(value);
+                    }
+                    defined.extend(defs);
+                    if !ends_segment(res) {
+                        upsilons_at = ssa.nodes[node].insts.len();
+                    }
+                }
+            }
+            let mut upsilons = Vec::new();
+            for &succ in &ssa.nodes[node].succs.clone() {
+                for &var in &phis[succ] {
+                    let value = *current[var].last().expect("a value for every variable");
+                    upsilons.push(ssa.inst(JitResidual::Upsilon { phi: phi_values[succ][&var] }, vec![value], &[]));
+                }
+            }
+            ssa.nodes[node].insts.splice(upsilons_at..upsilons_at, upsilons);
+            pushed[node] = defined;
+            walk.push((node, true));
+            for &child in children[node].iter().rev() {
+                walk.push((child, false));
+            }
+        }
+        ssa
+    }
+
+    /// Append an instruction defining a new value of each of `defs`.
+    fn inst(&mut self, op: JitResidual, uses: Vec<Value>, defs: &[usize]) -> InstId {
+        let id = self.insts.len();
+        let defs = defs.iter().map(|&var| {
+            self.values.push((id, self.vars[var]));
+            (self.vars[var], Value(self.values.len() as u32 - 1))
+        }).collect();
+        self.insts.push(Inst { op, uses, defs });
+        id
+    }
+
+    /// Whether node `a` dominates node `b`.
+    pub fn dominates(&self, a: NodeId, mut b: NodeId) -> bool {
+        loop {
+            if a == b {
+                return true;
+            }
+            if b == START {
+                return false;
+            }
+            b = self.idom[b];
+        }
+    }
+
+    /// Each Phi's Upsilons, by the Phi's value.
+    pub fn upsilons(&self) -> HashMap<Value, Vec<InstId>, FxBuildHasher> {
+        let mut upsilons: HashMap<Value, Vec<InstId>, FxBuildHasher> = HashMap::default();
+        for (id, inst) in self.insts.iter().enumerate() {
+            if let Some(phi) = inst.op.upsilon_phi() {
+                upsilons.entry(phi).or_default().push(id);
+            }
+        }
+        upsilons
+    }
+
+    /// Check the invariants of the form: each use dominated by its definition, each Phi stored
+    /// into, each Upsilon storing into a Phi, and the state used by whatever defines it.
+    pub fn verify(&self) {
+        let mut at = vec![(usize::MAX, 0); self.insts.len()];
+        for (node, n) in self.nodes.iter().enumerate() {
+            for (i, &inst) in n.insts.iter().enumerate() {
+                assert_eq!(at[inst].0, usize::MAX, "instruction {inst} in two nodes");
+                at[inst] = (node, i);
+            }
+        }
+        // Each node's interval in a walk of the dominator tree: a node dominates those within its own.
+        let mut children = vec![Vec::new(); self.nodes.len()];
+        for node in 1..self.nodes.len() {
+            children[self.idom[node]].push(node);
+        }
+        let (mut enter, mut exit) = (vec![0; self.nodes.len()], vec![0; self.nodes.len()]);
+        let (mut clock, mut walk) = (0, vec![(START, false)]);
+        while let Some((node, done)) = walk.pop() {
+            clock += 1;
+            if done {
+                exit[node] = clock;
+                continue;
+            }
+            enter[node] = clock;
+            walk.push((node, true));
+            walk.extend(children[node].iter().map(|&child| (child, false)));
+        }
+        for (id, inst) in self.insts.iter().enumerate() {
+            let (node, i) = at[id];
+            assert_ne!(node, usize::MAX, "instruction {id} in no node");
+            for &value in &inst.uses {
+                let (def_node, def_i) = at[self.values[value.0 as usize].0];
+                let dominated = if def_node == node { def_i < i } else { enter[def_node] < enter[node] && exit[node] < exit[def_node] };
+                assert!(dominated, "{value}, used by {} in node {node}, isn't dominated by its definition in node {def_node}", inst.op);
+            }
+            if let Some(phi) = inst.op.upsilon_phi() {
+                assert!(self.insts[self.values[phi.0 as usize].0].op.is_phi(), "{} stores into {phi}, not a Phi", inst.op);
+            }
+            let defines_state = inst.defs.iter().any(|&(var, _)| var == Var::State);
+            if defines_state && !matches!(inst.op, JitResidual::Phi(_) | JitResidual::Incoming(_)) {
+                assert!(inst.uses.iter().any(|&value| self.values[value.0 as usize].1 == Var::State), "{} defines the state without using it", inst.op);
+            }
+        }
+        let upsilons = self.upsilons();
+        for inst in &self.insts {
+            if inst.op.is_phi() {
+                assert!(upsilons.contains_key(&inst.defs[0].1), "{} stored into by no Upsilon", inst.defs[0].1);
+            }
+        }
+    }
+}
+
+/// Each node's immediate dominator, by Cooper, Harvey and Kennedy's iterative algorithm ("A Simple,
+/// Fast Dominance Algorithm"). Every node is reachable from the start.
+fn dominators(nodes: &[Node]) -> Vec<NodeId> {
+    let mut order = Vec::with_capacity(nodes.len());
+    let mut seen = vec![false; nodes.len()];
+    let mut stack = vec![(START, 0)];
+    seen[START] = true;
+    while let Some((node, next)) = stack.last_mut() {
+        let node = *node;
+        match nodes[node].succs.get(*next) {
+            Some(&succ) => {
+                *next += 1;
+                if !seen[succ] {
+                    seen[succ] = true;
+                    stack.push((succ, 0));
+                }
+            }
+            None => {
+                order.push(node);
+                stack.pop();
+            }
+        }
+    }
+    assert_eq!(order.len(), nodes.len(), "every node reachable from the start");
+    let mut rank = vec![0; nodes.len()];
+    for (i, &node) in order.iter().enumerate() {
+        rank[node] = i;
+    }
+    let mut idom = vec![usize::MAX; nodes.len()];
+    idom[START] = START;
+    let intersect = |idom: &[NodeId], mut a: NodeId, mut b: NodeId| {
+        while a != b {
+            while rank[a] < rank[b] {
+                a = idom[a];
+            }
+            while rank[b] < rank[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for &node in order.iter().rev().filter(|&&node| node != START) {
+            let mut preds = nodes[node].preds.iter().copied().filter(|&p| idom[p] != usize::MAX);
+            let first = preds.next().expect("a processed predecessor");
+            let new = preds.fold(first, |dom, p| intersect(&idom, p, dom));
+            if idom[node] != new {
+                idom[node] = new;
+                changed = true;
+            }
+        }
+    }
+    idom
+}
+
+/// Each node's dominance frontier.
+fn frontiers(nodes: &[Node], idom: &[NodeId]) -> Vec<BTreeSet<NodeId>> {
+    let mut frontiers = vec![BTreeSet::new(); nodes.len()];
+    for (node, n) in nodes.iter().enumerate() {
+        if n.preds.len() < 2 {
+            continue;
+        }
+        for &pred in &n.preds {
+            let mut runner = pred;
+            while runner != idom[node] {
+                frontiers[runner].insert(node);
+                runner = idom[runner];
+            }
+        }
+    }
+    frontiers
+}
+
+impl std::fmt::Display for Ssa {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let list = |nodes: &[NodeId]| nodes.iter().map(|n| format!("n{n}")).collect::<Vec<_>>().join(" ");
+        for (node, n) in self.nodes.iter().enumerate() {
+            match n.kind {
+                NodeKind::Start => write!(f, "n{node} start")?,
+                NodeKind::Entry(block) => write!(f, "n{node} entry of block {}", block.0)?,
+                NodeKind::Ebb(Ebb { block, start, end }) => write!(f, "n{node} block {} [{start}..{end})", block.0)?,
+            }
+            writeln!(f, " idom n{} <- [{}] -> [{}]", self.idom[node], list(&n.preds), list(&n.succs))?;
+            for &inst in &n.insts {
+                let inst = &self.insts[inst];
+                let defs = inst.defs.iter().map(|(var, value)| format!("{value}:{var}")).collect::<Vec<_>>().join(" ");
+                let uses = inst.uses.iter().map(|value| value.to_string()).collect::<Vec<_>>().join(" ");
+                writeln!(f, "    {defs}{}{} ({uses})", if defs.is_empty() { "" } else { " = " }, inst.op)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::lboxed::LBoxed;
+    use crate::specialize::{Specializer, ThunkRef};
+    use crate::vm::{LType, RunState};
+    use crate::window::{windowed, Window};
+    use crate::Owner;
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    windowed!(Move, [], [], |owner, state, base| (a, out d) {
+        *d = a;
+    });
+    windowed!(Bump, [], [], |owner, state, base| (inout a) {
+        core::hint::black_box(a);
+    });
+    windowed!(writes Store, [], [], |owner, state, base| (a) {
+        core::hint::black_box(a);
+    });
+    windowed!(reads Load, [], [], |owner, state, base| (out d) {
+        *d = LBoxed::NIL;
+    });
+
+    fn exec(w: impl Window + 'static) -> Residual {
+        Residual::ExecWindow(Rc::new(w))
+    }
+
+    fn thunk() -> Residual {
+        Residual::Thunk(ThunkRef(Rc::new(RefCell::new(|_: &mut Specializer, _: &mut Owner, _: &mut RunState, _: usize| {}))))
+    }
+
+    fn guard(idx: usize) -> Residual {
+        Residual::Guard { idx, expected: LType::Integer }
+    }
+
+    fn block(id: usize, residuals: &[Residual]) -> RegionBlock<'_> {
+        RegionBlock { id: BlockId(id), pc: id, residuals, offset: 0 }
+    }
+
+    /// The node of the segment of `block` starting at `start`.
+    fn segment(ssa: &Ssa, block: usize, start: usize) -> NodeId {
+        ssa.nodes.iter().position(|n| matches!(n.kind, NodeKind::Ebb(ebb) if ebb.block == BlockId(block) && ebb.start == start)).unwrap()
+    }
+
+    /// The instruction of the `nth` residual of a node.
+    fn residual(ssa: &Ssa, node: NodeId, nth: usize) -> &Inst {
+        ssa.nodes[node].insts.iter().map(|&i| &ssa.insts[i]).filter(|inst| matches!(inst.op, JitResidual::Residual(_))).nth(nth).unwrap()
+    }
+
+    /// The value of `var` an instruction uses.
+    fn used(ssa: &Ssa, inst: &Inst, var: Var) -> Value {
+        *inst.uses.iter().find(|&&value| ssa.values[value.0 as usize].1 == var).unwrap()
+    }
+
+    fn defined(inst: &Inst, var: Var) -> Value {
+        inst.defs.iter().find(|&&(v, _)| v == var).unwrap().1
+    }
+
+    fn phi(ssa: &Ssa, node: NodeId, var: Var) -> Value {
+        ssa.nodes[node].insts.iter().map(|&i| &ssa.insts[i]).find(|inst| matches!(inst.op, JitResidual::Phi(v) if v == var)).unwrap().defs[0].1
+    }
+
+    #[test]
+    fn side_exit_sees_values_before_its_guard() {
+        let residuals = [guard(0), thunk(), exec(Move::new(&[0, 1])), thunk()];
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        ssa.verify();
+        let (pass, fail) = (segment(&ssa, 0, 2), segment(&ssa, 0, 1));
+        assert!(!ssa.dominates(pass, fail));
+        let moved = defined(residual(&ssa, pass, 0), Var::Slot(1));
+        let entry = segment(&ssa, 0, 0);
+        assert_eq!(used(&ssa, residual(&ssa, fail, 0), Var::Slot(1)), phi(&ssa, entry, Var::Slot(1)));
+        assert_eq!(used(&ssa, residual(&ssa, pass, 1), Var::Slot(1)), moved);
+    }
+
+    #[test]
+    fn loop_header_merges_its_back_edge() {
+        let entry = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(1))];
+        let body = [exec(Bump::new(&[1])), guard(1), thunk(), Residual::Jump(BlockId(1))];
+        let ssa = Ssa::build(&[block(0, &entry), block(1, &body)]);
+        ssa.verify();
+        assert_eq!(ssa.exposed, vec![BlockId(0), BlockId(1)]);
+        let header = segment(&ssa, 1, 0);
+        let counter = phi(&ssa, header, Var::Slot(1));
+        assert_eq!(used(&ssa, residual(&ssa, header, 0), Var::Slot(1)), counter);
+        // Its virtual entry, the jump from the entry and the back edge store into it.
+        let bumped = defined(residual(&ssa, header, 0), Var::Slot(1));
+        let stored: Vec<Value> = ssa.upsilons()[&counter].iter().map(|&i| ssa.insts[i].uses[0]).collect();
+        let moved = defined(residual(&ssa, segment(&ssa, 0, 0), 0), Var::Slot(1));
+        assert_eq!(stored.len(), 3);
+        assert!(stored.contains(&bumped) && stored.contains(&moved));
+        // The back edge's Upsilons come before its jump.
+        let back = segment(&ssa, 1, 3);
+        let last = *ssa.nodes[back].insts.last().unwrap();
+        assert!(matches!(ssa.insts[last].op, JitResidual::Residual(Residual::Jump(_))));
+    }
+
+    #[test]
+    fn virtual_entry_stores_every_variable() {
+        let residuals = [exec(Move::new(&[0, 3])), thunk()];
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        ssa.verify();
+        assert_eq!(ssa.vars, vec![Var::Slot(0), Var::Slot(3), Var::State]);
+        let entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(0))).unwrap();
+        let ops: Vec<String> = ssa.nodes[entry].insts.iter().map(|&i| ssa.insts[i].op.to_string()).collect();
+        assert_eq!(ops.iter().filter(|op| op.starts_with("incoming")).count(), 3);
+        assert_eq!(ops.iter().filter(|op| op.starts_with("upsilon")).count(), 3);
+    }
+
+    #[test]
+    fn state_orders_effects_and_bailouts() {
+        let residuals = [exec(Store::new(&[0])), exec(Load::new(&[1])), exec(Move::new(&[1, 2])), thunk()];
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        ssa.verify();
+        let node = segment(&ssa, 0, 0);
+        let (store, load, moved, exit) = (residual(&ssa, node, 0), residual(&ssa, node, 1), residual(&ssa, node, 2), residual(&ssa, node, 3));
+        let stored = defined(store, Var::State);
+        assert_eq!(used(&ssa, store, Var::State), phi(&ssa, node, Var::State));
+        assert_eq!(used(&ssa, load, Var::State), stored);
+        assert!(load.defs.iter().all(|&(var, _)| var != Var::State));
+        assert!(moved.uses.iter().all(|&value| ssa.values[value.0 as usize].1 != Var::State));
+        assert_eq!(used(&ssa, exit, Var::State), stored);
+        assert_eq!(exit.uses.len(), ssa.vars.len());
+    }
+
+    #[test]
+    fn unexposed_code_is_copied() {
+        let entry = [Residual::Jump(BlockId(1))];
+        let copied = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(2))];
+        let exposed = [thunk()];
+        let all = [&entry[..], &copied[..], &exposed[..]];
+        let blocks = discover(BlockId(0), 0, |id| (id.0, all[id.0]), |id| reach(false, id.0 != 0, id.0 == 2));
+        assert_eq!(blocks.iter().map(|b| b.id).collect::<Vec<_>>(), vec![BlockId(0), BlockId(1)]);
+        let ssa = Ssa::build(&blocks);
+        ssa.verify();
+        // The jump into the other region's exposed block is a bailout.
+        let jump = residual(&ssa, segment(&ssa, 1, 0), 1);
+        assert_eq!(jump.uses.len(), ssa.vars.len());
+        assert_eq!(reach(true, false, false), Reach::Inside);
+        assert_eq!(reach(false, false, false), Reach::Leaves);
+    }
+}
