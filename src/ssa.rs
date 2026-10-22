@@ -256,6 +256,41 @@ fn labelled_targets(res: &Residual) -> SmallVec<[(BlockId, Option<&'static str>)
     }
 }
 
+/// What a segment's residuals define, which Phi placement needs: slots, every slot from one on,
+/// the state, or every variable.
+#[derive(Default, Clone, Copy)]
+struct Defined {
+    slots: Slots,
+    from: Option<usize>,
+    state: bool,
+    all: bool,
+}
+
+impl Defined {
+    fn add(&mut self, touched: &Touch) {
+        if touched.opaque {
+            self.all = true;
+            return;
+        }
+        self.slots.union(&touched.writes);
+        if touched.homes_written {
+            self.slots.union(&touched.homes);
+        }
+        if let Some(from) = touched.writes_from {
+            self.from = Some(self.from.map_or(from, |at| at.min(from)));
+        }
+        self.state |= touched.state.is_some_and(Access::writes);
+    }
+
+    fn defines(&self, var: Var) -> bool {
+        self.all
+            || match var {
+                Var::State => self.state,
+                Var::Slot(slot) => self.slots.contains(slot) || self.from.is_some_and(|from| slot >= from),
+            }
+    }
+}
+
 /// What a residual does to the region's variables.
 #[derive(Default)]
 struct Touch {
@@ -421,15 +456,18 @@ impl Ssa {
             }
         }
 
-        // Each block's segments and their frame offsets.
+        // Each block's segments: where each's frame is where it starts, and what its residuals
+        // define. What a residual touches is folded in as it is read, and never kept.
         let mut nodes = vec![Node { kind: NodeKind::Start, insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() }];
         let entries: Vec<NodeId> = exposed.iter().map(|&b| {
             nodes.push(Node { kind: NodeKind::Entry(blocks[b].id), insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() });
             nodes.len() - 1
         }).collect();
         let mut segment_at: Vec<BTreeMap<usize, NodeId>> = vec![BTreeMap::new(); blocks.len()];
-        let mut touches: Vec<Vec<Touch>> = Vec::with_capacity(blocks.len());
-        let mut offsets: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
+        let mut node_offset = vec![0; nodes.len()];
+        let mut node_defs = vec![Defined::default(); nodes.len()];
+        // Every slot a residual names: the variables, with the state.
+        let mut named = Slots::default();
         for (b, block) in blocks.iter().enumerate() {
             let residuals = block.residuals;
             let mut starts = BTreeSet::from([0]);
@@ -443,20 +481,22 @@ impl Ssa {
             }
             starts.retain(|&start| start < residuals.len());
             let starts: Vec<usize> = starts.into_iter().collect();
+            let mut offset = block.offset;
             for (i, &start) in starts.iter().enumerate() {
                 let end = starts.get(i + 1).copied().unwrap_or(residuals.len());
                 segment_at[b].insert(start, nodes.len());
                 nodes.push(Node { kind: NodeKind::Ebb(Ebb { block: block.id, start, end }), insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() });
+                node_offset.push(offset);
+                let mut defined = Defined::default();
+                for res in &residuals[start..end] {
+                    let touched = touch(res, offset);
+                    named.union(&touched.reads);
+                    named.union(&touched.writes);
+                    defined.add(&touched);
+                    offset = offset_past(res, offset);
+                }
+                node_defs.push(defined);
             }
-            let mut offset = block.offset;
-            let mut at = Vec::with_capacity(residuals.len());
-            touches.push(residuals.iter().map(|res| {
-                at.push(offset);
-                let touched = touch(res, offset);
-                offset = offset_past(res, offset);
-                touched
-            }).collect());
-            offsets.push(at);
         }
 
         // The edges.
@@ -482,6 +522,8 @@ impl Ssa {
                             Some(&t) => segment_at[t][&0],
                             None => {
                                 nodes.push(Node { kind: NodeKind::Exit(target), insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() });
+                                node_offset.push(0);
+                                node_defs.push(Defined::default());
                                 nodes.len() - 1
                             }
                         };
@@ -513,11 +555,6 @@ impl Ssa {
         }
 
         // The variables: every slot a residual names, then the state.
-        let mut named = Slots::default();
-        for touch in touches.iter().flatten() {
-            named.union(&touch.reads);
-            named.union(&touch.writes);
-        }
         let mut vars: Vec<Var> = named.iter().map(Var::Slot).collect();
         vars.push(Var::State);
         let var_index: HashMap<Var, usize, FxBuildHasher> = vars.iter().enumerate().map(|(i, &var)| (var, i)).collect();
@@ -529,49 +566,45 @@ impl Ssa {
         }
         let all: Vec<usize> = (0..vars.len()).collect();
         let state = var_index[&Var::State];
-
-        // Each residual's uses and definitions, by variable.
-        let mut residual_vars: Vec<Vec<(Vec<usize>, Vec<usize>)>> = vec![Vec::new(); nodes.len()];
-        for (node, residual_vars) in residual_vars.iter_mut().enumerate() {
-            let NodeKind::Ebb(Ebb { block, start, end }) = nodes[node].kind else { continue };
-            let b = index[&block];
-            for touch in &touches[b][start..end] {
-                let (mut uses, mut defs) = (Vec::new(), Vec::new());
-                if touch.opaque {
-                    (uses, defs) = (all.clone(), all.clone());
-                } else if touch.bailout {
-                    uses = all.clone();
-                } else {
-                    // Variables only: a slot no residual names isn't one.
-                    let named = |slots: &Slots, into: &mut Vec<usize>| into.extend(slots.iter().filter_map(|slot| slot_var[slot]));
-                    // The slots are first among the variables, in order.
-                    let from = |start: Option<usize>, into: &mut Vec<usize>| {
-                        if let Some(start) = start {
-                            into.extend((0..state).filter(|&var| matches!(vars[var], Var::Slot(slot) if slot >= start)));
-                        }
-                    };
-                    named(&touch.reads, &mut uses);
-                    named(&touch.homes, &mut uses);
-                    from(touch.reads_from, &mut uses);
-                    named(&touch.writes, &mut defs);
-                    from(touch.writes_from, &mut defs);
-                    if touch.homes_written {
-                        named(&touch.homes, &mut defs);
-                    }
-                    if touch.state.is_some() {
-                        uses.push(state);
-                    }
-                    if touch.state.is_some_and(Access::writes) {
-                        defs.push(state);
-                    }
-                    for list in [&mut uses, &mut defs] {
-                        list.sort_unstable();
-                        list.dedup();
-                    }
-                }
-                residual_vars.push((uses, defs));
+        // What a residual touches, as the variables it uses and defines, into `uses` and `defs`.
+        let variables = |touched: &Touch, uses: &mut Vec<usize>, defs: &mut Vec<usize>| {
+            uses.clear();
+            defs.clear();
+            if touched.opaque {
+                uses.extend_from_slice(&all);
+                defs.extend_from_slice(&all);
+                return;
             }
-        }
+            if touched.bailout {
+                uses.extend_from_slice(&all);
+                return;
+            }
+            // Variables only: a slot no residual names isn't one.
+            let named = |slots: &Slots, into: &mut Vec<usize>| into.extend(slots.iter().filter_map(|slot| slot_var[slot]));
+            let from = |start: Option<usize>, into: &mut Vec<usize>| {
+                if let Some(start) = start {
+                    into.extend((start.min(256)..256).filter_map(|slot| slot_var[slot]));
+                }
+            };
+            named(&touched.reads, uses);
+            named(&touched.homes, uses);
+            from(touched.reads_from, uses);
+            named(&touched.writes, defs);
+            from(touched.writes_from, defs);
+            if touched.homes_written {
+                named(&touched.homes, defs);
+            }
+            if touched.state.is_some() {
+                uses.push(state);
+            }
+            if touched.state.is_some_and(Access::writes) {
+                defs.push(state);
+            }
+            for list in [uses, defs] {
+                list.sort_unstable();
+                list.dedup();
+            }
+        };
 
         stage.next("dominance");
         let idom = dominators(&nodes);
@@ -586,10 +619,11 @@ impl Ssa {
         }
         let mut defined: Vec<BTreeSet<NodeId>> = vec![entries.iter().copied().collect(); vars.len()];
         for node in 0..nodes.len() {
-            for (_, defs) in &residual_vars[node] {
-                defs.iter().for_each(|&var| _ = defined[var].insert(node));
+            for (var, defined) in defined.iter_mut().enumerate() {
+                if node_defs[node].defines(vars[var]) || phis[node].contains(&var) {
+                    defined.insert(node);
+                }
             }
-            phis[node].iter().for_each(|&var| _ = defined[var].insert(node));
         }
         for (var, defined) in defined.iter_mut().enumerate() {
             let mut work: Vec<NodeId> = defined.iter().copied().collect();
@@ -639,6 +673,7 @@ impl Ssa {
             children[ssa.idom[node]].push(node);
         }
         let mut current: Vec<Vec<Value>> = vec![Vec::new(); ssa.vars.len()];
+        let (mut use_vars, mut def_vars) = (Vec::new(), Vec::new());
         let mut walk = vec![(START, false)];
         let mut pushed: Vec<Vec<usize>> = vec![Vec::new(); ssa.nodes.len()];
         while let Some((node, done)) = walk.pop() {
@@ -675,16 +710,18 @@ impl Ssa {
                 if start == 0 {
                     union_equal(&mut classes, &blocks[index[&block]], &current);
                 }
-                let residuals = blocks[index[&block]].residuals;
-                for (i, (uses, defs)) in residual_vars[node].iter().enumerate() {
-                    let res = &residuals[start + i];
-                    let uses = uses.iter().map(|&var| *current[var].last().expect("a value for every variable")).collect();
+                let NodeKind::Ebb(Ebb { end, .. }) = ssa.nodes[node].kind else { unreachable!() };
+                let mut offset = node_offset[node];
+                for res in &blocks[index[&block]].residuals[start..end] {
+                    variables(&touch(res, offset), &mut use_vars, &mut def_vars);
+                    let uses = use_vars.iter().map(|&var| *current[var].last().expect("a value for every variable")).collect();
                     if ends_segment(res) {
-                        debug_assert!(defs.is_empty(), "a residual ending its segment defines a value: {res}");
+                        debug_assert!(def_vars.is_empty(), "a residual ending its segment defines a value: {res}");
                         upsilons_at = ssa.nodes[node].insts.len();
                     }
-                    let inst = ssa.inst(JitResidual::Residual(res.clone()), uses, defs);
-                    ssa.insts[inst].offset = offsets[index[&block]][start + i];
+                    let inst = ssa.inst(JitResidual::Residual(res.clone()), uses, &def_vars);
+                    ssa.insts[inst].offset = offset;
+                    offset = offset_past(res, offset);
                     ssa.nodes[node].insts.push(inst);
                     // A move renames.
                     if let Residual::ExecWindow(w) = res && w.name() == "Move" {
@@ -694,7 +731,7 @@ impl Ssa {
                     for &(var, value) in &ssa.insts[inst].defs.clone() {
                         current[var_index[&var]].push(value);
                     }
-                    defined.extend(defs);
+                    defined.extend(def_vars.iter().copied());
                     if !ends_segment(res) {
                         upsilons_at = ssa.nodes[node].insts.len();
                     }
