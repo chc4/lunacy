@@ -1,7 +1,8 @@
 //! A region's residuals in SSA form, with Phis and Upsilons. See Note [Region SSA] and
 //! docs/jit-ssa.md.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::collections::{HashMap, VecDeque};
+use std::ops::Range;
 
 use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
@@ -9,7 +10,6 @@ use smallvec::SmallVec;
 use crate::jit::{cell_homes, guarded_slot, inline_guard, inline_kills, inline_shift, is_guard, jump_targets, keeps_frame, offset_past, runs_to};
 use crate::specialize::Residual;
 use crate::vm::BlockId;
-use crate::trace::{Block as TraceBlock, Event, Region};
 use crate::window::{Access, Memory, Slots};
 
 // Note [Region SSA]
@@ -29,6 +29,14 @@ use crate::window::{Access, Memory, Slots};
 //
 // A guard's side exit is the residual after it. So a block is split into segments at each guard,
 // and dominance is over segments: a value defined past a guard is not available at its side exit.
+//
+// A graph is arrays: its nodes in the order a walk from its start reaches them, each node's
+// instructions contiguous, and each instruction's uses and definitions ranges of shared lists. It
+// is built once from the region's residuals. A rewrite of it is a walk copying it into a new graph,
+// rewriting as it goes, so nothing is edited in place and what the walk doesn't reach is gone. A
+// value keeps naming what it named across the copy, so a rewrite must keep each use dominated by
+// its definition: removing an edge always does, and an edge added must reach only what its source
+// dominates or store into the Phis it reaches.
 
 /// A variable: a slot of the region's frame, or its state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -83,12 +91,12 @@ pub enum JitResidual {
     Phi(Var),
     /// Stores the value it uses into the shadow variable of `phi`, which it doesn't use.
     Upsilon { phi: Value },
-    /// Nothing: an instruction a `Rewriter` removes becomes one, and a rebuild drops it.
-    Nop,
     /// A bailout along an edge leaving the region, to the block: it uses every variable.
     Exit(BlockId),
     /// The value it uses, under another name: what a hoisted instruction leaves in its place.
     Identity,
+    /// Nothing: what a removed instruction is replaced by, which a rebuild drops.
+    Nop,
 }
 
 impl JitResidual {
@@ -113,6 +121,15 @@ impl JitResidual {
             _ => None,
         }
     }
+
+    /// Whether it ends its node: control goes somewhere other than the instruction after it.
+    fn ends_segment(&self) -> bool {
+        matches!(self, JitResidual::Residual(res) if ends_segment(res))
+    }
+
+    fn is_guard(&self) -> bool {
+        matches!(self, JitResidual::Residual(res) if is_guard(res))
+    }
 }
 
 impl std::fmt::Display for JitResidual {
@@ -122,19 +139,21 @@ impl std::fmt::Display for JitResidual {
             JitResidual::Incoming(var) => write!(f, "incoming {var}"),
             JitResidual::Phi(var) => write!(f, "phi {var}"),
             JitResidual::Upsilon { phi } => write!(f, "upsilon ^{phi}"),
-            JitResidual::Nop => write!(f, "nop"),
             JitResidual::Exit(block) => write!(f, "exit({})", block.0),
             JitResidual::Identity => write!(f, "identity"),
+            JitResidual::Nop => write!(f, "nop"),
         }
     }
 }
 
-/// An instruction: what it does, the values it uses, and those it defines, each of a variable.
+/// An instruction: what it does, in which node, the values it uses (a range of the graph's uses)
+/// and those it defines (a range of its values, each of a variable).
 #[derive(Debug, Clone)]
 pub struct Inst {
     pub op: JitResidual,
-    pub uses: Vec<Value>,
-    pub defs: Vec<(Var, Value)>,
+    pub node: NodeId,
+    pub uses: Range<u32>,
+    pub defs: Range<u32>,
     /// A residual's frame's offset in the region's frame, which its slots are named from: its
     /// operand `s` is the region's slot `offset + s`.
     pub offset: usize,
@@ -161,18 +180,25 @@ pub enum NodeKind {
     Edge { from: NodeId, to: NodeId },
 }
 
+/// A node: its instructions, and its edges, ranges of the graph's lists.
 #[derive(Debug, Clone)]
 pub struct Node {
     pub kind: NodeKind,
-    pub insts: Vec<InstId>,
-    pub succs: Vec<NodeId>,
-    /// Each successor's edge's label, as the `graph` feature labels edges: empty for none.
-    pub labels: Vec<String>,
-    pub preds: Vec<NodeId>,
+    pub insts: Range<u32>,
+    pub succs: Range<u32>,
+    pub preds: Range<u32>,
+}
+
+/// An edge to a node, with its label as the `graph` feature labels edges: empty for none.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Edge {
+    pub to: NodeId,
+    pub label: &'static str,
 }
 
 /// A block of a region: its residuals that run, its frame's offset (`offset_past`) where it is
-/// entered, and its context's equal slots.
+/// entered, its context's equal slots, and where each of its jumps' targets is, in order: the
+/// region's block at that position, or none for one leaving the region.
 #[derive(Debug, Clone)]
 pub struct RegionBlock<'a> {
     pub id: BlockId,
@@ -180,6 +206,7 @@ pub struct RegionBlock<'a> {
     pub residuals: &'a [Residual],
     pub offset: usize,
     pub equal: Equal,
+    pub targets: Vec<Option<usize>>,
 }
 
 /// Whether an edge to a block stays in the region or leaves it.
@@ -200,7 +227,7 @@ pub fn reach(selected: bool, compiled: bool, exposed: bool) -> Reach {
 }
 
 /// The blocks of the region entered at `entry`, with frame offset `offset`: those its edges
-/// reach without leaving, the entry first.
+/// reach without leaving, the entry first, each jump's targets their positions.
 pub fn discover<'a>(
     entry: BlockId,
     offset: usize,
@@ -209,23 +236,31 @@ pub fn discover<'a>(
 ) -> Vec<RegionBlock<'a>> {
     let region_block = |id: BlockId, offset: usize| {
         let (pc, residuals, equal) = block(id);
-        RegionBlock { id, pc, residuals: &residuals[..runs_to(residuals)], offset, equal }
+        RegionBlock { id, pc, residuals: &residuals[..runs_to(residuals)], offset, equal, targets: Vec::new() }
     };
     let mut blocks = vec![region_block(entry, offset)];
-    let mut seen: HashSet<BlockId, FxBuildHasher> = HashSet::default();
-    seen.insert(entry);
+    let mut position: HashMap<BlockId, usize, FxBuildHasher> = HashMap::default();
+    position.insert(entry, 0);
     let mut next = 0;
     while let Some(&RegionBlock { residuals, offset, .. }) = blocks.get(next) {
         let mut offset = offset;
-        next += 1;
+        let mut targets = Vec::new();
         for res in residuals {
             offset = offset_past(res, offset);
             for target in jump_targets(res) {
-                if reach(target) == Reach::Inside && seen.insert(target) {
-                    blocks.push(region_block(target, offset));
-                }
+                targets.push(match position.get(&target) {
+                    Some(&at) => Some(at),
+                    None if reach(target) == Reach::Inside => {
+                        position.insert(target, blocks.len());
+                        blocks.push(region_block(target, offset));
+                        Some(blocks.len() - 1)
+                    }
+                    None => None,
+                });
             }
         }
+        blocks[next].targets = targets;
+        next += 1;
     }
     blocks
 }
@@ -246,13 +281,13 @@ fn ends_segment(res: &Residual) -> bool {
         )
 }
 
-/// The blocks a jump, select or branch goes to, each with its edge's label as the `graph`
-/// feature labels it: a select's target's name, a branch's `hot` or `cold`, none for a jump.
-fn labelled_targets(res: &Residual) -> SmallVec<[(BlockId, Option<&'static str>); 2]> {
+/// A jump's, select's or branch's targets with their edges' labels, as the `graph` feature labels
+/// them: a select's target's name, a branch's `hot` or `cold`, none for a jump.
+fn labelled_targets(res: &Residual) -> SmallVec<[(BlockId, &'static str); 2]> {
     match res {
-        Residual::Select(targets) => targets.iter().map(|&(name, target)| (target, Some(name))).collect(),
-        Residual::Branch { hot, cold } => smallvec::smallvec![(*hot, Some("hot")), (*cold, Some("cold"))],
-        res => jump_targets(res).into_iter().map(|target| (target, None)).collect(),
+        Residual::Select(targets) => targets.iter().map(|&(name, target)| (target, name)).collect(),
+        Residual::Branch { hot, cold } => smallvec::smallvec![(*hot, "hot"), (*cold, "cold")],
+        res => jump_targets(res).into_iter().map(|target| (target, "")).collect(),
     }
 }
 
@@ -321,6 +356,46 @@ impl Touch {
             if access.writes() {
                 self.writes.insert(slot.wrapping_add(at));
             }
+        }
+    }
+
+    /// The variables it uses and defines, into `uses` and `defs` in order: each slot's variable
+    /// is `slot_var`'s, of `vars` variables the last of which is the state.
+    fn variables(&self, slot_var: &[Option<usize>; 256], vars: usize, uses: &mut Vec<usize>, defs: &mut Vec<usize>) {
+        uses.clear();
+        defs.clear();
+        if self.opaque {
+            uses.extend(0..vars);
+            defs.extend(0..vars);
+            return;
+        }
+        if self.bailout {
+            uses.extend(0..vars);
+            return;
+        }
+        let named = |slots: &Slots, into: &mut Vec<usize>| into.extend(slots.iter().filter_map(|slot| slot_var[slot]));
+        let from = |start: Option<usize>, into: &mut Vec<usize>| {
+            if let Some(start) = start {
+                into.extend((start.min(256)..256).filter_map(|slot| slot_var[slot]));
+            }
+        };
+        named(&self.reads, uses);
+        named(&self.homes, uses);
+        from(self.reads_from, uses);
+        named(&self.writes, defs);
+        from(self.writes_from, defs);
+        if self.homes_written {
+            named(&self.homes, defs);
+        }
+        if self.state.is_some() {
+            uses.push(vars - 1);
+        }
+        if self.state.is_some_and(Access::writes) {
+            defs.push(vars - 1);
+        }
+        for list in [uses, defs] {
+            list.sort_unstable();
+            list.dedup();
         }
     }
 }
@@ -402,90 +477,216 @@ fn touch(res: &Residual, at: usize) -> Touch {
 pub struct Ssa {
     pub nodes: Vec<Node>,
     pub insts: Vec<Inst>,
+    /// Every instruction's uses, each's a range of it.
+    pub uses: Vec<Value>,
     /// Each value's instruction and variable.
     pub values: Vec<(InstId, Var)>,
-    /// The blocks other regions may enter: the entry and the loop headers.
-    pub exposed: Vec<BlockId>,
+    /// Every node's successors, each's a range of it.
+    pub edges: Vec<Edge>,
+    /// Every node's predecessors, each's a range of it.
+    pub preds: Vec<NodeId>,
     /// Each node's immediate dominator; the start's is itself.
     pub idom: Vec<NodeId>,
     /// The variables, in order: the stack slots, then the state.
     pub vars: Vec<Var>,
-    /// The region's blocks, the entry first, which a rebuild walks.
-    pub blocks: Vec<BlockInfo>,
     /// Each value's e-class.
     pub classes: Vec<EClass>,
-}
-
-/// A block of a region, as a rebuild needs it: its pc, its frame offset where it is entered, and
-/// its context's equal slots.
-#[derive(Debug, Clone)]
-pub struct BlockInfo {
-    pub id: BlockId,
-    pub pc: usize,
-    pub offset: usize,
-    pub equal: Equal,
+    /// The blocks other regions may enter: the entry and the loop headers.
+    pub exposed: Vec<BlockId>,
 }
 
 const START: NodeId = 0;
 
+/// A graph as it is emitted: a node's instructions all at once, its edges in any order.
+#[derive(Default)]
+struct Builder {
+    nodes: Vec<Node>,
+    insts: Vec<Inst>,
+    uses: Vec<Value>,
+    values: Vec<(InstId, Var)>,
+    /// Each edge's source, target and label, in the order they were made.
+    edges: Vec<(NodeId, NodeId, &'static str)>,
+    /// The node being emitted.
+    at: NodeId,
+}
+
+impl Builder {
+    fn node(&mut self, kind: NodeKind) -> NodeId {
+        self.nodes.push(Node { kind, insts: 0..0, succs: 0..0, preds: 0..0 });
+        self.nodes.len() - 1
+    }
+
+    /// Emit `node`'s instructions from here on.
+    fn begin(&mut self, node: NodeId) {
+        self.at = node;
+        let at = self.insts.len() as u32;
+        self.nodes[node].insts = at..at;
+    }
+
+    fn end(&mut self) {
+        self.nodes[self.at].insts.end = self.insts.len() as u32;
+    }
+
+    /// A value of `var`, its instruction emitted later.
+    fn value(&mut self, var: Var) -> Value {
+        self.values.push((usize::MAX, var));
+        Value(self.values.len() as u32 - 1)
+    }
+
+    /// Emit an instruction defining a new value of each of `vars`.
+    fn emit(&mut self, op: JitResidual, uses: impl IntoIterator<Item = Value>, vars: impl IntoIterator<Item = Var>) -> InstId {
+        let id = self.insts.len();
+        let from = self.uses.len() as u32;
+        self.uses.extend(uses);
+        let first = self.values.len() as u32;
+        self.values.extend(vars.into_iter().map(|var| (id, var)));
+        self.insts.push(Inst { op, node: self.at, uses: from..self.uses.len() as u32, defs: first..self.values.len() as u32, offset: 0 });
+        id
+    }
+
+    /// Emit a Phi, or another instruction using nothing, defining `value`, made already.
+    fn emit_defining(&mut self, op: JitResidual, value: Value) -> InstId {
+        let id = self.insts.len();
+        let at = self.uses.len() as u32;
+        self.values[value.0 as usize].0 = id;
+        self.insts.push(Inst { op, node: self.at, uses: at..at, defs: value.0..value.0 + 1, offset: 0 });
+        id
+    }
+
+    fn edge(&mut self, from: NodeId, to: NodeId, label: &'static str) {
+        self.edges.push((from, to, label));
+    }
+
+    /// Lay the edges out: each node's successors and predecessors ranges of two lists.
+    fn lay_out(&mut self) -> (Vec<Edge>, Vec<NodeId>) {
+        let n = self.nodes.len();
+        let (succ_start, order) = grouped(n, self.edges.iter().enumerate().map(|(i, &(from, _, _))| (from, i)));
+        let edges: Vec<Edge> = order.iter().map(|&i| Edge { to: self.edges[i].1, label: self.edges[i].2 }).collect();
+        let (pred_start, preds) = grouped(n, order.iter().map(|&i| (self.edges[i].1, self.edges[i].0)));
+        for (node, entry) in self.nodes.iter_mut().enumerate() {
+            entry.succs = succ_start[node]..succ_start[node + 1];
+            entry.preds = pred_start[node]..pred_start[node + 1];
+        }
+        (edges, preds)
+    }
+}
+
+/// `pairs` grouped by their first, `keys` of them: where each key's start in the list of seconds,
+/// and that list, each key's in the order given.
+fn grouped(keys: usize, pairs: impl Iterator<Item = (usize, usize)> + Clone) -> (Vec<u32>, Vec<usize>) {
+    let mut start = vec![0u32; keys + 1];
+    for (key, _) in pairs.clone() {
+        start[key + 1] += 1;
+    }
+    for key in 0..keys {
+        start[key + 1] += start[key];
+    }
+    let mut fill = start.clone();
+    let mut list = vec![0; start[keys] as usize];
+    for (key, item) in pairs {
+        list[fill[key] as usize] = item;
+        fill[key] += 1;
+    }
+    (start, list)
+}
+
+/// A bit for each of a number of columns, for each row.
+struct Bits {
+    words: usize,
+    bits: Vec<u64>,
+}
+
+impl Bits {
+    fn new(rows: usize, columns: usize) -> Self {
+        let words = columns.div_ceil(64).max(1);
+        Bits { words, bits: vec![0; rows * words] }
+    }
+
+    fn get(&self, row: usize, column: usize) -> bool {
+        self.bits[row * self.words + column / 64] & (1 << (column % 64)) != 0
+    }
+
+    /// Set the bit: whether it wasn't.
+    fn set(&mut self, row: usize, column: usize) -> bool {
+        let word = &mut self.bits[row * self.words + column / 64];
+        let was = *word & (1 << (column % 64)) != 0;
+        *word |= 1 << (column % 64);
+        !was
+    }
+
+    /// A row's set columns, in order.
+    fn row(&self, row: usize) -> impl Iterator<Item = usize> + '_ {
+        self.bits[row * self.words..(row + 1) * self.words].iter().enumerate().flat_map(|(word, &bits)| {
+            let mut bits = bits;
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let column = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(column)
+            })
+        })
+    }
+}
+
 impl Ssa {
-    /// The SSA form of the region of `blocks`, the entry first. A jump to a block not among them
-    /// leaves the region.
+    /// The SSA form of the region of `blocks`, the entry first, as `discover` finds them.
     pub fn build(blocks: &[RegionBlock]) -> Ssa {
         let mut stage = Stage::new("lift");
-        let index: HashMap<BlockId, usize, FxBuildHasher> = blocks.iter().enumerate().map(|(b, block)| (block.id, b)).collect();
-
         // The exposed blocks: the entry and the targets of retreating edges. See Note [Region root].
-        let region = Region::new(
-            blocks
-                .iter()
-                .map(|block| TraceBlock {
-                    events: block.residuals.iter().flat_map(jump_targets).filter_map(|target| index.get(&target).map(|&b| Event::Edge(b))).collect(),
-                    weight: 0,
-                    weights: SmallVec::new(),
-                    id: block.id.0,
-                    pc: block.pc,
-                    ran: true,
-                })
-                .collect(),
-        );
+        let mut block_succs: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); blocks.len()];
+        let mut block_preds: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); blocks.len()];
+        for (b, block) in blocks.iter().enumerate() {
+            for &target in block.targets.iter().flatten() {
+                if !block_succs[b].contains(&target) {
+                    block_succs[b].push(target);
+                    block_preds[target].push(b);
+                }
+            }
+        }
+        let walk = crate::trace::walk(&block_succs, &block_preds, |b| (blocks[b].pc, blocks[b].id.0));
         let mut exposed = vec![0];
-        for header in region.loop_headers() {
+        for &(_, header) in &walk.retreating {
             if !exposed.contains(&header) {
                 exposed.push(header);
             }
         }
 
-        // Each block's segments: where each's frame is where it starts, and what its residuals
-        // define. What a residual touches is folded in as it is read, and never kept.
-        let mut nodes = vec![Node { kind: NodeKind::Start, insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() }];
-        let entries: Vec<NodeId> = exposed.iter().map(|&b| {
-            nodes.push(Node { kind: NodeKind::Entry(blocks[b].id), insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() });
-            nodes.len() - 1
-        }).collect();
-        let mut segment_at: Vec<BTreeMap<usize, NodeId>> = vec![BTreeMap::new(); blocks.len()];
-        let mut node_offset = vec![0; nodes.len()];
-        let mut node_defs = vec![Defined::default(); nodes.len()];
+        // The nodes: the start, each exposed block's virtual entry, then each block's segments,
+        // consecutive, with where each's frame is where it starts and what its residuals define.
+        // What a residual touches is folded in as it is read, and never kept.
+        let mut graph = Builder::default();
+        graph.node(NodeKind::Start);
+        let entries: Vec<NodeId> = exposed.iter().map(|&b| graph.node(NodeKind::Entry(blocks[b].id))).collect();
+        // Each node's block, frame offset, and what it defines.
+        let mut node_block = vec![usize::MAX; graph.nodes.len()];
+        let mut node_offset = vec![0; graph.nodes.len()];
+        let mut node_defs = vec![Defined::default(); graph.nodes.len()];
+        let mut segments = Vec::with_capacity(blocks.len());
         // Every slot a residual names: the variables, with the state.
         let mut named = Slots::default();
+        let mut starts = Vec::new();
         for (b, block) in blocks.iter().enumerate() {
             let residuals = block.residuals;
-            let mut starts = BTreeSet::from([0]);
+            starts.clear();
+            starts.push(0);
             for (off, res) in residuals.iter().enumerate() {
                 if ends_segment(res) {
-                    starts.insert(off + 1);
+                    starts.push(off + 1);
                 }
                 if is_guard(res) {
-                    starts.insert(off + 2);
+                    starts.push(off + 2);
                 }
             }
             starts.retain(|&start| start < residuals.len());
-            let starts: Vec<usize> = starts.into_iter().collect();
+            starts.dedup();
+            segments.push(graph.nodes.len()..graph.nodes.len() + starts.len());
             let mut offset = block.offset;
             for (i, &start) in starts.iter().enumerate() {
                 let end = starts.get(i + 1).copied().unwrap_or(residuals.len());
-                segment_at[b].insert(start, nodes.len());
-                nodes.push(Node { kind: NodeKind::Ebb(Ebb { block: block.id, start, end }), insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() });
+                graph.node(NodeKind::Ebb(Ebb { block: block.id, start, end }));
+                node_block.push(b);
                 node_offset.push(offset);
                 let mut defined = Defined::default();
                 for res in &residuals[start..end] {
@@ -499,311 +700,274 @@ impl Ssa {
             }
         }
 
-        // The edges.
-        let mut edges: Vec<(NodeId, NodeId, Option<&'static str>)> = Vec::new();
-        for &entry in &entries {
-            edges.push((START, entry, None));
-        }
-        for (&b, &entry) in exposed.iter().zip(&entries) {
-            edges.push((entry, segment_at[b][&0], None));
+        // The edges. A block's segments are consecutive: a guard ending one fails to the next and
+        // passes to the one after.
+        for (&entry, &b) in entries.iter().zip(&exposed) {
+            graph.edge(START, entry, "");
+            graph.edge(entry, segments[b].start, "");
         }
         for (b, block) in blocks.iter().enumerate() {
-            for (&start, &node) in &segment_at[b] {
-                let NodeKind::Ebb(Ebb { end, .. }) = nodes[node].kind else { unreachable!() };
-                debug_assert!(end > start);
+            let mut targets = block.targets.iter();
+            for node in segments[b].clone() {
+                let NodeKind::Ebb(Ebb { end, .. }) = graph.nodes[node].kind else { unreachable!() };
                 let last = &block.residuals[end - 1];
-                let at = |off: usize| segment_at[b].get(&off).copied();
                 if is_guard(last) {
                     // Failing to the residual after it, passing to the one after that.
-                    edges.extend([(at(end), "fail"), (at(end + 1), "pass")].into_iter().filter_map(|(to, label)| Some((node, to?, Some(label)))));
+                    for (step, label) in [(1, "fail"), (2, "pass")] {
+                        if node + step < segments[b].end {
+                            graph.edge(node, node + step, label);
+                        }
+                    }
                 } else if ends_segment(last) {
                     for (target, label) in labelled_targets(last) {
-                        let to = match index.get(&target) {
-                            Some(&t) => segment_at[t][&0],
+                        let to = match targets.next().copied().flatten() {
+                            Some(at) => segments[at].start,
                             None => {
-                                nodes.push(Node { kind: NodeKind::Exit(target), insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() });
+                                node_block.push(usize::MAX);
                                 node_offset.push(0);
                                 node_defs.push(Defined::default());
-                                nodes.len() - 1
+                                graph.node(NodeKind::Exit(target))
                             }
                         };
-                        edges.push((node, to, label));
+                        graph.edge(node, to, label);
                     }
-                } else if let Some(to) = at(end) {
-                    edges.push((node, to, None));
+                } else if node + 1 < segments[b].end {
+                    graph.edge(node, node + 1, "");
                 }
             }
         }
-        for (from, to, label) in edges {
-            match nodes[from].succs.iter().position(|&succ| succ == to) {
-                // A select's targets with one block: one edge, its names joined.
-                Some(i) => {
-                    if let Some(label) = label {
-                        let labels = &mut nodes[from].labels[i];
-                        if !labels.is_empty() {
-                            labels.push('/');
-                        }
-                        labels.push_str(label);
-                    }
-                }
-                None => {
-                    nodes[from].succs.push(to);
-                    nodes[from].labels.push(label.unwrap_or_default().to_string());
-                    nodes[to].preds.push(from);
-                }
-            }
-        }
+        let n = graph.nodes.len();
 
         // The variables: every slot a residual names, then the state.
         let mut vars: Vec<Var> = named.iter().map(Var::Slot).collect();
         vars.push(Var::State);
-        let var_index: HashMap<Var, usize, FxBuildHasher> = vars.iter().enumerate().map(|(i, &var)| (var, i)).collect();
         let mut slot_var = [None; 256];
         for (i, &var) in vars.iter().enumerate() {
             if let Var::Slot(slot) = var {
                 slot_var[slot] = Some(i);
             }
         }
-        let all: Vec<usize> = (0..vars.len()).collect();
-        let state = var_index[&Var::State];
-        // What a residual touches, as the variables it uses and defines, into `uses` and `defs`.
-        let variables = |touched: &Touch, uses: &mut Vec<usize>, defs: &mut Vec<usize>| {
-            uses.clear();
-            defs.clear();
-            if touched.opaque {
-                uses.extend_from_slice(&all);
-                defs.extend_from_slice(&all);
-                return;
-            }
-            if touched.bailout {
-                uses.extend_from_slice(&all);
-                return;
-            }
-            // Variables only: a slot no residual names isn't one.
-            let named = |slots: &Slots, into: &mut Vec<usize>| into.extend(slots.iter().filter_map(|slot| slot_var[slot]));
-            let from = |start: Option<usize>, into: &mut Vec<usize>| {
-                if let Some(start) = start {
-                    into.extend((start.min(256)..256).filter_map(|slot| slot_var[slot]));
-                }
-            };
-            named(&touched.reads, uses);
-            named(&touched.homes, uses);
-            from(touched.reads_from, uses);
-            named(&touched.writes, defs);
-            from(touched.writes_from, defs);
-            if touched.homes_written {
-                named(&touched.homes, defs);
-            }
-            if touched.state.is_some() {
-                uses.push(state);
-            }
-            if touched.state.is_some_and(Access::writes) {
-                defs.push(state);
-            }
-            for list in [uses, defs] {
-                list.sort_unstable();
-                list.dedup();
-            }
-        };
 
         stage.next("dominance");
-        let idom = dominators(&nodes);
-        let frontiers = frontiers(&nodes, &idom);
+        let (edges, preds) = graph.lay_out();
+        let ranges: Vec<(Range<u32>, Range<u32>)> = graph.nodes.iter().map(|node| (node.succs.clone(), node.preds.clone())).collect();
+        let succs = |node: NodeId| &edges[ranges[node].0.start as usize..ranges[node].0.end as usize];
+        let preds_of = |node: NodeId| &preds[ranges[node].1.start as usize..ranges[node].1.end as usize];
+        let idom = dominators(n, |node| succs(node).iter().map(|edge| edge.to), preds_of);
+        let (frontier_start, frontier_list) = frontiers(n, preds_of, &idom);
 
         stage.next("phis");
         // Phis: one for every variable at each exposed block, and at the iterated dominance
         // frontier of each variable's definitions.
-        let mut phis: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nodes.len()];
+        let mut phis = Bits::new(n, vars.len());
         for &b in &exposed {
-            phis[segment_at[b][&0]].extend(all.iter().copied());
+            (0..vars.len()).for_each(|var| _ = phis.set(segments[b].start, var));
         }
-        let mut defined: Vec<BTreeSet<NodeId>> = vec![entries.iter().copied().collect(); vars.len()];
-        for node in 0..nodes.len() {
-            for (var, defined) in defined.iter_mut().enumerate() {
-                if node_defs[node].defines(vars[var]) || phis[node].contains(&var) {
-                    defined.insert(node);
+        let mut defines = vec![false; n];
+        let mut work = Vec::new();
+        for (var, &v) in vars.iter().enumerate() {
+            defines.fill(false);
+            work.clear();
+            for node in 0..n {
+                if entries.contains(&node) || node_defs[node].defines(v) || phis.get(node, var) {
+                    defines[node] = true;
+                    work.push(node);
                 }
             }
-        }
-        for (var, defined) in defined.iter_mut().enumerate() {
-            let mut work: Vec<NodeId> = defined.iter().copied().collect();
             while let Some(node) = work.pop() {
-                for &frontier in &frontiers[node] {
-                    if phis[frontier].insert(var) && defined.insert(frontier) {
-                        work.push(frontier);
+                for &at in &frontier_list[frontier_start[node] as usize..frontier_start[node + 1] as usize] {
+                    if phis.set(at, var) && !defines[at] {
+                        defines[at] = true;
+                        work.push(at);
                     }
                 }
             }
         }
-
-        let mut ssa = Ssa {
-            nodes,
-            insts: Vec::new(),
-            values: Vec::new(),
-            exposed: exposed.iter().map(|&b| blocks[b].id).collect(),
-            idom,
-            vars,
-            blocks: blocks.iter().map(|block| BlockInfo { id: block.id, pc: block.pc, offset: block.offset, equal: block.equal.clone() }).collect(),
-            classes: Vec::new(),
-        };
-        let mut classes = UnionFind::default();
-        // The values a block's context's equal slots hold where it is entered are one value. See
-        // docs/jit-ssa-eclasses.md.
-        let union_equal = |classes: &mut UnionFind, block: &RegionBlock, current: &[Vec<Value>]| {
-            let mut first: HashMap<u32, Value, FxBuildHasher> = HashMap::default();
-            for (slot, class) in block.equal.iter().enumerate() {
-                let (Some(class), Some(&var)) = (class, var_index.get(&Var::Slot(block.offset + slot))) else { continue };
-                let value = *current[var].last().expect("a value for every variable");
-                classes.union(*first.entry(*class).or_insert(value), value);
-            }
-        };
-        let mut phi_values: Vec<HashMap<usize, Value, FxBuildHasher>> = vec![HashMap::default(); ssa.nodes.len()];
-        for node in 0..ssa.nodes.len() {
-            for &var in &phis[node] {
-                let inst = ssa.inst(JitResidual::Phi(ssa.vars[var]), Vec::new(), &[var]);
-                ssa.nodes[node].insts.push(inst);
-                phi_values[node].insert(var, ssa.insts[inst].defs[0].1);
+        // Each Phi's value, made before any Upsilon names it.
+        let mut phi_value = vec![u32::MAX; n * vars.len()];
+        for node in 0..n {
+            for var in phis.row(node) {
+                phi_value[node * vars.len() + var] = graph.value(vars[var]).0;
             }
         }
 
         stage.next("rename");
-        // Rename along the dominator tree, each variable's current value on top of its stack.
-        let mut children = vec![Vec::new(); ssa.nodes.len()];
-        for node in 1..ssa.nodes.len() {
-            children[ssa.idom[node]].push(node);
-        }
-        let mut current: Vec<Vec<Value>> = vec![Vec::new(); ssa.vars.len()];
-        let (mut use_vars, mut def_vars) = (Vec::new(), Vec::new());
+        // Rename along the dominator tree, each variable's current value on top of its stack, each
+        // node's instructions emitted at once.
+        let mut classes = UnionFind::default();
+        let union_equal = |classes: &mut UnionFind, block: &RegionBlock, current: &[Vec<Value>]| {
+            let mut first: Vec<(u32, Value)> = Vec::new();
+            for (slot, class) in block.equal.iter().enumerate() {
+                let (Some(class), Some(var)) = (class, slot_var.get(block.offset + slot).copied().flatten()) else { continue };
+                let value = *current[var].last().expect("a value for every variable");
+                match first.iter().find(|&&(c, _)| c == *class) {
+                    Some(&(_, at)) => classes.union(at, value),
+                    None => first.push((*class, value)),
+                }
+            }
+        };
+        let top = |current: &[Vec<Value>], var: usize| *current[var].last().expect("a value for every variable");
+        let (child_start, child_list) = grouped(n, (1..n).map(|node| (idom[node], node)));
+        let mut current: Vec<Vec<Value>> = vec![Vec::new(); vars.len()];
+        let mut pushed: Vec<usize> = Vec::new();
+        let mut marks = vec![0; n];
+        let (mut use_vars, mut def_vars, mut uses) = (Vec::new(), Vec::new(), Vec::new());
         let mut walk = vec![(START, false)];
-        let mut pushed: Vec<Vec<usize>> = vec![Vec::new(); ssa.nodes.len()];
         while let Some((node, done)) = walk.pop() {
             if done {
-                for &var in &pushed[node] {
-                    current[var].pop();
+                while pushed.len() > marks[node] {
+                    current[pushed.pop().unwrap()].pop();
                 }
                 continue;
             }
-            let mut defined = Vec::new();
-            for &var in &phis[node] {
-                current[var].push(phi_values[node][&var]);
-                defined.push(var);
+            marks[node] = pushed.len();
+            graph.begin(node);
+            for var in phis.row(node) {
+                let value = Value(phi_value[node * vars.len() + var]);
+                graph.emit_defining(JitResidual::Phi(vars[var]), value);
+                current[var].push(value);
+                pushed.push(var);
             }
-            if let NodeKind::Entry(block) = ssa.nodes[node].kind {
-                for var in 0..ssa.vars.len() {
-                    let inst = ssa.inst(JitResidual::Incoming(ssa.vars[var]), Vec::new(), &[var]);
-                    ssa.nodes[node].insts.push(inst);
-                    current[var].push(ssa.insts[inst].defs[0].1);
-                    defined.push(var);
-                }
-                // Every jump into the block, from outside the region too, delivers its equal slots
-                // as one value.
-                union_equal(&mut classes, &blocks[index[&block]], &current);
-            }
-            if let NodeKind::Exit(target) = ssa.nodes[node].kind {
-                let uses = current.iter().map(|values| *values.last().expect("a value for every variable")).collect();
-                let inst = ssa.inst(JitResidual::Exit(target), uses, &[]);
-                ssa.nodes[node].insts.push(inst);
-            }
-            // Where the Upsilons go: before a residual ending the segment.
-            let mut upsilons_at = ssa.nodes[node].insts.len();
-            if let NodeKind::Ebb(Ebb { block, start, .. }) = ssa.nodes[node].kind {
-                if start == 0 {
-                    union_equal(&mut classes, &blocks[index[&block]], &current);
-                }
-                let NodeKind::Ebb(Ebb { end, .. }) = ssa.nodes[node].kind else { unreachable!() };
-                let mut offset = node_offset[node];
-                for res in &blocks[index[&block]].residuals[start..end] {
-                    variables(&touch(res, offset), &mut use_vars, &mut def_vars);
-                    let uses = use_vars.iter().map(|&var| *current[var].last().expect("a value for every variable")).collect();
-                    if ends_segment(res) {
-                        debug_assert!(def_vars.is_empty(), "a residual ending its segment defines a value: {res}");
-                        upsilons_at = ssa.nodes[node].insts.len();
+            let mut control = None;
+            match graph.nodes[node].kind {
+                NodeKind::Entry(_) => {
+                    for (var, &v) in vars.iter().enumerate() {
+                        let inst = graph.emit(JitResidual::Incoming(v), [], [v]);
+                        current[var].push(Value(graph.insts[inst].defs.start));
+                        pushed.push(var);
                     }
-                    let inst = ssa.inst(JitResidual::Residual(res.clone()), uses, &def_vars);
-                    ssa.insts[inst].offset = offset;
-                    offset = offset_past(res, offset);
-                    ssa.nodes[node].insts.push(inst);
-                    // A move renames.
-                    if let Residual::ExecWindow(w) = res && w.name() == "Move" {
-                        let Inst { uses, defs, .. } = &ssa.insts[inst];
-                        classes.union(uses[0], defs[0].1);
+                    // Every jump into the block, from outside the region too, delivers its equal
+                    // slots as one value.
+                    let b = exposed[entries.iter().position(|&entry| entry == node).unwrap()];
+                    union_equal(&mut classes, &blocks[b], &current);
+                }
+                NodeKind::Exit(target) => {
+                    let all: Vec<Value> = (0..vars.len()).map(|var| top(&current, var)).collect();
+                    graph.emit(JitResidual::Exit(target), all, []);
+                }
+                NodeKind::Ebb(Ebb { start, end, .. }) => {
+                    let block = &blocks[node_block[node]];
+                    if start == 0 {
+                        union_equal(&mut classes, block, &current);
                     }
-                    for &(var, value) in &ssa.insts[inst].defs.clone() {
-                        current[var_index[&var]].push(value);
-                    }
-                    defined.extend(def_vars.iter().copied());
-                    if !ends_segment(res) {
-                        upsilons_at = ssa.nodes[node].insts.len();
+                    let mut offset = node_offset[node];
+                    for res in &block.residuals[start..end] {
+                        touch(res, offset).variables(&slot_var, vars.len(), &mut use_vars, &mut def_vars);
+                        uses.clear();
+                        uses.extend(use_vars.iter().map(|&var| top(&current, var)));
+                        if ends_segment(res) {
+                            // Emitted after the Upsilons.
+                            debug_assert!(def_vars.is_empty(), "a residual ending its segment defines a value: {res}");
+                            control = Some((res, offset, uses.clone()));
+                            break;
+                        }
+                        let inst = graph.emit(JitResidual::Residual(res.clone()), uses.iter().copied(), def_vars.iter().map(|&var| vars[var]));
+                        graph.insts[inst].offset = offset;
+                        offset = offset_past(res, offset);
+                        let defs = graph.insts[inst].defs.clone();
+                        // A move renames.
+                        if let Residual::ExecWindow(w) = res && w.name() == "Move" {
+                            classes.union(uses[0], Value(defs.start));
+                        }
+                        for (value, &var) in defs.zip(&def_vars) {
+                            current[var].push(Value(value));
+                            pushed.push(var);
+                        }
                     }
                 }
+                NodeKind::Start | NodeKind::Edge { .. } => {}
             }
-            let mut upsilons = Vec::new();
-            for &succ in &ssa.nodes[node].succs.clone() {
-                for &var in &phis[succ] {
-                    let value = *current[var].last().expect("a value for every variable");
-                    upsilons.push(ssa.inst(JitResidual::Upsilon { phi: phi_values[succ][&var] }, vec![value], &[]));
+            for edge in succs(node) {
+                for var in phis.row(edge.to) {
+                    let phi = Value(phi_value[edge.to * vars.len() + var]);
+                    graph.emit(JitResidual::Upsilon { phi }, [top(&current, var)], []);
                 }
             }
-            ssa.nodes[node].insts.splice(upsilons_at..upsilons_at, upsilons);
-            pushed[node] = defined;
+            if let Some((res, offset, uses)) = control {
+                let inst = graph.emit(JitResidual::Residual(res.clone()), uses, []);
+                graph.insts[inst].offset = offset;
+            }
+            graph.end();
             walk.push((node, true));
-            for &child in children[node].iter().rev() {
-                walk.push((child, false));
-            }
+            let children = &child_list[child_start[node] as usize..child_start[node + 1] as usize];
+            walk.extend(children.iter().rev().map(|&child| (child, false)));
         }
-        ssa.classes = classes.numbered(ssa.values.len());
+        let classes = classes.numbered(graph.values.len());
         drop(stage);
-        ssa
+        Ssa {
+            nodes: graph.nodes,
+            insts: graph.insts,
+            uses: graph.uses,
+            values: graph.values,
+            edges,
+            preds,
+            idom,
+            vars,
+            classes,
+            exposed: exposed.iter().map(|&b| blocks[b].id).collect(),
+        }
+    }
+
+    pub fn uses(&self, inst: InstId) -> &[Value] {
+        let range = &self.insts[inst].uses;
+        &self.uses[range.start as usize..range.end as usize]
+    }
+
+    /// The values an instruction defines, each with its variable.
+    pub fn defs(&self, inst: InstId) -> impl Iterator<Item = (Var, Value)> + '_ {
+        self.insts[inst].defs.clone().map(|value| (self.values[value as usize].1, Value(value)))
+    }
+
+    /// The value an instruction defines of `var`.
+    pub fn def(&self, inst: InstId, var: Var) -> Option<Value> {
+        self.defs(inst).find(|&(v, _)| v == var).map(|(_, value)| value)
+    }
+
+    pub fn succs(&self, node: NodeId) -> &[Edge] {
+        let range = &self.nodes[node].succs;
+        &self.edges[range.start as usize..range.end as usize]
+    }
+
+    pub fn preds(&self, node: NodeId) -> &[NodeId] {
+        let range = &self.nodes[node].preds;
+        &self.preds[range.start as usize..range.end as usize]
+    }
+
+    /// A node's instructions.
+    pub fn insts_of(&self, node: NodeId) -> Range<InstId> {
+        let range = &self.nodes[node].insts;
+        range.start as usize..range.end as usize
+    }
+
+    pub fn node_of(&self, inst: InstId) -> NodeId {
+        self.insts[inst].node
     }
 
     /// The value an instruction uses for the slot its residual's operand `slot` names.
     pub fn operand_use(&self, inst: InstId, slot: usize) -> Option<Value> {
-        let inst = &self.insts[inst];
-        let var = Var::Slot(slot.wrapping_add(inst.offset));
-        inst.uses.iter().copied().find(|&value| self.values[value.0 as usize].1 == var)
+        let var = Var::Slot(slot.wrapping_add(self.insts[inst].offset));
+        self.uses(inst).iter().copied().find(|&value| self.values[value.0 as usize].1 == var)
     }
 
-    /// Make instruction `at` `op`, using `uses`, in place: its definitions stay as they are. A
-    /// `Nop` uses nothing. See `crate::ssa_passes`.
-    pub fn become_op(&mut self, at: InstId, op: JitResidual, uses: Vec<Value>) {
-        let inst = &mut self.insts[at];
-        inst.uses = if matches!(op, JitResidual::Nop) { Vec::new() } else { uses };
-        inst.op = op;
+    /// The value `var` holds just before instruction `at`: the last definition of it before `at` in
+    /// its node, else the last in its node's immediate dominator, and so on up. A node without a
+    /// Phi of `var` is reached by one value of it, which its immediate dominator has last.
+    pub fn value_before(&self, at: InstId, var: Var) -> Value {
+        let mut node = self.node_of(at);
+        let mut insts = self.insts_of(node).start..at;
+        loop {
+            if let Some(value) = insts.clone().rev().find_map(|inst| self.def(inst, var)) {
+                return value;
+            }
+            assert_ne!(node, START, "no value of {var} before instruction {at}");
+            node = self.idom[node];
+            insts = self.insts_of(node);
+        }
     }
 
     /// A value's e-class.
     pub fn class(&self, value: Value) -> EClass {
         self.classes[value.0 as usize]
-    }
-
-    /// Merge each pair of e-classes `same` names into one, numbered again: whether any two were
-    /// apart.
-    pub fn merge_classes(&mut self, same: &[(EClass, EClass)]) -> bool {
-        let count = |classes: &[EClass]| classes.iter().map(|class| class.0 + 1).max().unwrap_or(0);
-        let before = count(&self.classes);
-        // Each e-class's first value stands for it.
-        let mut first: HashMap<EClass, Value, FxBuildHasher> = HashMap::default();
-        let mut classes = UnionFind::default();
-        for (value, &class) in self.classes.iter().enumerate() {
-            let value = Value(value as u32);
-            classes.union(*first.entry(class).or_insert(value), value);
-        }
-        for (a, b) in same {
-            classes.union(first[a], first[b]);
-        }
-        self.classes = classes.numbered(self.values.len());
-        count(&self.classes) != before
-    }
-
-    /// Append an instruction defining a new value of each of `defs`.
-    fn inst(&mut self, op: JitResidual, uses: Vec<Value>, defs: &[usize]) -> InstId {
-        let id = self.insts.len();
-        let defs = defs.iter().map(|&var| {
-            self.values.push((id, self.vars[var]));
-            (self.vars[var], Value(self.values.len() as u32 - 1))
-        }).collect();
-        self.insts.push(Inst { op, uses, defs, offset: 0 });
-        id
     }
 
     /// Whether node `a` dominates node `b`.
@@ -830,22 +994,45 @@ impl Ssa {
         upsilons
     }
 
+    /// `value`, through the identities naming it.
+    pub fn through_identity(&self, mut value: Value) -> Value {
+        loop {
+            let inst = self.values[value.0 as usize].0;
+            match self.insts[inst].op {
+                JitResidual::Identity => value = self.uses(inst)[0],
+                _ => return value,
+            }
+        }
+    }
+
+    /// The Upsilon into `phi` on the edge from `pred`: in `pred`, or for a block on an edge, in it
+    /// or in the node the edge is from.
+    fn upsilon_from(&self, pred: NodeId, phi: Value) -> Option<InstId> {
+        let mut at = pred;
+        loop {
+            if let Some(upsilon) = self.insts_of(at).find(|&inst| self.insts[inst].op.upsilon_phi() == Some(phi)) {
+                return Some(upsilon);
+            }
+            match self.nodes[at].kind {
+                NodeKind::Edge { .. } => at = self.preds(at)[0],
+                _ => return None,
+            }
+        }
+    }
+
     /// Check the invariants of the form: each use dominated by its definition, each Phi stored
-    /// into, each Upsilon storing into a Phi, and the state used by whatever defines it.
+    /// into on every edge into its node, each Upsilon storing into a Phi, and the state used by
+    /// whatever defines it.
     pub fn verify(&self) {
-        let mut at = vec![(usize::MAX, 0); self.insts.len()];
-        for (node, n) in self.nodes.iter().enumerate() {
-            for (i, &inst) in n.insts.iter().enumerate() {
-                assert_eq!(at[inst].0, usize::MAX, "instruction {inst} in two nodes");
-                at[inst] = (node, i);
+        for node in 0..self.nodes.len() {
+            for inst in self.insts_of(node) {
+                assert_eq!(self.insts[inst].node, node, "instruction {inst} in node {node}");
             }
         }
         // Each node's interval in a walk of the dominator tree: a node dominates those within its own.
-        let mut children = vec![Vec::new(); self.nodes.len()];
-        for node in 1..self.nodes.len() {
-            children[self.idom[node]].push(node);
-        }
-        let (mut enter, mut exit) = (vec![0; self.nodes.len()], vec![0; self.nodes.len()]);
+        let n = self.nodes.len();
+        let (child_start, child_list) = grouped(n, (1..n).map(|node| (self.idom[node], node)));
+        let (mut enter, mut exit) = (vec![0; n], vec![0; n]);
         let (mut clock, mut walk) = (0, vec![(START, false)]);
         while let Some((node, done)) = walk.pop() {
             clock += 1;
@@ -855,64 +1042,100 @@ impl Ssa {
             }
             enter[node] = clock;
             walk.push((node, true));
-            walk.extend(children[node].iter().map(|&child| (child, false)));
+            walk.extend(child_list[child_start[node] as usize..child_start[node + 1] as usize].iter().map(|&child| (child, false)));
         }
         for (id, inst) in self.insts.iter().enumerate() {
-            let (node, i) = at[id];
-            assert_ne!(node, usize::MAX, "instruction {id} in no node");
-            for &value in &inst.uses {
-                let (def_node, def_i) = at[self.values[value.0 as usize].0];
-                let dominated = if def_node == node { def_i < i } else { enter[def_node] < enter[node] && exit[node] < exit[def_node] };
-                assert!(dominated, "{value}, used by {} in node {node}, isn't dominated by its definition in node {def_node}", inst.op);
+            for &value in self.uses(id) {
+                let def = self.values[value.0 as usize].0;
+                assert_ne!(def, usize::MAX, "{value}, used by {}, is never defined", inst.op);
+                let def_node = self.insts[def].node;
+                let dominated = if def_node == inst.node { def < id } else { enter[def_node] < enter[inst.node] && exit[inst.node] < exit[def_node] };
+                assert!(dominated, "{value}, used by {} in node {}, isn't dominated by its definition in node {def_node}", inst.op, inst.node);
             }
             if let Some(phi) = inst.op.upsilon_phi() {
                 assert!(self.insts[self.values[phi.0 as usize].0].op.is_phi(), "{} stores into {phi}, not a Phi", inst.op);
             }
-            let defines_state = inst.defs.iter().any(|&(var, _)| var == Var::State);
-            if defines_state && !matches!(inst.op, JitResidual::Phi(_) | JitResidual::Incoming(_)) {
-                assert!(inst.uses.iter().any(|&value| self.values[value.0 as usize].1 == Var::State), "{} defines the state without using it", inst.op);
-            }
-        }
-        let upsilons = self.upsilons();
-        for inst in &self.insts {
             if inst.op.is_phi() {
-                assert!(upsilons.contains_key(&inst.defs[0].1), "{} stored into by no Upsilon", inst.defs[0].1);
+                let phi = Value(inst.defs.start);
+                for &pred in self.preds(inst.node) {
+                    assert!(self.upsilon_from(pred, phi).is_some(), "{phi}, a Phi of node {}, stored into by nothing on the edge from node {pred}", inst.node);
+                }
+            }
+            let defines_state = self.defs(id).any(|(var, _)| var == Var::State);
+            if defines_state && !matches!(inst.op, JitResidual::Phi(_) | JitResidual::Incoming(_) | JitResidual::Identity) {
+                assert!(self.uses(id).iter().any(|&value| self.values[value.0 as usize].1 == Var::State), "{} defines the state without using it", inst.op);
             }
         }
     }
 }
 
-/// Rewrites of a graph's residuals, held until a rebuild applies them all in one forward walk.
-/// See docs/jit-ssa-rewriter.md.
+/// What a `Rewriter` does to an instruction.
+#[derive(Debug, Clone)]
+pub(crate) enum Action {
+    /// The instruction, an op using the values given, defining what it did if `defines`, else
+    /// nothing.
+    Replace { op: JitResidual, uses: Vec<Value>, defines: bool },
+    /// Hoisted out of its cycle: see `Rewriter::hoist`.
+    Hoist,
+}
+
+/// An instruction inserted before another: the values it uses, and for each variable it defines,
+/// the value reaching it, which its own replaces where it dominates.
+#[derive(Debug, Clone)]
+pub(crate) struct Inserted {
+    op: JitResidual,
+    uses: Vec<Value>,
+    defs: Vec<(Var, Value)>,
+    offset: usize,
+}
+
+/// Rewrites of a graph, held until a rebuild copies the graph applying them all in one walk. See
+/// Note [Region SSA] and docs/jit-ssa-rewriter.md.
 #[derive(Default)]
 pub struct Rewriter {
-    /// The residuals inserted before each instruction, in the order they were inserted.
-    before: HashMap<InstId, Vec<Residual>, FxBuildHasher>,
-    replaced: HashMap<InstId, JitResidual, FxBuildHasher>,
+    pub(crate) actions: Vec<(InstId, Action)>,
+    pub(crate) inserts: Vec<(InstId, Inserted)>,
+    pub(crate) same: Vec<(EClass, EClass)>,
 }
 
 impl Rewriter {
-    /// Insert `res` before instruction `at`, after what was inserted there already. A guard goes
-    /// in with its side exit, by `insert_guard_before`.
-    pub fn insert_before(&mut self, at: InstId, res: Residual) {
+    /// Insert residual `res` before instruction `at`, after what was inserted there already, using
+    /// what reaches `at`. A guard goes in with its side exit, by `insert_guard_before`.
+    pub fn insert_before(&mut self, ssa: &Ssa, at: InstId, res: Residual) {
         assert!(!is_guard(&res), "a guard inserted without its side exit: {res}");
-        self.before.entry(at).or_default().push(res);
+        self.insert(ssa, at, res);
+    }
+
+    fn insert(&mut self, ssa: &Ssa, at: InstId, res: Residual) {
+        let (uses, vars) = ssa.reaching(at, &res);
+        let defs = vars.into_iter().map(|var| (var, ssa.value_before(at, var))).collect();
+        let offset = ssa.insts[at].offset;
+        self.inserts.push((at, Inserted { op: JitResidual::Residual(res), uses, defs, offset }));
     }
 
     /// Insert `guard` and its side exit `exit` before instruction `at`.
-    pub fn insert_guard_before(&mut self, at: InstId, guard: Residual, exit: Residual) {
+    pub fn insert_guard_before(&mut self, ssa: &Ssa, at: InstId, guard: Residual, exit: Residual) {
         assert!(is_guard(&guard), "not a guard: {guard}");
-        self.before.entry(at).or_default().extend([guard, exit]);
+        self.insert(ssa, at, guard);
+        self.insert(ssa, at, exit);
     }
 
-    /// Replace instruction `at` with `op`: a residual, or `Nop` to remove it.
-    pub fn replace(&mut self, at: InstId, op: JitResidual) {
-        assert!(matches!(op, JitResidual::Residual(_) | JitResidual::Nop), "a residual or a Nop, not {op}");
-        self.replaced.insert(at, op);
+    /// Replace instruction `at` with residual `res`, using what reaches `at`. It defines what `at`
+    /// did, or nothing.
+    pub fn replace(&mut self, ssa: &Ssa, at: InstId, res: Residual) {
+        let (uses, defs) = ssa.reaching(at, &res);
+        let defines = !defs.is_empty();
+        assert!(!defines || ssa.defs(at).map(|(var, _)| var).eq(defs.iter().copied()), "{res} defines other than what it replaces did");
+        self.actions.push((at, Action::Replace { op: JitResidual::Residual(res), uses, defines }));
+    }
+
+    /// Replace instruction `at` with `op` using `uses`, defining what it did.
+    pub fn replace_with(&mut self, at: InstId, op: JitResidual, uses: Vec<Value>) {
+        self.actions.push((at, Action::Replace { op, uses, defines: true }));
     }
 
     pub fn remove(&mut self, at: InstId) {
-        self.replace(at, JitResidual::Nop);
+        self.actions.push((at, Action::Replace { op: JitResidual::Nop, uses: Vec::new(), defines: false }));
     }
 
     /// Remove the guard `at` and its side exit, `exit`.
@@ -921,77 +1144,21 @@ impl Rewriter {
         self.remove(exit);
     }
 
+    /// Hoist instruction `at`, invariant in its cycle, which has a header, out of the cycle: a copy
+    /// of it on each edge entering the cycle, the copies merged by a new Phi of the header, which
+    /// the cycle's own edges into the header store again, and `at` that Phi's identity.
+    pub fn hoist(&mut self, at: InstId) {
+        self.actions.push((at, Action::Hoist));
+    }
+
+    /// The two e-classes are one value on every path.
+    pub fn same(&mut self, a: EClass, b: EClass) {
+        self.same.push((a, b));
+    }
+
     /// Whether it holds no rewrite.
     pub fn is_empty(&self) -> bool {
-        self.before.is_empty() && self.replaced.is_empty()
-    }
-}
-
-impl Ssa {
-    /// The graph `rewriter`'s rewrites make of this one: the region's blocks rewritten in one walk
-    /// forward from its entry, then built again. A block the walk doesn't reach is dropped. See
-    /// docs/jit-ssa-rewriter.md.
-    pub fn rebuild(&self, rewriter: &Rewriter) -> Ssa {
-        // Each block's residual instructions, in order.
-        let mut of_block: HashMap<BlockId, Vec<InstId>, FxBuildHasher> = HashMap::default();
-        for n in &self.nodes {
-            if let NodeKind::Ebb(Ebb { block, .. }) = n.kind {
-                let insts = of_block.entry(block).or_default();
-                insts.extend(n.insts.iter().copied().filter(|&inst| matches!(self.insts[inst].op, JitResidual::Residual(_))));
-            }
-        }
-        for at in rewriter.before.keys().chain(rewriter.replaced.keys()) {
-            assert!(matches!(self.insts[*at].op, JitResidual::Residual(_)), "a rewrite of {}, not a residual", self.insts[*at].op);
-        }
-        let info: HashMap<BlockId, &BlockInfo, FxBuildHasher> = self.blocks.iter().map(|block| (block.id, block)).collect();
-        let entry = self.blocks[0].clone();
-        let mut rewritten: Vec<(BlockInfo, Vec<Residual>)> = Vec::new();
-        let mut seen: HashSet<BlockId, FxBuildHasher> = HashSet::default();
-        seen.insert(entry.id);
-        let mut work = std::collections::VecDeque::from([entry]);
-        while let Some(block) = work.pop_front() {
-            let insts = &of_block[&block.id];
-            let mut residuals = Vec::with_capacity(insts.len());
-            for (i, &inst) in insts.iter().enumerate() {
-                let JitResidual::Residual(old) = &self.insts[inst].op else { unreachable!() };
-                let side_exit = i > 0 && insts.get(i - 1).is_some_and(|&prev| matches!(&self.insts[prev].op, JitResidual::Residual(res) if is_guard(res)));
-                assert!(!side_exit || !rewriter.before.contains_key(&inst), "an insertion before a guard's side exit: {old}");
-                residuals.extend(rewriter.before.get(&inst).into_iter().flatten().cloned());
-                match rewriter.replaced.get(&inst) {
-                    None => residuals.push(old.clone()),
-                    Some(JitResidual::Residual(new)) => {
-                        assert!(is_guard(old) || !is_guard(new), "{old} replaced by a guard, {new}: insert the guard with its side exit");
-                        if is_guard(old) && !is_guard(new) {
-                            assert!(matches!(insts.get(i + 1).and_then(|exit| rewriter.replaced.get(exit)), Some(JitResidual::Nop)), "{old} replaced by {new}, its side exit kept");
-                        }
-                        residuals.push(new.clone());
-                    }
-                    Some(_) => {
-                        if is_guard(old) {
-                            assert!(matches!(insts.get(i + 1).and_then(|exit| rewriter.replaced.get(exit)), Some(JitResidual::Nop)), "{old} removed, its side exit kept");
-                        }
-                    }
-                }
-            }
-            residuals.truncate(runs_to(&residuals));
-            let last = residuals.last().unwrap_or_else(|| panic!("block {} rewritten to nothing", block.id.0));
-            assert!(!is_guard(last), "block {} ends in a guard", block.id.0);
-            let mut offset = block.offset;
-            for res in &residuals {
-                offset = offset_past(res, offset);
-                for target in jump_targets(res) {
-                    if let Some(&target) = info.get(&target) && seen.insert(target.id) {
-                        work.push_back(BlockInfo { offset, ..target.clone() });
-                    }
-                }
-            }
-            rewritten.push((block, residuals));
-        }
-        let blocks: Vec<RegionBlock> = rewritten
-            .iter()
-            .map(|(block, residuals)| RegionBlock { id: block.id, pc: block.pc, residuals, offset: block.offset, equal: block.equal.clone() })
-            .collect();
-        Ssa::build(&blocks)
+        self.actions.is_empty() && self.inserts.is_empty() && self.same.is_empty()
     }
 }
 
@@ -1000,9 +1167,16 @@ impl Ssa {
 /// then dominates every node of it.
 #[derive(Debug, Clone)]
 pub struct Cycle {
-    pub nodes: BTreeSet<NodeId>,
+    /// Its nodes, in order.
+    pub nodes: Vec<NodeId>,
     pub entries: Vec<(NodeId, NodeId)>,
     pub header: Option<NodeId>,
+}
+
+impl Cycle {
+    pub fn contains(&self, node: NodeId) -> bool {
+        self.nodes.binary_search(&node).is_ok()
+    }
 }
 
 impl Ssa {
@@ -1021,12 +1195,12 @@ impl Ssa {
             let mut stack = vec![(root, 0)];
             while let Some((node, next)) = stack.last_mut() {
                 let node = *node;
-                match self.nodes[node].succs.get(*next) {
-                    Some(&succ) => {
+                match self.succs(node).get(*next) {
+                    Some(edge) => {
                         *next += 1;
-                        if !seen[succ] {
-                            seen[succ] = true;
-                            stack.push((succ, 0));
+                        if !seen[edge.to] {
+                            seen[edge.to] = true;
+                            stack.push((edge.to, 0));
                         }
                     }
                     None => {
@@ -1042,25 +1216,26 @@ impl Ssa {
             if component[root] != usize::MAX {
                 continue;
             }
-            let mut nodes = BTreeSet::new();
+            let mut nodes = Vec::new();
             let mut work = vec![root];
             component[root] = root;
             while let Some(node) = work.pop() {
-                nodes.insert(node);
-                for &pred in &self.nodes[node].preds {
+                nodes.push(node);
+                for &pred in self.preds(node) {
                     if component[pred] == usize::MAX {
                         component[pred] = root;
                         work.push(pred);
                     }
                 }
             }
-            let cyclic = nodes.len() > 1 || self.nodes[root].succs.contains(&root);
+            nodes.sort_unstable();
+            let cyclic = nodes.len() > 1 || self.succs(root).iter().any(|edge| edge.to == root);
             if !cyclic {
                 continue;
             }
             let entries: Vec<(NodeId, NodeId)> = nodes
                 .iter()
-                .flat_map(|&node| self.nodes[node].preds.iter().filter(|pred| !nodes.contains(pred)).map(move |&pred| (pred, node)))
+                .flat_map(|&node| self.preds(node).iter().filter(|pred| nodes.binary_search(pred).is_err()).map(move |&pred| (pred, node)))
                 .collect();
             let header = entries.first().map(|&(_, header)| header).filter(|&header| entries.iter().all(|&(_, to)| to == header));
             cycles.push(Cycle { nodes, entries, header });
@@ -1068,116 +1243,537 @@ impl Ssa {
         cycles
     }
 
-    /// `value`, through the identities naming it.
-    pub fn through_identity(&self, mut value: Value) -> Value {
-        while let inst @ Inst { op: JitResidual::Identity, .. } = &self.insts[self.values[value.0 as usize].0] {
-            value = inst.uses[0];
-        }
-        value
-    }
-
-    /// The node an instruction is in.
-    pub fn node_of(&self, inst: InstId) -> NodeId {
-        self.nodes.iter().position(|n| n.insts.contains(&inst)).expect("an instruction in a node")
-    }
-
-    /// Where an instruction goes at the end of `node`: before the residual ending it, if one does.
-    fn end_of(&self, node: NodeId) -> usize {
-        let insts = &self.nodes[node].insts;
-        match insts.last() {
-            Some(&last) if matches!(&self.insts[last].op, JitResidual::Residual(res) if ends_segment(res)) => insts.len() - 1,
-            _ => insts.len(),
-        }
-    }
-
-    /// The node code on the edge from `from` to `to` goes in: `from` itself if it has no other
-    /// successor, else a block on the edge, made if it isn't already.
-    fn edge_node(&mut self, from: NodeId, to: NodeId) -> NodeId {
-        if self.nodes[from].succs.len() == 1 {
-            return from;
-        }
-        // The edge's label stays on `from`'s edge, now into the block.
-        let edge = self.nodes.len();
-        self.nodes.push(Node { kind: NodeKind::Edge { from, to }, insts: Vec::new(), succs: vec![to], labels: vec![String::new()], preds: vec![from] });
-        let succ = self.nodes[from].succs.iter().position(|&succ| succ == to).expect("an edge");
-        self.nodes[from].succs[succ] = edge;
-        let pred = self.nodes[to].preds.iter().position(|&pred| pred == from).unwrap();
-        self.nodes[to].preds[pred] = edge;
-        self.idom.push(from);
-        edge
-    }
-
-    /// The value the edge into `cycle`'s header from `pred` gives `value`, an operand of an
-    /// instruction invariant in it: a Phi of the header, what the edge stores into it, else itself.
-    pub fn on_entry(&self, value: Value, pred: NodeId, cycle: &Cycle) -> Value {
-        let header = cycle.header.expect("a cycle with a header");
-        let source = self.through_identity(value);
-        let def = self.values[source.0 as usize].0;
-        if !(self.insts[def].op.is_phi() && self.nodes[header].insts.contains(&def)) {
-            return value;
-        }
-        // An edge's Upsilons are in its source, or in the node the edge's block is on.
-        let mut at = pred;
-        loop {
-            let stored = self.nodes[at].insts.iter().find(|&&inst| self.insts[inst].op.upsilon_phi() == Some(source));
-            if let Some(&upsilon) = stored {
-                return self.insts[upsilon].uses[0];
-            }
-            match self.nodes[at].kind {
-                NodeKind::Edge { from, .. } => at = from,
-                _ => panic!("no Upsilon into {source} on the edge from n{pred}"),
+    /// The values `res`, at instruction `at`'s frame offset, uses as they reach `at`, and the
+    /// variables it defines. It names only slots that are variables already: a rewrite adds none.
+    fn reaching(&self, at: InstId, res: &Residual) -> (Vec<Value>, Vec<Var>) {
+        let mut slot_var = [None; 256];
+        for (i, &var) in self.vars.iter().enumerate() {
+            if let Var::Slot(slot) = var {
+                slot_var[slot] = Some(i);
             }
         }
+        let touched = touch(res, self.insts[at].offset);
+        for slot in touched.reads.iter().chain(touched.writes.iter()) {
+            assert!(slot_var[slot].is_some(), "{res} names slot {slot}, which isn't a variable");
+        }
+        let (mut uses, mut defs) = (Vec::new(), Vec::new());
+        touched.variables(&slot_var, self.vars.len(), &mut uses, &mut defs);
+        (uses.iter().map(|&var| self.value_before(at, self.vars[var])).collect(), defs.iter().map(|&var| self.vars[var]).collect())
     }
 
-    /// Hoist instruction `at`, invariant in `cycle`, out of it: a copy of it on each edge entering
-    /// it, the copies merged by a new Phi of its header, which the cycle's own edges into the
-    /// header store again, and `at` that Phi's identity. See `crate::ssa_passes::licm`.
-    pub fn hoist(&mut self, at: InstId, cycle: &Cycle) {
-        let header = cycle.header.expect("a cycle with a header");
-        let Inst { op, uses, defs, offset } = self.insts[at].clone();
-        let [(var, old)] = defs[..] else { panic!("hoisting an instruction of one output") };
-        let var_index = self.vars.iter().position(|&v| v == var).expect("a variable");
-        let phi = self.inst(JitResidual::Phi(var), Vec::new(), &[var_index]);
-        self.nodes[header].insts.insert(0, phi);
-        let merged = self.insts[phi].defs[0].1;
-        for &(pred, _) in &cycle.entries {
-            let copied = uses.iter().map(|&value| self.on_entry(value, pred, cycle)).collect();
-            let node = self.edge_node(pred, header);
-            let copy = self.inst(op.clone(), copied, &[var_index]);
-            self.insts[copy].offset = offset;
-            let upsilon = self.inst(JitResidual::Upsilon { phi: merged }, vec![self.insts[copy].defs[0].1], &[]);
-            let end = self.end_of(node);
-            self.nodes[node].insts.splice(end..end, [copy, upsilon]);
+    /// The first node of block `block`.
+    fn node_of_block(&self, block: BlockId) -> Option<NodeId> {
+        self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Ebb(ebb) if ebb.block == block && ebb.start == 0))
+    }
+
+    /// The graph `rewriter`'s rewrites make of this one: a walk from the start copying each node
+    /// it reaches into a new graph, in the order it reaches them, rewriting their instructions as
+    /// it goes. A node the walk doesn't reach is gone, and so is code past a jump rewritten into a
+    /// node. See Note [Region SSA].
+    pub fn rebuild(&self, rewriter: &Rewriter) -> Ssa {
+        let mut actions: Vec<Option<&Action>> = vec![None; self.insts.len()];
+        for (at, action) in &rewriter.actions {
+            actions[*at] = Some(action);
         }
-        for pred in self.nodes[header].preds.clone() {
-            if cycle.nodes.contains(&pred) {
-                let upsilon = self.inst(JitResidual::Upsilon { phi: merged }, vec![merged], &[]);
-                let end = self.end_of(pred);
-                self.nodes[pred].insts.insert(end, upsilon);
+        let (before_start, before_list) = grouped(self.insts.len(), rewriter.inserts.iter().enumerate().map(|(i, &(at, _))| (at, i)));
+        self.check_guards(&actions, &before_start);
+        let cycles = if rewriter.actions.iter().any(|(_, action)| matches!(action, Action::Hoist)) { self.cycles() } else { Vec::new() };
+        let hoisted = rewriter
+            .actions
+            .iter()
+            .filter(|(_, action)| matches!(action, Action::Hoist))
+            .map(|&(at, _)| {
+                let cycle = cycles.iter().position(|cycle| cycle.contains(self.node_of(at))).expect("a hoisted instruction's cycle");
+                Hoisted { at, cycle, header: cycles[cycle].header.expect("a hoisted instruction's cycle's header"), phi: None }
+            })
+            .collect();
+        let mut copy = Copy {
+            old: self,
+            rewriter,
+            actions,
+            before: (before_start, before_list),
+            cycles,
+            hoisted,
+            graph: Builder::default(),
+            new_value: vec![u32::MAX; self.values.len()],
+            new_node: vec![usize::MAX; self.nodes.len()],
+            queue: VecDeque::new(),
+            replaced: Vec::new(),
+        };
+        copy.reach(START);
+        while let Some(node) = copy.queue.pop_front() {
+            copy.node(node);
+        }
+        copy.finish()
+    }
+
+    /// The guard rules a rebuild keeps: nothing before a guard's side exit, a guard removed or made
+    /// another op only with its side exit, and nothing made a guard but by inserting it with its
+    /// side exit. See docs/jit-ssa-rewriter.md.
+    fn check_guards(&self, actions: &[Option<&Action>], before_start: &[u32]) {
+        let first_residual = |node: NodeId| self.insts_of(node).find(|&inst| matches!(self.insts[inst].op, JitResidual::Residual(_)));
+        for node in 0..self.nodes.len() {
+            let Some(guard) = self.insts_of(node).last().filter(|&inst| self.insts[inst].op.is_guard()) else { continue };
+            let exit = self.succs(node).iter().find(|edge| edge.label == "fail").and_then(|edge| first_residual(edge.to));
+            if let Some(exit) = exit {
+                assert!(before_start[exit] == before_start[exit + 1], "an insertion before a guard's side exit: {}", self.insts[exit].op);
+            }
+            let exit_removed = exit.is_some_and(|exit| matches!(actions[exit], Some(Action::Replace { op: JitResidual::Nop, .. })));
+            match actions[guard] {
+                Some(Action::Replace { op, .. }) if !op.is_guard() => {
+                    assert!(exit_removed, "{} replaced by {op}, its side exit kept", self.insts[guard].op)
+                }
+                _ => {}
             }
         }
-        self.insts[at].op = JitResidual::Identity;
-        self.insts[at].uses = vec![merged];
-        // Each new value an e-class of its own, then the hoisted value the Phi's.
-        let mut next = self.classes.iter().map(|class| class.0 + 1).max().unwrap_or(0);
-        while self.classes.len() < self.values.len() {
-            self.classes.push(EClass(next));
-            next += 1;
+        for (inst, action) in actions.iter().enumerate() {
+            if let Some(Action::Replace { op, .. }) = action {
+                assert!(self.insts[inst].op.is_guard() || !op.is_guard(), "{} replaced by a guard, {op}: insert the guard with its side exit", self.insts[inst].op);
+            }
         }
-        self.merge_classes(&[(self.class(old), self.class(merged))]);
+    }
+}
+
+/// A hoisted instruction of a rebuild: its cycle, and its new Phi at the cycle's header.
+struct Hoisted {
+    at: InstId,
+    cycle: usize,
+    header: NodeId,
+    phi: Option<Value>,
+}
+
+/// An instruction of a node being copied, as the rewrites leave it.
+#[derive(Clone, Copy)]
+enum Item<'a> {
+    Old(InstId),
+    Replaced(InstId, &'a JitResidual, &'a [Value], bool),
+    Hoisted(usize),
+    Inserted(&'a Inserted),
+}
+
+/// A rebuild's walk: the old graph and its rewrites, the new graph, and what of the old it has
+/// copied.
+struct Copy<'a> {
+    old: &'a Ssa,
+    rewriter: &'a Rewriter,
+    actions: Vec<Option<&'a Action>>,
+    /// The insertions before each old instruction, grouped.
+    before: (Vec<u32>, Vec<usize>),
+    cycles: Vec<Cycle>,
+    hoisted: Vec<Hoisted>,
+    graph: Builder,
+    /// Each old value's new one, and each old node's.
+    new_value: Vec<u32>,
+    new_node: Vec<NodeId>,
+    queue: VecDeque<NodeId>,
+    /// Each inserted definition: the old value it replaces, its own, and where it was inserted.
+    replaced: Vec<(Value, Value, InstId)>,
+}
+
+impl<'a> Copy<'a> {
+    /// The new value an old instruction at `at` uses for old value `value`: the latest insertion
+    /// replacing it whose place dominates `at`, else its copy.
+    fn use_at(&mut self, value: Value, at: InstId) -> Value {
+        let old = self.old;
+        let dominating = self.replaced.iter().rev().find(|&&(of, _, place)| {
+            of == value && if old.node_of(place) == old.node_of(at) { place <= at } else { old.dominates(old.node_of(place), old.node_of(at)) }
+        });
+        match dominating {
+            Some(&(_, new, _)) => new,
+            None => self.value(value),
+        }
+    }
+
+    /// An old node's new one, made and queued when first reached.
+    fn reach(&mut self, node: NodeId) -> NodeId {
+        if self.new_node[node] == usize::MAX {
+            self.new_node[node] = self.graph.node(self.old.nodes[node].kind);
+            self.queue.push_back(node);
+        }
+        self.new_node[node]
+    }
+
+    /// An old value's new one. A Phi's is made when first named, as an Upsilon can name it before
+    /// the walk reaches its node.
+    fn value(&mut self, value: Value) -> Value {
+        if self.new_value[value.0 as usize] == u32::MAX {
+            let (inst, var) = self.old.values[value.0 as usize];
+            assert!(self.old.insts[inst].op.is_phi(), "{value} used before the walk reached its definition");
+            self.new_value[value.0 as usize] = self.graph.value(var).0;
+        }
+        Value(self.new_value[value.0 as usize])
+    }
+
+    /// A hoisted instruction's new Phi.
+    fn hoisted_phi(&mut self, h: usize) -> Value {
+        if self.hoisted[h].phi.is_none() {
+            let var = self.old.values[self.old.insts[self.hoisted[h].at].defs.start as usize].1;
+            self.hoisted[h].phi = Some(self.graph.value(var));
+        }
+        self.hoisted[h].phi.unwrap()
+    }
+
+    fn op(&self, item: Item<'a>) -> JitResidual {
+        match item {
+            Item::Old(inst) => self.old.insts[inst].op.clone(),
+            Item::Replaced(_, op, ..) => op.clone(),
+            Item::Hoisted(_) => JitResidual::Identity,
+            Item::Inserted(inserted) => inserted.op.clone(),
+        }
+    }
+
+    /// Emit an item into the node being emitted, its old definitions' new values its own. `at` is
+    /// the old instruction it is at or inserted before.
+    fn emit(&mut self, item: Item<'a>, at: InstId) {
+        let (op, uses, old_inst, offset): (JitResidual, Vec<Value>, Option<InstId>, usize) = match item {
+            Item::Old(inst) => {
+                let op = self.old.insts[inst].op.clone();
+                if op.is_phi() {
+                    let value = self.value(Value(self.old.insts[inst].defs.start));
+                    self.graph.emit_defining(op, value);
+                    return;
+                }
+                let uses = self.old.uses(inst).to_vec();
+                (op, uses, Some(inst), self.old.insts[inst].offset)
+            }
+            Item::Replaced(_, op, uses, false) => {
+                let uses: Vec<Value> = uses.iter().map(|&value| self.use_at(value, at)).collect();
+                let inst = self.graph.emit(op.clone(), uses, []);
+                self.graph.insts[inst].offset = self.old.insts[at].offset;
+                return;
+            }
+            Item::Replaced(inst, op, uses, true) => (op.clone(), uses.to_vec(), Some(inst), self.old.insts[inst].offset),
+            Item::Hoisted(h) => {
+                let (phi, at, old) = (self.hoisted_phi(h), self.hoisted[h].at, self.old);
+                let inst = self.graph.emit(JitResidual::Identity, [phi], old.defs(at).map(|(var, _)| var));
+                self.map_defs(at, inst);
+                return;
+            }
+            Item::Inserted(inserted) => {
+                let uses: Vec<Value> = inserted.uses.iter().map(|&value| self.use_at(value, at)).collect();
+                let inst = self.graph.emit(inserted.op.clone(), uses, inserted.defs.iter().map(|&(var, _)| var));
+                self.graph.insts[inst].offset = inserted.offset;
+                for (&(_, of), new) in inserted.defs.iter().zip(self.graph.insts[inst].defs.clone()) {
+                    self.replaced.push((of, Value(new), at));
+                }
+                return;
+            }
+        };
+        let uses: Vec<Value> = uses.iter().map(|&value| self.use_at(value, at)).collect();
+        let op = match op {
+            JitResidual::Upsilon { phi } => JitResidual::Upsilon { phi: self.value(phi) },
+            op => op,
+        };
+        let old_inst = old_inst.unwrap();
+        let old = self.old;
+        let inst = self.graph.emit(op, uses, old.defs(old_inst).map(|(var, _)| var));
+        self.graph.insts[inst].offset = offset;
+        self.map_defs(old_inst, inst);
+    }
+
+    /// The old instruction's definitions are the new one's.
+    fn map_defs(&mut self, old_inst: InstId, inst: InstId) {
+        for (old, new) in self.old.insts[old_inst].defs.clone().zip(self.graph.insts[inst].defs.clone()) {
+            assert_eq!(self.new_value[old as usize], u32::MAX, "v{old} defined twice");
+            self.new_value[old as usize] = new;
+        }
+    }
+
+    /// A copy of hoisted instruction `h` on the edge from old node `pred` into its cycle's header,
+    /// reading what that edge gives the header's Phis: its value.
+    fn copy_hoisted(&mut self, h: usize, pred: NodeId) -> Value {
+        let (at, header) = (self.hoisted[h].at, self.hoisted[h].header);
+        let old = self.old;
+        let uses: Vec<Value> = old
+            .uses(at)
+            .iter()
+            .map(|&value| {
+                let source = old.through_identity(value);
+                let def = old.values[source.0 as usize].0;
+                if old.insts[def].op.is_phi() && old.node_of(def) == header {
+                    let upsilon = old.upsilon_from(pred, source).expect("an Upsilon into a header's Phi on each edge into it");
+                    self.value(old.uses(upsilon)[0])
+                } else {
+                    self.value(value)
+                }
+            })
+            .collect();
+        let inst = self.graph.emit(old.insts[at].op.clone(), uses, old.defs(at).map(|(var, _)| var));
+        self.graph.insts[inst].offset = old.insts[at].offset;
+        Value(self.graph.insts[inst].defs.start)
+    }
+
+    /// Copy old node `node` into its new one, and nodes after it if it is split.
+    fn node(&mut self, node: NodeId) {
+        let old = self.old;
+        let n = &old.nodes[node];
+        // Its instructions as the rewrites leave them, and whether its last is gone.
+        let mut items: Vec<(Item<'a>, InstId)> = Vec::new();
+        let mut last_removed = false;
+        for inst in old.insts_of(node) {
+            let (start, list) = &self.before;
+            items.extend(list[start[inst] as usize..start[inst + 1] as usize].iter().map(|&i| (Item::Inserted(&self.rewriter.inserts[i].1), inst)));
+            let item = match self.actions[inst] {
+                Some(Action::Replace { op: JitResidual::Nop, .. }) => {
+                    last_removed |= inst + 1 == n.insts.end as usize;
+                    continue;
+                }
+                None => Item::Old(inst),
+                Some(Action::Replace { op, uses, defines }) => Item::Replaced(inst, op, uses, *defines),
+                Some(Action::Hoist) => Item::Hoisted(self.hoisted.iter().position(|h| h.at == inst).unwrap()),
+            };
+            items.push((item, inst));
+        }
+        // Pieces: an instruction ending its node that isn't its last ends a piece. A guard's side
+        // exit is a piece of its own, and what follows is another; past anything else ending a
+        // node, nothing runs.
+        let mut pieces: Vec<Range<usize>> = Vec::new();
+        let (mut from, mut i) = (0, 0);
+        while i < items.len() {
+            if self.op(items[i].0).ends_segment() && i + 1 < items.len() {
+                if self.op(items[i].0).is_guard() {
+                    pieces.push(from..i + 1);
+                    pieces.push(i + 1..i + 2);
+                    from = i + 2;
+                    i += 2;
+                    continue;
+                }
+                items.truncate(i + 1);
+                break;
+            }
+            i += 1;
+        }
+        pieces.push(from..items.len());
+        // Where the last piece goes on to: a rewritten jump where it says, a removed guard where it
+        // passed, else where the node went.
+        let rewritten_jump = match items.last() {
+            Some(&(item @ (Item::Replaced(..) | Item::Inserted(_)), at)) => match self.op(item) {
+                JitResidual::Residual(res) if ends_segment(&res) && !is_guard(&res) => Some((res, at)),
+                _ => None,
+            },
+            _ => None,
+        };
+        let succs: Vec<Edge> = match &rewritten_jump {
+            Some((res, _)) => labelled_targets(res)
+                .into_iter()
+                .map(|(target, label)| Edge { to: old.node_of_block(target).expect("a jump to a block of the region"), label })
+                .collect(),
+            None if last_removed && old.succs(node).iter().any(|edge| edge.label == "pass") => {
+                old.succs(node).iter().filter(|edge| edge.label == "pass").map(|edge| Edge { to: edge.to, label: "" }).collect()
+            }
+            None => old.succs(node).to_vec(),
+        };
+        let goes_to = |to: NodeId| succs.iter().any(|edge| edge.to == to);
+        // Whether it still goes on to `to`, directly or through a block on the edge, whose Phis'
+        // Upsilons are in it.
+        let reaches = |to: NodeId| {
+            succs.iter().any(|edge| edge.to == to || matches!(old.nodes[edge.to].kind, NodeKind::Edge { .. }) && old.succs(edge.to)[0].to == to)
+        };
+
+        // Each piece's new node: the first the old node's, the rest made here.
+        let mut piece_nodes = vec![self.new_node[node]];
+        for _ in 1..pieces.len() {
+            piece_nodes.push(self.graph.node(n.kind));
+        }
+        for (p, piece) in pieces.iter().enumerate() {
+            let last = p + 1 == pieces.len();
+            let at = piece_nodes[p];
+            self.graph.begin(at);
+            if p == 0 {
+                // A header's new Phis.
+                for h in 0..self.hoisted.len() {
+                    if self.hoisted[h].header == node {
+                        let (var, phi) = (old.values[old.insts[self.hoisted[h].at].defs.start as usize].1, self.hoisted_phi(h));
+                        self.graph.emit_defining(JitResidual::Phi(var), phi);
+                    }
+                }
+            }
+            let mut control = None;
+            for &(item, place) in &items[piece.clone()] {
+                let op = self.op(item);
+                if last && op.ends_segment() {
+                    control = Some((item, place));
+                    break;
+                }
+                // An Upsilon only into a node this one still goes on to.
+                if let JitResidual::Upsilon { phi } = op
+                    && !reaches(old.node_of(old.values[phi.0 as usize].0))
+                {
+                    continue;
+                }
+                self.emit(item, place);
+            }
+            if !last {
+                // A guard's piece fails to its side exit's and passes to the piece after it; a side
+                // exit's goes where its residual does.
+                self.graph.end();
+                let op = self.op(items[piece.end - 1].0);
+                if op.is_guard() {
+                    self.graph.edge(at, piece_nodes[p + 1], "fail");
+                    self.graph.edge(at, piece_nodes[p + 2], "pass");
+                } else if let JitResidual::Residual(res) = op {
+                    for (target, label) in labelled_targets(&res) {
+                        let to = self.reach(old.node_of_block(target).expect("a jump to a block of the region"));
+                        self.graph.edge(at, to, label);
+                    }
+                }
+                continue;
+            }
+            // Hoisted instructions on the edges this node enters their cycles by, and their Phis
+            // stored again by the cycles' own edges.
+            let mut on_edges = Vec::new();
+            for h in 0..self.hoisted.len() {
+                if !goes_to(self.hoisted[h].header) {
+                    continue;
+                }
+                let phi = self.hoisted_phi(h);
+                if self.cycles[self.hoisted[h].cycle].contains(node) {
+                    self.graph.emit(JitResidual::Upsilon { phi }, [phi], []);
+                } else if succs.len() == 1 {
+                    let copy = self.copy_hoisted(h, node);
+                    self.graph.emit(JitResidual::Upsilon { phi }, [copy], []);
+                } else {
+                    on_edges.push(h);
+                }
+            }
+            // A rewritten jump stores into the Phis of each node it newly goes to what reaches it.
+            if let Some((_, place)) = rewritten_jump {
+                for edge in &succs {
+                    if old.succs(node).iter().any(|old_edge| old_edge.to == edge.to) {
+                        continue;
+                    }
+                    for phi in old.insts_of(edge.to).take_while(|&inst| old.insts[inst].op.is_phi()) {
+                        let JitResidual::Phi(var) = old.insts[phi].op else { unreachable!() };
+                        let reaching = old.value_before(place, var);
+                        let (phi, value) = (self.value(Value(old.insts[phi].defs.start)), self.use_at(reaching, place));
+                        self.graph.emit(JitResidual::Upsilon { phi }, [value], []);
+                    }
+                }
+            }
+            if let Some((control, place)) = control {
+                self.emit(control, place);
+            }
+            self.graph.end();
+            for edge in &succs {
+                let to = self.reach(edge.to);
+                let here: Vec<usize> = on_edges.iter().copied().filter(|&h| self.hoisted[h].header == edge.to).collect();
+                if here.is_empty() {
+                    self.graph.edge(at, to, edge.label);
+                    continue;
+                }
+                let block = self.graph.node(NodeKind::Edge { from: at, to });
+                self.graph.edge(at, block, edge.label);
+                self.graph.edge(block, to, "");
+                self.graph.begin(block);
+                for h in here {
+                    let phi = self.hoisted_phi(h);
+                    let copy = self.copy_hoisted(h, node);
+                    self.graph.emit(JitResidual::Upsilon { phi }, [copy], []);
+                }
+                self.graph.end();
+            }
+        }
+    }
+
+    /// The new graph: its edges laid out, its dominators found, its values' e-classes their old
+    /// values', merged as the rewrites say, and its segments numbered again.
+    fn finish(mut self) -> Ssa {
+        let old = self.old;
+        let (edges, preds) = self.graph.lay_out();
+        let n = self.graph.nodes.len();
+        // A block on an edge copied from the old graph names the old nodes: it is between its one
+        // predecessor and its one successor.
+        for node in &mut self.graph.nodes {
+            if let NodeKind::Edge { .. } = node.kind {
+                node.kind = NodeKind::Edge { from: preds[node.preds.start as usize], to: edges[node.succs.start as usize].to };
+            }
+        }
+        let nodes = &self.graph.nodes;
+        let idom = dominators(n, |node| edges[nodes[node].succs.start as usize..nodes[node].succs.end as usize].iter().map(|edge| edge.to), |node| {
+            &preds[nodes[node].preds.start as usize..nodes[node].preds.end as usize]
+        });
+        // E-classes over the old ones and, past them, one for each new value no old one is.
+        let old_classes = old.classes.iter().map(|class| class.0 as usize + 1).max().unwrap_or(0);
+        let mut origin = vec![u32::MAX; self.graph.values.len()];
+        for (old_value, &new) in self.new_value.iter().enumerate() {
+            if new != u32::MAX {
+                origin[new as usize] = old_value as u32;
+            }
+        }
+        let class_of = |value: usize| match origin[value] {
+            u32::MAX => Value((old_classes + value) as u32),
+            from => Value(old.classes[from as usize].0),
+        };
+        let mut classes = UnionFind::default();
+        for &(a, b) in &self.rewriter.same {
+            classes.union(Value(a.0), Value(b.0));
+        }
+        for h in &self.hoisted {
+            if let Some(phi) = h.phi {
+                classes.union(class_of(phi.0 as usize), Value(old.classes[old.insts[h.at].defs.start as usize].0));
+            }
+        }
+        let mut number: HashMap<u32, EClass, FxBuildHasher> = HashMap::default();
+        let classes: Vec<EClass> = (0..self.graph.values.len())
+            .map(|value| {
+                let root = classes.find(class_of(value));
+                let next = EClass(number.len() as u32);
+                *number.entry(root).or_insert(next)
+            })
+            .collect();
+        let mut ssa = Ssa {
+            nodes: self.graph.nodes,
+            insts: self.graph.insts,
+            uses: self.graph.uses,
+            values: self.graph.values,
+            edges,
+            preds,
+            idom,
+            vars: old.vars.clone(),
+            classes,
+            exposed: old.exposed.clone(),
+        };
+        ssa.renumber_segments();
+        ssa
+    }
+}
+
+impl Ssa {
+    /// Each block's segments numbered again by the residuals they hold, in the order they were.
+    fn renumber_segments(&mut self) {
+        let mut segments: Vec<(BlockId, usize, NodeId)> = self
+            .nodes
+            .iter()
+            .enumerate()
+            .filter_map(|(node, n)| match n.kind {
+                NodeKind::Ebb(ebb) => Some((ebb.block, ebb.start, node)),
+                _ => None,
+            })
+            .collect();
+        segments.sort_unstable();
+        let mut at = (BlockId(usize::MAX), 0);
+        for (block, _, node) in segments {
+            if at.0 != block {
+                at = (block, 0);
+            }
+            let residuals = self.insts_of(node).filter(|&inst| matches!(self.insts[inst].op, JitResidual::Residual(_))).count();
+            let NodeKind::Ebb(ebb) = &mut self.nodes[node].kind else { unreachable!() };
+            ebb.start = at.1;
+            ebb.end = at.1 + residuals;
+            at.1 += residuals;
+        }
     }
 }
 
 /// A stage of building a graph, a span of the trace, which ends as the next starts or when it is
 /// dropped: `ssa-graph phases` times them.
-struct Stage {
+pub(crate) struct Stage {
     #[cfg(feature = "tracing")]
     name: &'static str,
 }
 
 impl Stage {
-    fn new(name: &'static str) -> Self {
+    pub(crate) fn new(name: &'static str) -> Self {
         #[cfg(feature = "tracing")]
         crate::tracing::begin("ssa", name, &[]);
         let _ = name;
@@ -1187,7 +1783,7 @@ impl Stage {
         }
     }
 
-    fn next(&mut self, name: &'static str) {
+    pub(crate) fn next(&mut self, name: &'static str) {
         #[cfg(feature = "tracing")]
         {
             crate::tracing::end("ssa", self.name, &[]);
@@ -1236,10 +1832,10 @@ impl Ssa {
                 NodeKind::Edge { from, to } => ("edge", 0, from, to),
                 NodeKind::Ebb(Ebb { block, start, end }) => ("ebb", block.0, start, end),
             };
-            let succs = list(&mut n.succs.iter().map(|succ| succ.to_string()));
-            let labels = list(&mut n.labels.iter().map(|label| if label.is_empty() { "-".to_string() } else { label.clone() }));
+            let succs = list(&mut self.succs(node).iter().map(|edge| edge.to.to_string()));
+            let labels = list(&mut self.succs(node).iter().map(|edge| if edge.label.is_empty() { "-".to_string() } else { edge.label.to_string() }));
             let bailout = matches!(n.kind, NodeKind::Exit(_))
-                || n.insts.iter().any(|&inst| matches!(&self.insts[inst].op, JitResidual::Residual(res) if bails_out(res)));
+                || self.insts_of(node).any(|inst| matches!(&self.insts[inst].op, JitResidual::Residual(res) if bails_out(res)));
             instant("ssa", "node", &[
                 ("graph", graph.into()),
                 ("node", node.into()),
@@ -1252,15 +1848,14 @@ impl Ssa {
                 ("labels", labels.as_str().into()),
                 ("bailout", (bailout as u64).into()),
             ]);
-            for (index, &inst) in n.insts.iter().enumerate() {
-                let inst = &self.insts[inst];
-                let defs = list(&mut inst.defs.iter().map(|&(var, value)| format!("{value}={}:{var}", self.class(value))));
-                let uses = list(&mut inst.uses.iter().map(|value| value.to_string()));
-                let op = inst.op.to_string();
+            for (position, inst) in self.insts_of(node).enumerate() {
+                let defs = list(&mut self.defs(inst).map(|(var, value)| format!("{value}={}:{var}", self.class(value))));
+                let uses = list(&mut self.uses(inst).iter().map(|value| value.to_string()));
+                let op = self.insts[inst].op.to_string();
                 instant("ssa", "inst", &[
                     ("graph", graph.into()),
                     ("node", node.into()),
-                    ("position", index.into()),
+                    ("position", position.into()),
                     ("defs", defs.as_str().into()),
                     ("op", op.as_str().into()),
                     ("uses", uses.as_str().into()),
@@ -1310,20 +1905,20 @@ impl UnionFind {
 }
 
 /// Each node's immediate dominator, by Cooper, Harvey and Kennedy's iterative algorithm ("A Simple,
-/// Fast Dominance Algorithm"). Every node is reachable from the start.
-fn dominators(nodes: &[Node]) -> Vec<NodeId> {
-    let mut order = Vec::with_capacity(nodes.len());
-    let mut seen = vec![false; nodes.len()];
-    let mut stack = vec![(START, 0)];
+/// Fast Dominance Algorithm"), of `n` nodes whose successors and predecessors are `succs` and
+/// `preds`. Every node is reachable from the start.
+fn dominators<'g, S: Iterator<Item = NodeId>>(n: usize, succs: impl Fn(NodeId) -> S, preds: impl Fn(NodeId) -> &'g [NodeId]) -> Vec<NodeId> {
+    let mut order = Vec::with_capacity(n);
+    let mut seen = vec![false; n];
+    let mut stack = vec![(START, succs(START))];
     seen[START] = true;
     while let Some((node, next)) = stack.last_mut() {
         let node = *node;
-        match nodes[node].succs.get(*next) {
-            Some(&succ) => {
-                *next += 1;
+        match next.next() {
+            Some(succ) => {
                 if !seen[succ] {
                     seen[succ] = true;
-                    stack.push((succ, 0));
+                    stack.push((succ, succs(succ)));
                 }
             }
             None => {
@@ -1332,12 +1927,12 @@ fn dominators(nodes: &[Node]) -> Vec<NodeId> {
             }
         }
     }
-    assert_eq!(order.len(), nodes.len(), "every node reachable from the start");
-    let mut rank = vec![0; nodes.len()];
+    assert_eq!(order.len(), n, "every node reachable from the start");
+    let mut rank = vec![0; n];
     for (i, &node) in order.iter().enumerate() {
         rank[node] = i;
     }
-    let mut idom = vec![usize::MAX; nodes.len()];
+    let mut idom = vec![usize::MAX; n];
     idom[START] = START;
     let intersect = |idom: &[NodeId], mut a: NodeId, mut b: NodeId| {
         while a != b {
@@ -1354,9 +1949,9 @@ fn dominators(nodes: &[Node]) -> Vec<NodeId> {
     while changed {
         changed = false;
         for &node in order.iter().rev().filter(|&&node| node != START) {
-            let mut preds = nodes[node].preds.iter().copied().filter(|&p| idom[p] != usize::MAX);
-            let first = preds.next().expect("a processed predecessor");
-            let new = preds.fold(first, |dom, p| intersect(&idom, p, dom));
+            let mut processed = preds(node).iter().copied().filter(|&p| idom[p] != usize::MAX);
+            let first = processed.next().expect("a processed predecessor");
+            let new = processed.fold(first, |dom, p| intersect(&idom, p, dom));
             if idom[node] != new {
                 idom[node] = new;
                 changed = true;
@@ -1366,27 +1961,29 @@ fn dominators(nodes: &[Node]) -> Vec<NodeId> {
     idom
 }
 
-/// Each node's dominance frontier.
-fn frontiers(nodes: &[Node], idom: &[NodeId]) -> Vec<BTreeSet<NodeId>> {
-    let mut frontiers = vec![BTreeSet::new(); nodes.len()];
-    for (node, n) in nodes.iter().enumerate() {
-        if n.preds.len() < 2 {
+/// Each node's dominance frontier, grouped: where each node's starts, and the list.
+fn frontiers<'g>(n: usize, preds: impl Fn(NodeId) -> &'g [NodeId], idom: &[NodeId]) -> (Vec<u32>, Vec<NodeId>) {
+    let mut pairs = Vec::new();
+    for node in 0..n {
+        let into = preds(node);
+        if into.len() < 2 {
             continue;
         }
-        for &pred in &n.preds {
+        for &pred in into {
             let mut runner = pred;
             while runner != idom[node] {
-                frontiers[runner].insert(node);
+                pairs.push((runner, node));
                 runner = idom[runner];
             }
         }
     }
-    frontiers
+    pairs.sort_unstable();
+    pairs.dedup();
+    grouped(n, pairs.iter().copied())
 }
 
 impl std::fmt::Display for Ssa {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let list = |nodes: &[NodeId]| nodes.iter().map(|n| format!("n{n}")).collect::<Vec<_>>().join(" ");
         for (node, n) in self.nodes.iter().enumerate() {
             match n.kind {
                 NodeKind::Start => write!(f, "n{node} start")?,
@@ -1395,19 +1992,18 @@ impl std::fmt::Display for Ssa {
                 NodeKind::Edge { from, to } => write!(f, "n{node} edge n{from} -> n{to}")?,
                 NodeKind::Ebb(Ebb { block, start, end }) => write!(f, "n{node} block {} [{start}..{end})", block.0)?,
             }
-            let succs = n.succs.iter().zip(&n.labels).map(|(succ, label)| if label.is_empty() { format!("n{succ}") } else { format!("n{succ}:{label}") });
-            writeln!(f, " idom n{} <- [{}] -> [{}]", self.idom[node], list(&n.preds), succs.collect::<Vec<_>>().join(" "))?;
-            for &inst in &n.insts {
-                let inst = &self.insts[inst];
-                let defs = inst.defs.iter().map(|&(var, value)| format!("{value}={}:{var}", self.class(value))).collect::<Vec<_>>().join(" ");
-                let uses = inst.uses.iter().map(|value| value.to_string()).collect::<Vec<_>>().join(" ");
-                writeln!(f, "    {defs}{}{} ({uses})", if defs.is_empty() { "" } else { " = " }, inst.op)?;
+            let preds = self.preds(node).iter().map(|n| format!("n{n}")).collect::<Vec<_>>().join(" ");
+            let succs = self.succs(node).iter().map(|edge| if edge.label.is_empty() { format!("n{}", edge.to) } else { format!("n{}:{}", edge.to, edge.label) });
+            writeln!(f, " idom n{} <- [{preds}] -> [{}]", self.idom[node], succs.collect::<Vec<_>>().join(" "))?;
+            for inst in self.insts_of(node) {
+                let defs = self.defs(inst).map(|(var, value)| format!("{value}={}:{var}", self.class(value))).collect::<Vec<_>>().join(" ");
+                let uses = self.uses(inst).iter().map(|value| value.to_string()).collect::<Vec<_>>().join(" ");
+                writeln!(f, "    {defs}{}{} ({uses})", if defs.is_empty() { "" } else { " = " }, self.insts[inst].op)?;
             }
         }
         Ok(())
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1445,7 +2041,17 @@ mod tests {
     }
 
     fn block(id: usize, residuals: &[Residual]) -> RegionBlock<'_> {
-        RegionBlock { id: BlockId(id), pc: id, residuals, offset: 0, equal: Equal::from([]) }
+        RegionBlock { id: BlockId(id), pc: id, residuals, offset: 0, equal: Equal::from([]), targets: Vec::new() }
+    }
+
+    /// The SSA form of `blocks`, each jump to a block among them reaching it.
+    fn build(blocks: &[RegionBlock]) -> Ssa {
+        let mut blocks = blocks.to_vec();
+        let ids: Vec<BlockId> = blocks.iter().map(|block| block.id).collect();
+        for block in &mut blocks {
+            block.targets = block.residuals.iter().flat_map(jump_targets).map(|target| ids.iter().position(|&id| id == target)).collect();
+        }
+        Ssa::build(&blocks)
     }
 
     /// A version whose context's slots have the classes `equal`.
@@ -1459,31 +2065,51 @@ mod tests {
     }
 
     /// The instruction of the `nth` residual of a node.
-    fn residual(ssa: &Ssa, node: NodeId, nth: usize) -> &Inst {
-        ssa.nodes[node].insts.iter().map(|&i| &ssa.insts[i]).filter(|inst| matches!(inst.op, JitResidual::Residual(_))).nth(nth).unwrap()
+    fn residual(ssa: &Ssa, node: NodeId, nth: usize) -> InstId {
+        ssa.insts_of(node).filter(|&i| matches!(ssa.insts[i].op, JitResidual::Residual(_))).nth(nth).unwrap()
     }
 
     /// The value of `var` an instruction uses.
-    fn used(ssa: &Ssa, inst: &Inst, var: Var) -> Value {
-        *inst.uses.iter().find(|&&value| ssa.values[value.0 as usize].1 == var).unwrap()
+    fn used(ssa: &Ssa, inst: InstId, var: Var) -> Value {
+        *ssa.uses(inst).iter().find(|&&value| ssa.values[value.0 as usize].1 == var).unwrap()
     }
 
-    fn defined(inst: &Inst, var: Var) -> Value {
-        inst.defs.iter().find(|&&(v, _)| v == var).unwrap().1
+    fn defined(ssa: &Ssa, inst: InstId, var: Var) -> Value {
+        ssa.def(inst, var).unwrap()
+    }
+
+    /// The vars of an instruction's uses.
+    fn use_vars(ssa: &Ssa, inst: InstId) -> Vec<Var> {
+        ssa.uses(inst).iter().map(|&value| ssa.values[value.0 as usize].1).collect()
+    }
+
+    fn def_vars(ssa: &Ssa, inst: InstId) -> Vec<Var> {
+        ssa.defs(inst).map(|(var, _)| var).collect()
     }
 
     fn phi(ssa: &Ssa, node: NodeId, var: Var) -> Value {
-        ssa.nodes[node].insts.iter().map(|&i| &ssa.insts[i]).find(|inst| matches!(inst.op, JitResidual::Phi(v) if v == var)).unwrap().defs[0].1
+        let inst = ssa.insts_of(node).find(|&i| matches!(ssa.insts[i].op, JitResidual::Phi(v) if v == var)).unwrap();
+        Value(ssa.insts[inst].defs.start)
+    }
+
+    fn incoming(ssa: &Ssa, block: usize, var: Var) -> Value {
+        let entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(block))).unwrap();
+        let inst = ssa.insts_of(entry).find(|&i| matches!(ssa.insts[i].op, JitResidual::Incoming(v) if v == var)).unwrap();
+        Value(ssa.insts[inst].defs.start)
+    }
+
+    fn succ_nodes(ssa: &Ssa, node: NodeId) -> Vec<NodeId> {
+        ssa.succs(node).iter().map(|edge| edge.to).collect()
     }
 
     #[test]
     fn side_exit_sees_values_before_its_guard() {
         let residuals = [guard(0), thunk(), exec(Move::new(&[0, 1])), thunk()];
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         let (pass, fail) = (segment(&ssa, 0, 2), segment(&ssa, 0, 1));
         assert!(!ssa.dominates(pass, fail));
-        let moved = defined(residual(&ssa, pass, 0), Var::Slot(1));
+        let moved = defined(&ssa, residual(&ssa, pass, 0), Var::Slot(1));
         let entry = segment(&ssa, 0, 0);
         assert_eq!(used(&ssa, residual(&ssa, fail, 0), Var::Slot(1)), phi(&ssa, entry, Var::Slot(1)));
         assert_eq!(used(&ssa, residual(&ssa, pass, 1), Var::Slot(1)), moved);
@@ -1493,32 +2119,32 @@ mod tests {
     fn loop_header_merges_its_back_edge() {
         let entry = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(1))];
         let body = [exec(Bump::new(&[1])), guard(1), thunk(), Residual::Jump(BlockId(1))];
-        let ssa = Ssa::build(&[block(0, &entry), block(1, &body)]);
+        let ssa = build(&[block(0, &entry), block(1, &body)]);
         ssa.verify();
         assert_eq!(ssa.exposed, vec![BlockId(0), BlockId(1)]);
         let header = segment(&ssa, 1, 0);
         let counter = phi(&ssa, header, Var::Slot(1));
         assert_eq!(used(&ssa, residual(&ssa, header, 0), Var::Slot(1)), counter);
         // Its virtual entry, the jump from the entry and the back edge store into it.
-        let bumped = defined(residual(&ssa, header, 0), Var::Slot(1));
-        let stored: Vec<Value> = ssa.upsilons()[&counter].iter().map(|&i| ssa.insts[i].uses[0]).collect();
-        let moved = defined(residual(&ssa, segment(&ssa, 0, 0), 0), Var::Slot(1));
+        let bumped = defined(&ssa, residual(&ssa, header, 0), Var::Slot(1));
+        let stored: Vec<Value> = ssa.upsilons()[&counter].iter().map(|&i| ssa.uses(i)[0]).collect();
+        let moved = defined(&ssa, residual(&ssa, segment(&ssa, 0, 0), 0), Var::Slot(1));
         assert_eq!(stored.len(), 3);
         assert!(stored.contains(&bumped) && stored.contains(&moved));
         // The back edge's Upsilons come before its jump.
         let back = segment(&ssa, 1, 3);
-        let last = *ssa.nodes[back].insts.last().unwrap();
+        let last = ssa.insts_of(back).last().unwrap();
         assert!(matches!(ssa.insts[last].op, JitResidual::Residual(Residual::Jump(_))));
     }
 
     #[test]
     fn virtual_entry_stores_every_variable() {
         let residuals = [exec(Move::new(&[0, 3])), thunk()];
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         assert_eq!(ssa.vars, vec![Var::Slot(0), Var::Slot(3), Var::State]);
         let entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(0))).unwrap();
-        let ops: Vec<String> = ssa.nodes[entry].insts.iter().map(|&i| ssa.insts[i].op.to_string()).collect();
+        let ops: Vec<String> = ssa.insts_of(entry).map(|i| ssa.insts[i].op.to_string()).collect();
         assert_eq!(ops.iter().filter(|op| op.starts_with("incoming")).count(), 3);
         assert_eq!(ops.iter().filter(|op| op.starts_with("upsilon")).count(), 3);
     }
@@ -1526,37 +2152,37 @@ mod tests {
     #[test]
     fn state_orders_effects_and_bailouts() {
         let residuals = [exec(Store::new(&[0])), exec(Load::new(&[1])), exec(Move::new(&[1, 2])), thunk()];
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         let node = segment(&ssa, 0, 0);
         let (store, load, moved, exit) = (residual(&ssa, node, 0), residual(&ssa, node, 1), residual(&ssa, node, 2), residual(&ssa, node, 3));
-        let stored = defined(store, Var::State);
+        let stored = defined(&ssa, store, Var::State);
         assert_eq!(used(&ssa, store, Var::State), phi(&ssa, node, Var::State));
         assert_eq!(used(&ssa, load, Var::State), stored);
-        assert!(load.defs.iter().all(|&(var, _)| var != Var::State));
-        assert!(moved.uses.iter().all(|&value| ssa.values[value.0 as usize].1 != Var::State));
+        assert!(!def_vars(&ssa, load).contains(&Var::State));
+        assert!(!use_vars(&ssa, moved).contains(&Var::State));
         assert_eq!(used(&ssa, exit, Var::State), stored);
-        assert_eq!(exit.uses.len(), ssa.vars.len());
+        assert_eq!(ssa.uses(exit).len(), ssa.vars.len());
     }
 
     #[test]
     fn arrive_writes_only_the_results_it_pads() {
         let residuals = [exec(Move::new(&[0, 1])), Residual::Arrive { a: 2, c: 3 }, exec(Store::new(&[4])), thunk()];
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         let node = segment(&ssa, 0, 0);
         let arrive = residual(&ssa, node, 1);
-        let mut defined: Vec<Var> = arrive.defs.iter().map(|&(var, _)| var).collect();
-        defined.sort();
-        assert_eq!(defined, vec![Var::Slot(2), Var::Slot(3), Var::State]);
+        let mut arrived = def_vars(&ssa, arrive);
+        arrived.sort();
+        assert_eq!(arrived, vec![Var::Slot(2), Var::Slot(3), Var::State]);
         // The slots below the call keep their values.
         let exit = residual(&ssa, node, 3);
-        assert_eq!(used(&ssa, exit, Var::Slot(1)), self::defined(residual(&ssa, node, 0), Var::Slot(1)));
+        assert_eq!(used(&ssa, exit, Var::Slot(1)), self::defined(&ssa, residual(&ssa, node, 0), Var::Slot(1)));
         // With C = 0 it keeps every result the callee returned, and touches nothing.
         let all = [Residual::Arrive { a: 2, c: 0 }, exec(Store::new(&[2])), thunk()];
-        let ssa = Ssa::build(&[block(0, &all)]);
+        let ssa = build(&[block(0, &all)]);
         let arrive = residual(&ssa, segment(&ssa, 0, 0), 0);
-        assert!(arrive.defs.is_empty() && arrive.uses.is_empty());
+        assert!(ssa.defs(arrive).next().is_none() && ssa.uses(arrive).is_empty());
     }
 
     #[test]
@@ -1575,14 +2201,12 @@ mod tests {
             apart: Rc::new(apart),
         };
         let residuals = [exec(Move::new(&[0, 1])), exec(Store::new(&[2])), call, exec(Store::new(&[5])), thunk()];
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         assert_eq!(ssa.vars, [0, 1, 2, 3, 4, 5].map(Var::Slot).into_iter().chain([Var::State]).collect::<Vec<_>>());
         let call = residual(&ssa, segment(&ssa, 0, 0), 2);
-        let vars = |values: &[Value]| values.iter().map(|&value| ssa.values[value.0 as usize].1).collect::<Vec<_>>();
-        let defined: Vec<Var> = call.defs.iter().map(|&(var, _)| var).collect();
-        assert_eq!(defined, [0, 1, 3, 4, 5].map(Var::Slot).into_iter().chain([Var::State]).collect::<Vec<_>>());
-        assert_eq!(vars(&call.uses), [0, 1, 3, 4].map(Var::Slot).into_iter().chain([Var::State]).collect::<Vec<_>>());
+        assert_eq!(def_vars(&ssa, call), [0, 1, 3, 4, 5].map(Var::Slot).into_iter().chain([Var::State]).collect::<Vec<_>>());
+        assert_eq!(use_vars(&ssa, call), [0, 1, 3, 4].map(Var::Slot).into_iter().chain([Var::State]).collect::<Vec<_>>());
     }
 
     #[test]
@@ -1593,18 +2217,19 @@ mod tests {
         let all = [&entry[..], &copied[..], &exposed[..]];
         let blocks = discover(BlockId(0), 0, |id| (id.0, all[id.0], Equal::from([])), |id| reach(false, id.0 != 0, id.0 == 2));
         assert_eq!(blocks.iter().map(|b| b.id).collect::<Vec<_>>(), vec![BlockId(0), BlockId(1)]);
+        assert_eq!(blocks.iter().map(|b| b.targets.clone()).collect::<Vec<_>>(), vec![vec![Some(1)], vec![None]]);
         let ssa = Ssa::build(&blocks);
         ssa.verify();
         // The jump into the other region's exposed block is a bailout: an exit node using every
         // variable, after the jump.
         let node = segment(&ssa, 1, 0);
-        assert!(residual(&ssa, node, 1).uses.is_empty());
+        assert!(ssa.uses(residual(&ssa, node, 1)).is_empty());
         let exit = ssa.nodes.iter().position(|n| n.kind == NodeKind::Exit(BlockId(2))).unwrap();
-        assert_eq!(ssa.nodes[node].succs, vec![exit]);
-        let exit = &ssa.insts[ssa.nodes[exit].insts[0]];
-        assert!(matches!(exit.op, JitResidual::Exit(BlockId(2))));
-        assert_eq!(exit.uses.len(), ssa.vars.len());
-        assert_eq!(used(&ssa, exit, Var::Slot(1)), defined(residual(&ssa, node, 0), Var::Slot(1)));
+        assert_eq!(succ_nodes(&ssa, node), vec![exit]);
+        let exit = ssa.insts_of(exit).start;
+        assert!(matches!(ssa.insts[exit].op, JitResidual::Exit(BlockId(2))));
+        assert_eq!(ssa.uses(exit).len(), ssa.vars.len());
+        assert_eq!(used(&ssa, exit, Var::Slot(1)), defined(&ssa, residual(&ssa, node, 0), Var::Slot(1)));
         assert_eq!(reach(true, false, false), Reach::Inside);
         assert_eq!(reach(false, false, false), Reach::Leaves);
     }
@@ -1612,23 +2237,38 @@ mod tests {
     /// A block's residual instructions, in order.
     fn insts_of(ssa: &Ssa, block: usize) -> Vec<InstId> {
         let in_block = |n: &&Node| matches!(n.kind, NodeKind::Ebb(ebb) if ebb.block == BlockId(block));
-        ssa.nodes.iter().filter(in_block).flat_map(|n| n.insts.iter().copied()).filter(|&i| matches!(ssa.insts[i].op, JitResidual::Residual(_))).collect()
+        let nodes: Vec<NodeId> = (0..ssa.nodes.len()).filter(|&node| in_block(&&ssa.nodes[node])).collect();
+        nodes.into_iter().flat_map(|node| ssa.insts_of(node)).filter(|&i| matches!(ssa.insts[i].op, JitResidual::Residual(_))).collect()
     }
 
-    /// A block's segments, by their residuals.
+    /// A block's segments, by their residuals, in order.
     fn segments(ssa: &Ssa, block: usize) -> Vec<(usize, usize)> {
-        ssa.nodes.iter().filter_map(|n| match n.kind {
+        let mut segments: Vec<(usize, usize)> = ssa.nodes.iter().filter_map(|n| match n.kind {
             NodeKind::Ebb(ebb) if ebb.block == BlockId(block) => Some((ebb.start, ebb.end)),
             _ => None,
-        }).collect()
+        }).collect();
+        segments.sort();
+        segments
     }
 
     fn ops(ssa: &Ssa, block: usize) -> Vec<String> {
         insts_of(ssa, block).iter().map(|&i| ssa.insts[i].op.to_string()).collect()
     }
 
+    /// The blocks whose code the graph holds, in order.
     fn blocks_of(ssa: &Ssa) -> Vec<usize> {
-        ssa.blocks.iter().map(|block| block.id.0).collect()
+        let mut blocks: Vec<usize> = ssa.nodes.iter().filter_map(|n| match n.kind {
+            NodeKind::Ebb(ebb) => Some(ebb.block.0),
+            _ => None,
+        }).collect();
+        blocks.sort();
+        blocks.dedup();
+        blocks
+    }
+
+    /// Whether a residual defines `var`.
+    fn residual_defines(ssa: &Ssa, var: Var) -> bool {
+        (0..ssa.insts.len()).any(|i| matches!(ssa.insts[i].op, JitResidual::Residual(_)) && ssa.def(i, var).is_some())
     }
 
     fn guarded_block() -> [Residual; 5] {
@@ -1638,25 +2278,25 @@ mod tests {
     #[test]
     fn insertion_lengthens_its_segment_and_moves_later_ones() {
         let residuals = guarded_block();
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         assert_eq!(segments(&ssa, 0), vec![(0, 2), (2, 3), (3, 5)]);
         let mut rewriter = Rewriter::default();
-        rewriter.insert_before(insts_of(&ssa, 0)[0], exec(Move::new(&[0, 3])));
+        rewriter.insert_before(&ssa, insts_of(&ssa, 0)[0], exec(Move::new(&[0, 2])));
         let rebuilt = ssa.rebuild(&rewriter);
         rebuilt.verify();
         assert_eq!(segments(&rebuilt, 0), vec![(0, 3), (3, 4), (4, 6)]);
         // The guard's side exit sees what the insertion defined.
         let insts = insts_of(&rebuilt, 0);
-        let moved = defined(&rebuilt.insts[insts[0]], Var::Slot(3));
-        assert_eq!(used(&rebuilt, &rebuilt.insts[insts[3]], Var::Slot(3)), moved);
+        let moved = defined(&rebuilt, insts[0], Var::Slot(2));
+        assert_eq!(used(&rebuilt, insts[3], Var::Slot(2)), moved);
     }
 
     #[test]
     fn inserted_guard_adds_segments() {
         let residuals = guarded_block();
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         let mut rewriter = Rewriter::default();
-        rewriter.insert_guard_before(insts_of(&ssa, 0)[3], guard(2), thunk());
+        rewriter.insert_guard_before(&ssa, insts_of(&ssa, 0)[3], guard(2), thunk());
         let rebuilt = ssa.rebuild(&rewriter);
         rebuilt.verify();
         assert_eq!(segments(&rebuilt, 0), vec![(0, 2), (2, 3), (3, 4), (4, 5), (5, 7)]);
@@ -1667,22 +2307,23 @@ mod tests {
 
     #[test]
     fn nop_removes_an_instruction() {
-        let residuals = guarded_block();
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        // The first move into slot 2 is overwritten before anything reads it.
+        let residuals = [exec(Move::new(&[0, 1])), guard(1), thunk(), exec(Move::new(&[1, 2])), exec(Move::new(&[0, 2])), thunk()];
+        let ssa = build(&[block(0, &residuals)]);
         let mut rewriter = Rewriter::default();
         rewriter.remove(insts_of(&ssa, 0)[3]);
         let rebuilt = ssa.rebuild(&rewriter);
         rebuilt.verify();
-        assert_eq!(segments(&rebuilt, 0), vec![(0, 2), (2, 3), (3, 4)]);
+        assert_eq!(segments(&rebuilt, 0), vec![(0, 2), (2, 3), (3, 5)]);
+        assert_eq!(ops(&rebuilt, 0).iter().filter(|op| op.contains("Move")).count(), 2);
         assert!(rebuilt.insts.iter().all(|inst| !matches!(inst.op, JitResidual::Nop)));
-        assert!(!rebuilt.vars.contains(&Var::Slot(2)));
     }
 
     #[test]
     fn removed_guard_drops_the_block_it_exited_to() {
         let entry = [guard(0), Residual::Jump(BlockId(1)), Residual::Jump(BlockId(2))];
         let (exited, passed) = ([thunk()], [thunk()]);
-        let ssa = Ssa::build(&[block(0, &entry), block(1, &exited), block(2, &passed)]);
+        let ssa = build(&[block(0, &entry), block(1, &exited), block(2, &passed)]);
         assert_eq!(blocks_of(&ssa), vec![0, 1, 2]);
         let insts = insts_of(&ssa, 0);
         let mut rewriter = Rewriter::default();
@@ -1691,58 +2332,69 @@ mod tests {
         rebuilt.verify();
         assert_eq!(blocks_of(&rebuilt), vec![0, 2]);
         assert!(segments(&rebuilt, 1).is_empty());
-        assert_eq!(segments(&rebuilt, 0), vec![(0, 1)]);
+        // The guard's segment is left empty, falling through to where it passed.
+        assert_eq!(segments(&rebuilt, 0), vec![(0, 0), (0, 1)]);
     }
 
     #[test]
     fn redirected_jump_drops_the_block_it_reached() {
-        let entry = [Residual::Jump(BlockId(1))];
+        // The guard fails into block 1 and passes to block 2, which block 1 jumps to as well; its
+        // side exit, redirected to block 2, stores into block 2's Phis.
+        let entry = [guard(0), Residual::Jump(BlockId(1)), Residual::Jump(BlockId(2))];
         let middle = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(2))];
         let last = [thunk()];
-        let ssa = Ssa::build(&[block(0, &entry), block(1, &middle), block(2, &last)]);
+        let ssa = build(&[block(0, &entry), block(1, &middle), block(2, &last)]);
         let mut rewriter = Rewriter::default();
-        rewriter.replace(insts_of(&ssa, 0)[0], JitResidual::Residual(Residual::Jump(BlockId(2))));
+        rewriter.replace(&ssa, insts_of(&ssa, 0)[1], Residual::Jump(BlockId(2)));
         let rebuilt = ssa.rebuild(&rewriter);
         rebuilt.verify();
         assert_eq!(blocks_of(&rebuilt), vec![0, 2]);
-        assert!(!rebuilt.vars.contains(&Var::Slot(1)));
+        assert!(!residual_defines(&rebuilt, Var::Slot(1)));
+        let merged = phi(&rebuilt, segment(&rebuilt, 2, 0), Var::Slot(1));
+        assert_eq!(rebuilt.upsilons()[&merged].len(), 2);
     }
 
     #[test]
     fn code_past_a_rewritten_jump_is_dropped() {
-        let residuals = [exec(Move::new(&[0, 1])), guard(1), Residual::Jump(BlockId(1)), exec(Move::new(&[1, 2])), thunk()];
+        // The guard's pass, rewritten to jump where it fails to: the code after is gone, and what
+        // block 1 reads still dominates it.
+        let residuals = [guard(1), Residual::Jump(BlockId(1)), exec(Move::new(&[1, 2])), thunk()];
         let others = [thunk()];
-        let ssa = Ssa::build(&[block(0, &residuals), block(1, &others)]);
+        let ssa = build(&[block(0, &residuals), block(1, &others)]);
         let mut rewriter = Rewriter::default();
-        rewriter.replace(insts_of(&ssa, 0)[0], JitResidual::Residual(Residual::Jump(BlockId(1))));
+        rewriter.replace(&ssa, insts_of(&ssa, 0)[2], Residual::Jump(BlockId(1)));
         let rebuilt = ssa.rebuild(&rewriter);
         rebuilt.verify();
-        assert_eq!(ops(&rebuilt, 0), vec!["jump(1)".to_string()]);
+        assert_eq!(ops(&rebuilt, 0).len(), 3);
+        assert!(!residual_defines(&rebuilt, Var::Slot(2)));
         assert_eq!(blocks_of(&rebuilt), vec![0, 1]);
     }
 
     #[test]
     fn insertions_before_one_instruction_keep_their_order() {
-        let residuals = [exec(Move::new(&[0, 1])), thunk()];
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let residuals = [exec(Move::new(&[0, 1])), exec(Move::new(&[2, 3])), thunk()];
+        let ssa = build(&[block(0, &residuals)]);
         let at = insts_of(&ssa, 0)[0];
         let mut rewriter = Rewriter::default();
-        rewriter.insert_before(at, exec(Move::new(&[0, 5])));
-        rewriter.insert_before(at, exec(Move::new(&[5, 6])));
+        rewriter.insert_before(&ssa, at, exec(Move::new(&[0, 2])));
+        rewriter.insert_before(&ssa, at, exec(Move::new(&[2, 3])));
         let rebuilt = ssa.rebuild(&rewriter);
         rebuilt.verify();
         let insts = insts_of(&rebuilt, 0);
-        assert_eq!(used(&rebuilt, &rebuilt.insts[insts[1]], Var::Slot(5)), defined(&rebuilt.insts[insts[0]], Var::Slot(5)));
-        assert_eq!(segments(&rebuilt, 0), vec![(0, 4)]);
+        let inserted = defined(&rebuilt, insts[0], Var::Slot(2));
+        assert_eq!(used(&rebuilt, insts[1], Var::Slot(2)), inserted);
+        // What the instructions after read is what the insertions left.
+        assert_eq!(used(&rebuilt, insts[3], Var::Slot(2)), inserted);
+        assert_eq!(segments(&rebuilt, 0), vec![(0, 5)]);
     }
 
     #[test]
     #[should_panic(expected = "an insertion before a guard's side exit")]
     fn insertion_before_a_side_exit_is_refused() {
         let residuals = guarded_block();
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         let mut rewriter = Rewriter::default();
-        rewriter.insert_before(insts_of(&ssa, 0)[2], exec(Move::new(&[0, 3])));
+        rewriter.insert_before(&ssa, insts_of(&ssa, 0)[2], exec(Move::new(&[0, 2])));
         ssa.rebuild(&rewriter);
     }
 
@@ -1750,7 +2402,7 @@ mod tests {
     #[should_panic(expected = "its side exit kept")]
     fn guard_removed_without_its_side_exit_is_refused() {
         let residuals = guarded_block();
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         let mut rewriter = Rewriter::default();
         rewriter.remove(insts_of(&ssa, 0)[1]);
         ssa.rebuild(&rewriter);
@@ -1760,28 +2412,30 @@ mod tests {
     #[should_panic(expected = "insert the guard with its side exit")]
     fn residual_replaced_by_a_guard_is_refused() {
         let residuals = guarded_block();
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         let mut rewriter = Rewriter::default();
-        rewriter.replace(insts_of(&ssa, 0)[0], JitResidual::Residual(guard(0)));
+        rewriter.replace_with(insts_of(&ssa, 0)[0], JitResidual::Residual(guard(0)), Vec::new());
         ssa.rebuild(&rewriter);
     }
 
     #[test]
     #[should_panic(expected = "without its side exit")]
     fn guard_inserted_alone_is_refused() {
-        Rewriter::default().insert_before(0, guard(0));
+        let residuals = [thunk()];
+        let ssa = build(&[block(0, &residuals)]);
+        Rewriter::default().insert_before(&ssa, 0, guard(0));
     }
 
     #[test]
     fn move_shares_its_source_eclass_and_an_output_starts_its_own() {
         let residuals = [exec(Move::new(&[0, 1])), exec(Bump::new(&[0])), thunk()];
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         let node = segment(&ssa, 0, 0);
         let incoming = phi(&ssa, node, Var::Slot(0));
-        let moved = defined(residual(&ssa, node, 0), Var::Slot(1));
+        let moved = defined(&ssa, residual(&ssa, node, 0), Var::Slot(1));
         assert_eq!(ssa.class(moved), ssa.class(incoming));
-        let bumped = defined(residual(&ssa, node, 1), Var::Slot(0));
+        let bumped = defined(&ssa, residual(&ssa, node, 1), Var::Slot(0));
         assert_ne!(ssa.class(bumped), ssa.class(incoming));
     }
 
@@ -1789,15 +2443,14 @@ mod tests {
     fn version_unions_its_equal_slots_at_its_offset() {
         let residuals = [exec(Store::new(&[0])), exec(Store::new(&[1])), exec(Store::new(&[2])), thunk()];
         let entry = RegionBlock { offset: 2, ..version(0, &residuals, &[Some(0), Some(0), Some(1)]) };
-        let ssa = Ssa::build(&[entry]);
+        let ssa = build(&[entry]);
         ssa.verify();
         let node = segment(&ssa, 0, 0);
         let (a, b, c) = (phi(&ssa, node, Var::Slot(2)), phi(&ssa, node, Var::Slot(3)), phi(&ssa, node, Var::Slot(4)));
         assert_eq!(ssa.class(a), ssa.class(b));
         assert_ne!(ssa.class(a), ssa.class(c));
         // The virtual entry's Incomings too: every jump in delivers the equal slots as one value.
-        let entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(0))).unwrap();
-        let incoming = |var: Var| ssa.nodes[entry].insts.iter().map(|&i| &ssa.insts[i]).find(|inst| matches!(inst.op, JitResidual::Incoming(v) if v == var)).unwrap().defs[0].1;
+        let incoming = |var: Var| incoming(&ssa, 0, var);
         assert_eq!(ssa.class(incoming(Var::Slot(2))), ssa.class(incoming(Var::Slot(3))));
         assert_ne!(ssa.class(incoming(Var::Slot(2))), ssa.class(incoming(Var::Slot(4))));
     }
@@ -1805,7 +2458,7 @@ mod tests {
     #[test]
     fn subblock_unions_nothing() {
         let residuals = [exec(Store::new(&[0])), exec(Store::new(&[1])), thunk()];
-        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let ssa = build(&[block(0, &residuals)]);
         let node = segment(&ssa, 0, 0);
         assert_ne!(ssa.class(phi(&ssa, node, Var::Slot(0))), ssa.class(phi(&ssa, node, Var::Slot(1))));
     }
@@ -1817,7 +2470,7 @@ mod tests {
         let left = [exec(Load::new(&[1])), exec(Move::new(&[1, 2])), Residual::Jump(BlockId(3))];
         let right = [exec(Load::new(&[1])), exec(Move::new(&[1, 2])), Residual::Jump(BlockId(3))];
         let meet = [exec(Store::new(&[1])), exec(Store::new(&[2])), thunk()];
-        let ssa = Ssa::build(&[block(0, &entry), block(1, &left), block(2, &right), version(3, &meet, merge)]);
+        let ssa = build(&[block(0, &entry), block(1, &left), block(2, &right), version(3, &meet, merge)]);
         ssa.verify();
         check(&ssa);
     }
@@ -1825,7 +2478,7 @@ mod tests {
     #[test]
     fn merge_keeps_its_phi_apart_from_its_arguments() {
         diamond(&[], |ssa| {
-            let (left, right) = (defined(residual(ssa, segment(ssa, 1, 0), 0), Var::Slot(1)), defined(residual(ssa, segment(ssa, 2, 0), 0), Var::Slot(1)));
+            let (left, right) = (defined(ssa, residual(ssa, segment(ssa, 1, 0), 0), Var::Slot(1)), defined(ssa, residual(ssa, segment(ssa, 2, 0), 0), Var::Slot(1)));
             let merged = phi(ssa, segment(ssa, 3, 0), Var::Slot(1));
             assert_ne!(ssa.class(left), ssa.class(right));
             assert_ne!(ssa.class(merged), ssa.class(left));
@@ -1841,8 +2494,8 @@ mod tests {
             let meet = segment(ssa, 3, 0);
             let (loaded, copied) = (phi(ssa, meet, Var::Slot(1)), phi(ssa, meet, Var::Slot(2)));
             assert_eq!(ssa.class(loaded), ssa.class(copied));
-            let left = defined(residual(ssa, segment(ssa, 1, 0), 0), Var::Slot(1));
-            let right = defined(residual(ssa, segment(ssa, 2, 0), 0), Var::Slot(1));
+            let left = defined(ssa, residual(ssa, segment(ssa, 1, 0), 0), Var::Slot(1));
+            let right = defined(ssa, residual(ssa, segment(ssa, 2, 0), 0), Var::Slot(1));
             assert_ne!(ssa.class(left), ssa.class(right));
             assert_ne!(ssa.class(loaded), ssa.class(left));
             assert_ne!(ssa.class(loaded), ssa.class(right));

@@ -346,8 +346,8 @@ def main():
         print(f"  {'tracing graphs':<16} {ms(phases['tracing graphs'])}   (left out)")
         print(f"  {'jit compile':<16} {ms(compile_ns)}   (`jit/compile` spans, the construction in them)")
         stages = tp.query("SELECT name, SUM(dur) AS dur, COUNT(*) AS n FROM slice WHERE category = 'ssa' "
-                          "AND name IN ('lift', 'dominance', 'phis', 'rename') GROUP BY name ORDER BY dur DESC")
-        print("the build's stages, over every build (`Stage` spans)")
+                          "AND name IN ('lift', 'dominance', 'phis', 'rename', 'passes', 'copy') GROUP BY name ORDER BY dur DESC")
+        print("the stages of building and cleaning up, over every region (`Stage` spans)")
         for s in stages:
             print(f"  {s.name:<16} {ms(s.dur)}   ({s.n})")
         print(f"slowest regions: construction, cleanup rounds traced")

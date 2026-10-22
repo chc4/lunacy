@@ -93,6 +93,60 @@ pub struct Region {
     retreating: Vec<(usize, usize)>,
 }
 
+/// The depth-first walk of a region's blocks from its root: the root, the blocks in postorder, and
+/// the walk's retreating edges, to a block still on its stack. Of the blocks on a cycle through
+/// the entry, block 0, the root is the least by `key`. See Note [Region root].
+pub struct Walk {
+    pub root: usize,
+    pub postorder: Vec<usize>,
+    pub retreating: Vec<(usize, usize)>,
+}
+
+/// The walk of the blocks whose successors and predecessors are `succs` and `preds`.
+pub fn walk(succs: &[SmallVec<[usize; 2]>], preds: &[SmallVec<[usize; 2]>], key: impl Fn(usize) -> (usize, usize)) -> Walk {
+    let n = succs.len();
+    let mut reaches_entry = vec![false; n];
+    reaches_entry[0] = true;
+    let mut work = vec![0];
+    while let Some(b) = work.pop() {
+        for &p in &preds[b] {
+            if !reaches_entry[p] {
+                reaches_entry[p] = true;
+                work.push(p);
+            }
+        }
+    }
+    let root = (0..n).filter(|&b| reaches_entry[b]).min_by_key(|&b| key(b)).unwrap();
+    // Depth-first walk: 0 unvisited, 1 on the stack, 2 finished.
+    let mut state = vec![0u8; n];
+    let mut postorder = Vec::with_capacity(n);
+    let mut retreating = Vec::new();
+    let mut stack = vec![(root, 0)];
+    state[root] = 1;
+    while let Some((b, next)) = stack.last_mut() {
+        let b = *b;
+        match succs[b].get(*next).copied() {
+            Some(target) => {
+                *next += 1;
+                match state[target] {
+                    0 => {
+                        state[target] = 1;
+                        stack.push((target, 0));
+                    }
+                    1 => retreating.push((b, target)),
+                    _ => {}
+                }
+            }
+            None => {
+                state[b] = 2;
+                postorder.push(b);
+                stack.pop();
+            }
+        }
+    }
+    Walk { root, postorder, retreating }
+}
+
 impl Region {
     /// The region of `blocks`, each reachable from the first.
     pub fn new(blocks: Vec<Block>) -> Region {
@@ -114,45 +168,7 @@ impl Region {
                 preds[target].push(b);
             }
         }
-        let mut reaches_entry = vec![false; n];
-        reaches_entry[0] = true;
-        let mut work = vec![0];
-        while let Some(b) = work.pop() {
-            for &p in &preds[b] {
-                if !reaches_entry[p] {
-                    reaches_entry[p] = true;
-                    work.push(p);
-                }
-            }
-        }
-        let root = (0..n).filter(|&b| reaches_entry[b]).min_by_key(|&b| (blocks[b].pc, blocks[b].id)).unwrap();
-        // Depth-first walk: 0 unvisited, 1 on the stack, 2 finished.
-        let mut state = vec![0u8; n];
-        let mut postorder = Vec::with_capacity(n);
-        let mut retreating = Vec::new();
-        let mut stack = vec![(root, 0)];
-        state[root] = 1;
-        while let Some((b, next)) = stack.last_mut() {
-            let b = *b;
-            match succs[b].get(*next).copied() {
-                Some(target) => {
-                    *next += 1;
-                    match state[target] {
-                        0 => {
-                            state[target] = 1;
-                            stack.push((target, 0));
-                        }
-                        1 => retreating.push((b, target)),
-                        _ => {}
-                    }
-                }
-                None => {
-                    state[b] = 2;
-                    postorder.push(b);
-                    stack.pop();
-                }
-            }
-        }
+        let Walk { root, postorder, retreating } = walk(&succs, &preds, |b| (blocks[b].pc, blocks[b].id));
         assert_eq!(postorder.len(), n, "every block reachable from the entry");
         Region { blocks, succs, preds, root, postorder, retreating }
     }
