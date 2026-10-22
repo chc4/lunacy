@@ -64,7 +64,7 @@ impl std::fmt::Display for Var {
     }
 }
 
-/// An e-class: values that are one value on every path. See docs/jit-ssa-eclasses.md.
+/// An e-class: values that are one value on every path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct EClass(pub u32);
 

@@ -18,7 +18,7 @@ pass that rewrote it, are its rewrites in order.
                                                       cleanup round took, from the `ssa/construction`
                                                       spans, less the time spent tracing graphs
 
-Values are named by their e-class (docs/jit-ssa-eclasses.md), each definition as
+Values are named by their e-class, each definition as
 `e12:s3`; `--values` names them by SSA value instead, each definition as
 `v40=e12:s3`. `--group` puts each run of Phis, Incomings or Upsilons on one line
 and counts long lists of uses, as the page does.
