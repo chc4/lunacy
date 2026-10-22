@@ -1,12 +1,14 @@
 //! Passes over a region's SSA graph, each a coroutine the pass manager drives through one walk of
-//! the graph in dominator-tree preorder.
+//! the graph's dominator tree, down through each node's instructions as it enters the node, and
+//! back up as it leaves the node's subtree.
 //!
 //! A pass is like a Datalog rule run as a state machine. Its first question, `Accept`, names the
-//! instructions it applies to, and a copy of it is resumed at each. From there it asks about what
-//! it found: what the walk will meet later is streamed to it (`Uses`), and the rest is answered at
-//! once from the graph (`Inst`, `Def`, `Upsilons`, `EdgeValue`, `Preds`, `Cycle`). The uses of a
-//! value are complete once the walk leaves the subtree of its definition, which dominates them, so
-//! a pass waiting on them is then told `Done`: past that, it can reason about all of them, or none.
+//! instructions it applies to, and a copy of it is resumed at each on the way down. From there it
+//! asks about what it found. What the walk is still to meet waits for the walk: a value's uses are
+//! all within the subtree of its definition, which dominates them, so a pass asking for them
+//! (`Uses`) is resumed with them all on the way back up from there. The walk keeps only the uses
+//! of values a pass has asked for. The rest is answered at once from the graph (`Inst`, `Def`,
+//! `Upsilons`, `EdgeValue`, `Preds`, `Succs`, `Insts`, `Cycle`, `Dominates`).
 //!
 //! A pass names SSA values. Its rewrites are the `Rewriter`'s, by value and place: insert an
 //! instruction, replace one, make one an identity of a value, remove one. An instruction is claimed
@@ -46,7 +48,8 @@ pub enum Ask {
     Cycle(NodeId),
     /// Whether the first node dominates the second: `Dominates`.
     Dominates(NodeId, NodeId),
-    /// The next use of a value past where the walk is: `At`, or `Done` once there can be none.
+    /// The uses of a value past where the walk is, which is all of them at its definition: `Uses`,
+    /// in the walk's order, once the walk leaves the subtree of its definition.
     Uses(Value),
     /// The instructions, for this pass to rewrite: `Ok`, or `Taken` if another pass claimed one.
     Claim(Vec<InstId>),
@@ -83,7 +86,7 @@ pub enum Answer {
     Insts(Vec<InstId>),
     Cycle(Option<Cycle>),
     Dominates(bool),
-    Done,
+    Uses(Vec<InstId>),
     Ok,
     Taken,
 }
@@ -168,16 +171,17 @@ struct Manager<'a> {
     ssa: &'a Ssa,
     /// Each Phi's Upsilons, by the Phi's value.
     upsilons: Grouped<(InstId, Value)>,
-    /// Each value's uses are all past once the walk's clock is past this.
-    complete: Vec<usize>,
     /// The walk's clock: a node's entry and its subtree's exit each tick it.
     now: usize,
     /// Each node's entry and its subtree's exit on the clock: a node dominates those entered
     /// within its own.
     enter: Vec<usize>,
     exit: Vec<usize>,
-    /// The passes waiting on each value's next use.
-    waiting: Vec<Vec<Driven>>,
+    /// The values passes asked the uses of: each one's uses the walk has met since, and the passes
+    /// waiting on them. Each value's, if any, and each node's to give when the walk leaves it.
+    watches: Vec<Watch>,
+    watch_of: Vec<u32>,
+    leaving: Vec<Vec<u32>>,
     rewriter: Rewriter,
     /// The pass that claimed each instruction, if one has.
     claimed: Vec<u32>,
@@ -189,17 +193,27 @@ struct Manager<'a> {
 
 const UNCLAIMED: u32 = u32::MAX;
 
+/// A value a pass asked the uses of: those the walk has met, and the passes waiting on them.
+struct Watch {
+    value: Value,
+    uses: Vec<InstId>,
+    passes: Vec<Driven>,
+}
+
+const UNWATCHED: u32 = u32::MAX;
+
 impl<'a> Manager<'a> {
     fn new(ssa: &'a Ssa) -> Self {
         let upsilons = ssa.insts.iter().enumerate().filter_map(|(id, inst)| inst.op.upsilon_phi().map(|phi| (phi.0 as usize, (id, ssa.uses(id)[0])))).collect();
         Manager {
             ssa,
             upsilons: Grouped::new(ssa.values.len(), upsilons),
-            complete: vec![usize::MAX; ssa.values.len()],
             now: 0,
             enter: vec![0; ssa.nodes.len()],
             exit: vec![0; ssa.nodes.len()],
-            waiting: std::iter::repeat_with(Vec::new).take(ssa.values.len()).collect(),
+            watches: Vec::new(),
+            watch_of: vec![UNWATCHED; ssa.values.len()],
+            leaving: std::iter::repeat_with(Vec::new).take(ssa.nodes.len()).collect(),
             rewriter: Rewriter::default(),
             claimed: vec![UNCLAIMED; ssa.insts.len()],
             next: 0,
@@ -234,33 +248,26 @@ impl<'a> Manager<'a> {
             walk.push((node, true));
             walk.extend(children.get(node).iter().rev().map(|&child| (child, false)));
         }
-        let mut completes_at = Vec::with_capacity(ssa.values.len());
-        for (value, &(inst, _)) in ssa.values.iter().enumerate() {
-            let at = self.exit[ssa.node_of(inst)];
-            self.complete[value] = at;
-            completes_at.push((at, Value(value as u32)));
-        }
-        let completes_at = Grouped::new(clock + 1, completes_at);
-
-        let mut used = Vec::new();
         for (node, done) in order {
             self.now += 1;
             if done {
-                for &value in completes_at.get(self.now) {
-                    for pass in std::mem::take(&mut self.waiting[value.0 as usize]) {
-                        self.drive(pass, Answer::Done);
+                // The values defined here have no uses past here: those waiting on them are given
+                // them all.
+                for watch in std::mem::take(&mut self.leaving[node]) {
+                    let Watch { value, uses, passes } = std::mem::replace(&mut self.watches[watch as usize], Watch { value: Value(0), uses: Vec::new(), passes: Vec::new() });
+                    self.watch_of[value.0 as usize] = UNWATCHED;
+                    for pass in passes {
+                        self.drive(pass, Answer::Uses(uses.clone()));
                     }
                 }
                 continue;
             }
             for inst in ssa.insts_of(node) {
-                used.clear();
-                used.extend_from_slice(ssa.uses(inst));
-                used.sort_unstable();
-                used.dedup();
-                for &value in &used {
-                    for pass in std::mem::take(&mut self.waiting[value.0 as usize]) {
-                        self.drive(pass, Answer::At(inst));
+                for &value in ssa.uses(inst) {
+                    if let Some(watch) = self.watches.get_mut(self.watch_of[value.0 as usize] as usize)
+                        && watch.uses.last() != Some(&inst)
+                    {
+                        watch.uses.push(inst);
                     }
                 }
                 for (accepts, pass) in &accepting {
@@ -271,9 +278,6 @@ impl<'a> Manager<'a> {
                     }
                 }
             }
-        }
-        for pass in std::mem::take(&mut self.waiting).into_iter().flatten() {
-            self.drive(pass, Answer::Done);
         }
         self.rewriter
     }
@@ -298,10 +302,21 @@ impl<'a> Manager<'a> {
                 Ask::Insts(node) => Answer::Insts(ssa.insts_of(node).collect()),
                 Ask::Cycle(node) => Answer::Cycle(self.cycles.get_or_init(|| ssa.cycles()).iter().find(|cycle| cycle.contains(node)).cloned()),
                 Ask::Uses(value) => {
-                    if self.now >= self.complete[value.0 as usize] {
-                        Answer::Done
+                    // Past its definition's subtree, there are none to meet.
+                    let defined = ssa.node_of(ssa.values[value.0 as usize].0);
+                    if self.now >= self.exit[defined] {
+                        Answer::Uses(Vec::new())
                     } else {
-                        self.waiting[value.0 as usize].push((id, pass));
+                        let watch = match self.watch_of[value.0 as usize] {
+                            UNWATCHED => {
+                                self.watches.push(Watch { value, uses: Vec::new(), passes: Vec::new() });
+                                self.leaving[defined].push(self.watches.len() as u32 - 1);
+                                self.watch_of[value.0 as usize] = self.watches.len() as u32 - 1;
+                                self.watches.len() - 1
+                            }
+                            watch => watch as usize,
+                        };
+                        self.watches[watch].passes.push((id, pass));
                         return;
                     }
                 }
@@ -515,10 +530,11 @@ pub fn sink_stores() -> Box<dyn Pass> {
             let Answer::At(store) = yield Ask::Accept(|op| matches!(op, JitResidual::Store(_))) else { return };
             let Answer::Inst(view) = yield Ask::Inst(store) else { return };
             let [(var, memory)] = view.defs[..] else { return };
-            // Its uses arrive in dominator-tree preorder, so those of the copies dominating one are on
-            // the tree's path to it: a stack, the nearest on top.
+            // Its uses are in dominator-tree preorder, so those of the copies dominating one are on the
+            // tree's path to it: a stack, the nearest on top.
+            let Answer::Uses(uses) = yield Ask::Uses(memory) else { return };
             let (mut copies, mut path, mut moves): (Vec<InstId>, Vec<NodeId>, bool) = (Vec::new(), Vec::new(), false);
-            while let Answer::At(used) = yield Ask::Uses(memory) {
+            for used in uses {
                 let Answer::Inst(reader) = yield Ask::Inst(used) else { return };
                 let covered = loop {
                     let Some(&node) = path.last() else { break false };
@@ -557,10 +573,10 @@ pub fn dead_defs() -> Box<dyn Pass> {
             let Answer::At(at) = yield Ask::Accept(|op| pure(op) || matches!(op, JitResidual::Store(_))) else { return };
             let Answer::Inst(view) = yield Ask::Inst(at) else { return };
             let [(_, value)] = view.defs[..] else { return };
-            if let Answer::At(_) = yield Ask::Uses(value) {
-                return;
+            let Answer::Uses(uses) = yield Ask::Uses(value) else { return };
+            if uses.is_empty() {
+                yield Ask::Rewrite(Rewrite::Remove(at));
             }
-            yield Ask::Rewrite(Rewrite::Remove(at));
         },
     )
 }
