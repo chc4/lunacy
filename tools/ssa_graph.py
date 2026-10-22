@@ -12,6 +12,11 @@ pass that rewrote it, are its rewrites in order.
                                                       each laid out by graphviz
     tools/ssa_graph.py unions GRAPH                   the Phis and Incomings of one node sharing an
                                                       e-class: what its block's context unioned
+    tools/ssa_graph.py stats [--pass PASS]            every graph of a pass's instructions and their
+                                                      uses and definitions, by kind
+    tools/ssa_graph.py phases [--top N]               how long building each region's SSA and each
+                                                      cleanup round took, from the `ssa/construction`
+                                                      spans, less the time spent tracing graphs
 
 Values are named by their e-class (docs/jit-ssa-eclasses.md), each definition as
 `e12:s3`; `--values` names them by SSA value instead, each definition as
@@ -277,6 +282,8 @@ def main():
     page.add_argument('region', type=int)
     page.add_argument('-o', '--output')
     sub.add_parser('unions').add_argument('graph', type=int)
+    sub.add_parser('stats').add_argument('--pass', dest='pass_', default='build')
+    sub.add_parser('phases').add_argument('--top', type=int, default=10)
     args = parser.parse_args()
     tp = connect(args.trace)
     if args.command == 'list':
@@ -290,6 +297,62 @@ def main():
     elif args.command == 'dot':
         nodes, classes = load(tp, args.graph)
         print(dot(nodes, namer(classes, args.values), None))
+    elif args.command == 'stats':
+        # Every graph of the pass: its instructions and their uses, by kind.
+        rows = tp.query(f"SELECT i.op, i.uses, i.defs FROM ssa_inst i JOIN ssa_rebuild r USING (graph) WHERE r.pass = '{args.pass_}'")
+        kinds = collections.defaultdict(lambda: [0, 0, 0])
+        for row in rows:
+            op = row.op or ''
+            kind = pseudo(op) or op.split('(')[0].split()[0]
+            k = kinds[kind]
+            k[0] += 1
+            k[1] += len((row.uses or '').split())
+            k[2] += len((row.defs or '').split())
+        total = [sum(k[i] for k in kinds.values()) for i in range(3)]
+        print(f"{'kind':<16} {'insts':>9} {'uses':>10} {'defs':>9}")
+        for kind, (n, uses, defs) in sorted(kinds.items(), key=lambda item: -item[1][1] - item[1][0]):
+            print(f"{kind:<16} {n:>9} {uses:>10} {defs:>9}")
+        print(f"{'all':<16} {total[0]:>9} {total[1]:>10} {total[2]:>9}")
+        regions = tp.query(f"SELECT COUNT(*) AS graphs, SUM(nodes) AS nodes FROM ssa_rebuild WHERE pass = '{args.pass_}'")
+        for r in regions:
+            print(f"{r.graphs} graphs, {r.nodes} nodes")
+    elif args.command == 'phases':
+        # Each region's construction is a span; each graph traced in it ends a phase, which starts
+        # where the graph before it was done being traced, or where the span starts.
+        spans = {r.region: (r.ts, r.ts + r.dur) for r in tp.query(
+            "SELECT ts, dur, EXTRACT_ARG(arg_set_id, 'region') AS region FROM slice WHERE category = 'ssa' AND name = 'construction'")}
+        dumped = {r.graph: r.last for r in tp.query(
+            "SELECT graph, MAX(ts) AS last FROM (SELECT graph, ts FROM ssa_node UNION ALL SELECT graph, ts FROM ssa_inst) GROUP BY graph")}
+        phases = collections.defaultdict(int)
+        regions = []
+        for region, (start, end) in spans.items():
+            at, spent, rounds = start, 0, 0
+            for g in graphs(tp, f"WHERE region = {region}"):
+                phase = getattr(g, 'pass')
+                phases[phase] += g.ts - at
+                phases['tracing graphs'] += dumped[g.graph] - g.ts
+                spent += g.ts - at
+                rounds += phase != 'build'
+                at = dumped[g.graph]
+            phases['last round'] += end - at
+            spent += end - at
+            regions.append((spent, region, rounds))
+        compile_ns = sum(r.dur for r in tp.query("SELECT dur FROM slice WHERE category = 'jit' AND name = 'compile' AND dur > 0"))
+        ms = lambda ns: f"{ns / 1e6:9.3f} ms"
+        print("phase, over every region (a cleanup round traced only when it changed the graph)")
+        for phase in ('build', 'cleanup', 'last round'):
+            print(f"  {phase:<16} {ms(phases[phase])}")
+        print(f"  {'construction':<16} {ms(sum(phases[p] for p in ('build', 'cleanup', 'last round')))}   ({len(spans)} regions)")
+        print(f"  {'tracing graphs':<16} {ms(phases['tracing graphs'])}   (left out)")
+        print(f"  {'jit compile':<16} {ms(compile_ns)}   (`jit/compile` spans, the construction in them)")
+        stages = tp.query("SELECT name, SUM(dur) AS dur, COUNT(*) AS n FROM slice WHERE category = 'ssa' "
+                          "AND name IN ('lift', 'dominance', 'phis', 'rename') GROUP BY name ORDER BY dur DESC")
+        print("the build's stages, over every build (`Stage` spans)")
+        for s in stages:
+            print(f"  {s.name:<16} {ms(s.dur)}   ({s.n})")
+        print(f"slowest regions: construction, cleanup rounds traced")
+        for spent, region, rounds in sorted(regions, reverse=True)[:args.top]:
+            print(f"  region {region:<5} {ms(spent)}  {rounds}")
     elif args.command == 'unions':
         nodes, classes = load(tp, args.graph)
         found = unions(nodes, classes)

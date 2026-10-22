@@ -2375,6 +2375,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     /// Build the SSA form of the region entered at `entry`, and record the blocks it exposes. See
     /// Note [Region SSA].
     fn region_ssa(&mut self, entry: BlockId, offset: usize) {
+        // Its construction a span of the trace, each graph traced in it marking where a phase ends.
+        #[cfg(feature = "tracing")]
+        let (traced, line) = {
+            self.jctx.ssa_regions += 1;
+            let traced = self.jctx.ssa_regions;
+            crate::tracing::begin("ssa", "construction", &[("region", traced.into())]);
+            (traced, unsafe { (*self.proto).line_defined } as usize)
+        };
         let jctx = &self.jctx;
         let blocks = &self.blocks;
         let region = crate::ssa::discover(
@@ -2394,21 +2402,18 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         ssa.verify();
         debug!("SSA of the region entered at block {}:\n{ssa}", entry.0);
         #[cfg(feature = "tracing")]
-        let (region, line) = {
-            self.jctx.ssa_regions += 1;
-            (self.jctx.ssa_regions, unsafe { (*self.proto).line_defined } as usize)
-        };
-        #[cfg(feature = "tracing")]
-        ssa.trace(region, "build", line);
+        ssa.trace(traced, "build", line);
         self.jctx.exposed.extend(ssa.exposed.iter().copied());
         use crate::ssa_passes::{dead_defs, fixpoint, fusions, licm, trivial_phis};
         fixpoint(ssa, &[trivial_phis, fusions, licm, dead_defs], |ssa| {
             #[cfg(debug_assertions)]
             ssa.verify();
             #[cfg(feature = "tracing")]
-            ssa.trace(region, "cleanup", line);
+            ssa.trace(traced, "cleanup", line);
             let _ = ssa;
         });
+        #[cfg(feature = "tracing")]
+        crate::tracing::end("ssa", "construction", &[("region", traced.into())]);
     }
 
     fn select_region(&self, root: BlockId) -> std::collections::HashSet<BlockId, FxBuildHasher> {

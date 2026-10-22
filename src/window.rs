@@ -514,7 +514,17 @@ impl Slots {
     }
 
     pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..256).filter(|&slot| self.contains(slot))
+        self.0.iter().enumerate().flat_map(|(word, &bits)| {
+            let mut bits = bits;
+            std::iter::from_fn(move || {
+                if bits == 0 {
+                    return None;
+                }
+                let slot = word * 64 + bits.trailing_zeros() as usize;
+                bits &= bits - 1;
+                Some(slot)
+            })
+        })
     }
 }
 

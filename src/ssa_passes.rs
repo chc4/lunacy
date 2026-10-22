@@ -15,7 +15,7 @@
 //! have to keep. An insertion or a replacement of residuals goes to a `Rewriter`, and is a rebuild,
 //! which derives the graph anew. `fixpoint` runs passes until a round changes nothing.
 
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeSet, HashSet};
 use std::ops::{Coroutine, CoroutineState};
 use std::pin::Pin;
 
@@ -139,34 +139,62 @@ pub fn fixpoint(mut ssa: Ssa, passes: &[fn() -> Box<dyn Pass>], mut changed: imp
     }
 }
 
+/// Items grouped by a dense key, each key's in the order they were given: one list, and where
+/// each key's start in it.
+struct Grouped<T> {
+    start: Vec<u32>,
+    items: Vec<T>,
+}
+
+impl<T> Grouped<T> {
+    fn new(keys: usize, mut pairs: Vec<(usize, T)>) -> Self {
+        pairs.sort_by_key(|&(key, _)| key);
+        let mut start = vec![0u32; keys + 1];
+        for &(key, _) in &pairs {
+            start[key + 1] += 1;
+        }
+        for key in 0..keys {
+            start[key + 1] += start[key];
+        }
+        Grouped { start, items: pairs.into_iter().map(|(_, item)| item).collect() }
+    }
+
+    fn get(&self, key: usize) -> &[T] {
+        match self.start.get(key..key + 2) {
+            Some(&[from, to]) => &self.items[from as usize..to as usize],
+            _ => &[],
+        }
+    }
+}
+
 struct Manager<'a> {
     ssa: &'a Ssa,
     /// Each Phi's Upsilons, by the Phi's instruction.
-    upsilons: HashMap<InstId, Vec<(InstId, EClass)>, FxBuildHasher>,
-    defs: HashMap<EClass, Vec<InstId>, FxBuildHasher>,
+    upsilons: Grouped<(InstId, EClass)>,
+    /// Each e-class's definitions.
+    defs: Grouped<InstId>,
     /// Each e-class's uses are all past once the walk's clock is past this.
-    complete: HashMap<EClass, usize, FxBuildHasher>,
+    complete: Vec<usize>,
     /// The walk's clock: a node's entry and its subtree's exit each tick it.
     now: usize,
-    waiting: HashMap<EClass, Vec<Box<dyn Pass>>, FxBuildHasher>,
+    waiting: Vec<Vec<Box<dyn Pass>>>,
     rewrites: Rewrites,
     claimed: HashSet<InstId, FxBuildHasher>,
-    cycles: Vec<Cycle>,
+    /// The graph's cycles, found when a pass first needs them.
+    cycles: std::cell::OnceCell<Vec<Cycle>>,
     /// The node each instruction is in.
     node_of: Vec<NodeId>,
 }
 
 impl<'a> Manager<'a> {
     fn new(ssa: &'a Ssa) -> Self {
-        let mut upsilons: HashMap<InstId, Vec<(InstId, EClass)>, FxBuildHasher> = HashMap::default();
-        let mut defs: HashMap<EClass, Vec<InstId>, FxBuildHasher> = HashMap::default();
+        let classes = ssa.classes.iter().map(|class| class.0 as usize + 1).max().unwrap_or(0);
+        let (mut upsilons, mut defs) = (Vec::new(), Vec::with_capacity(ssa.values.len()));
         for (id, inst) in ssa.insts.iter().enumerate() {
             if let Some(phi) = inst.op.upsilon_phi() {
-                upsilons.entry(ssa.values[phi.0 as usize].0).or_default().push((id, ssa.class(inst.uses[0])));
+                upsilons.push((ssa.values[phi.0 as usize].0, (id, ssa.class(inst.uses[0]))));
             }
-            for &(_, value) in &inst.defs {
-                defs.entry(ssa.class(value)).or_default().push(id);
-            }
+            defs.extend(inst.defs.iter().map(|&(_, value)| (ssa.class(value).0 as usize, id)));
         }
         let mut node_of = vec![0; ssa.insts.len()];
         for (node, n) in ssa.nodes.iter().enumerate() {
@@ -174,14 +202,14 @@ impl<'a> Manager<'a> {
         }
         Manager {
             ssa,
-            upsilons,
-            defs,
-            complete: HashMap::default(),
+            upsilons: Grouped::new(ssa.insts.len(), upsilons),
+            defs: Grouped::new(classes, defs),
+            complete: vec![usize::MAX; classes],
             now: 0,
-            waiting: HashMap::default(),
+            waiting: std::iter::repeat_with(Vec::new).take(classes).collect(),
             rewrites: Rewrites::default(),
             claimed: HashSet::default(),
-            cycles: ssa.cycles(),
+            cycles: std::cell::OnceCell::new(),
             node_of,
         }
     }
@@ -216,28 +244,33 @@ impl<'a> Manager<'a> {
             walk.push((node, true));
             walk.extend(children[node].iter().rev().map(|&child| (child, false)));
         }
-        let node_of = self.node_of.clone();
-        let mut completes_at: HashMap<usize, Vec<EClass>, FxBuildHasher> = HashMap::default();
-        for (&class, insts) in &self.defs {
-            let at = insts.iter().map(|&inst| exit[node_of[inst]]).max().expect("a definition");
-            self.complete.insert(class, at);
-            completes_at.entry(at).or_default().push(class);
+        let mut completes_at = Vec::new();
+        for class in 0..self.complete.len() {
+            if let Some(at) = self.defs.get(class).iter().map(|&inst| exit[self.node_of[inst]]).max() {
+                self.complete[class] = at;
+                completes_at.push((at, EClass(class as u32)));
+            }
         }
+        let completes_at = Grouped::new(clock + 1, completes_at);
 
+        let mut used = Vec::new();
         for (node, done) in order {
             self.now += 1;
             if done {
-                for class in completes_at.remove(&self.now).unwrap_or_default() {
-                    for pass in self.waiting.remove(&class).unwrap_or_default() {
+                for &class in completes_at.get(self.now) {
+                    for pass in std::mem::take(&mut self.waiting[class.0 as usize]) {
                         self.drive(pass, Answer::Done);
                     }
                 }
                 continue;
             }
             for &inst in &ssa.nodes[node].insts {
-                let used: BTreeSet<EClass> = ssa.insts[inst].uses.iter().map(|&value| ssa.class(value)).collect();
-                for class in used {
-                    for pass in self.waiting.remove(&class).unwrap_or_default() {
+                used.clear();
+                used.extend(ssa.insts[inst].uses.iter().map(|&value| ssa.class(value)));
+                used.sort_unstable();
+                used.dedup();
+                for &class in &used {
+                    for pass in std::mem::take(&mut self.waiting[class.0 as usize]) {
                         self.drive(pass, Answer::Use(inst));
                     }
                 }
@@ -248,7 +281,7 @@ impl<'a> Manager<'a> {
                 }
             }
         }
-        for pass in std::mem::take(&mut self.waiting).into_values().flatten() {
+        for pass in std::mem::take(&mut self.waiting).into_iter().flatten() {
             self.drive(pass, Answer::Done);
         }
         self.rewrites
@@ -264,13 +297,13 @@ impl<'a> Manager<'a> {
             answer = match ask {
                 Ask::Accept(_) => panic!("a pass asks what it accepts only first"),
                 Ask::Inst(inst) => Answer::Inst(self.view(inst)),
-                Ask::Upsilons(phi) => Answer::Upsilons(self.upsilons.get(&phi).cloned().unwrap_or_default()),
-                Ask::Defs(class) => Answer::Defs(self.defs.get(&class).cloned().unwrap_or_default()),
+                Ask::Upsilons(phi) => Answer::Upsilons(self.upsilons.get(phi).to_vec()),
+                Ask::Defs(class) => Answer::Defs(self.defs.get(class.0 as usize).to_vec()),
                 Ask::Uses(class) => {
-                    if self.complete.get(&class).is_none_or(|&at| self.now >= at) {
+                    if self.complete.get(class.0 as usize).is_none_or(|&at| at == usize::MAX || self.now >= at) {
                         Answer::Done
                     } else {
-                        self.waiting.entry(class).or_default().push(pass);
+                        self.waiting[class.0 as usize].push(pass);
                         return;
                     }
                 }
@@ -339,7 +372,7 @@ impl<'a> Manager<'a> {
             return false;
         }
         let node = self.node_of[at];
-        let Some(cycle) = self.cycles.iter().find(|cycle| cycle.nodes.contains(&node)) else { return false };
+        let Some(cycle) = self.cycles.get_or_init(|| ssa.cycles()).iter().find(|cycle| cycle.nodes.contains(&node)) else { return false };
         let Some(header) = cycle.header else { return false };
         inst.uses.iter().all(|&value| {
             let source = ssa.through_identity(value);
@@ -349,7 +382,7 @@ impl<'a> Manager<'a> {
             }
             let phi_of_header = ssa.insts[def].op.is_phi() && self.node_of[def] == header;
             phi_of_header
-                && self.upsilons.get(&def).into_iter().flatten().all(|&(upsilon, _)| {
+                && self.upsilons.get(def).iter().all(|&(upsilon, _)| {
                     !cycle.nodes.contains(&self.node_of[upsilon]) || ssa.through_identity(ssa.insts[upsilon].uses[0]) == source
                 })
         })

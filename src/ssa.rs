@@ -397,6 +397,7 @@ impl Ssa {
     /// The SSA form of the region of `blocks`, the entry first. A jump to a block not among them
     /// leaves the region.
     pub fn build(blocks: &[RegionBlock]) -> Ssa {
+        let mut stage = Stage::new("lift");
         let index: HashMap<BlockId, usize, FxBuildHasher> = blocks.iter().enumerate().map(|(b, block)| (block.id, b)).collect();
 
         // The exposed blocks: the entry and the targets of retreating edges. See Note [Region root].
@@ -520,6 +521,12 @@ impl Ssa {
         let mut vars: Vec<Var> = named.iter().map(Var::Slot).collect();
         vars.push(Var::State);
         let var_index: HashMap<Var, usize, FxBuildHasher> = vars.iter().enumerate().map(|(i, &var)| (var, i)).collect();
+        let mut slot_var = [None; 256];
+        for (i, &var) in vars.iter().enumerate() {
+            if let Var::Slot(slot) = var {
+                slot_var[slot] = Some(i);
+            }
+        }
         let all: Vec<usize> = (0..vars.len()).collect();
         let state = var_index[&Var::State];
 
@@ -535,31 +542,42 @@ impl Ssa {
                 } else if touch.bailout {
                     uses = all.clone();
                 } else {
-                    let named = |slots: &Slots| slots.iter().filter_map(|slot| var_index.get(&Var::Slot(slot)).copied()).collect::<Vec<_>>();
-                    let from = |start: Option<usize>| -> Vec<usize> {
-                        let Some(start) = start else { return Vec::new() };
-                        vars.iter().enumerate().filter(|(_, var)| matches!(var, Var::Slot(slot) if *slot >= start)).map(|(i, _)| i).collect()
+                    // Variables only: a slot no residual names isn't one.
+                    let named = |slots: &Slots, into: &mut Vec<usize>| into.extend(slots.iter().filter_map(|slot| slot_var[slot]));
+                    // The slots are first among the variables, in order.
+                    let from = |start: Option<usize>, into: &mut Vec<usize>| {
+                        if let Some(start) = start {
+                            into.extend((0..state).filter(|&var| matches!(vars[var], Var::Slot(slot) if slot >= start)));
+                        }
                     };
-                    let mut used: BTreeSet<usize> = named(&touch.reads).into_iter().chain(named(&touch.homes)).chain(from(touch.reads_from)).collect();
-                    let mut defined: BTreeSet<usize> = named(&touch.writes).into_iter().chain(from(touch.writes_from)).collect();
+                    named(&touch.reads, &mut uses);
+                    named(&touch.homes, &mut uses);
+                    from(touch.reads_from, &mut uses);
+                    named(&touch.writes, &mut defs);
+                    from(touch.writes_from, &mut defs);
                     if touch.homes_written {
-                        defined.extend(named(&touch.homes));
+                        named(&touch.homes, &mut defs);
                     }
                     if touch.state.is_some() {
-                        used.insert(state);
+                        uses.push(state);
                     }
                     if touch.state.is_some_and(Access::writes) {
-                        defined.insert(state);
+                        defs.push(state);
                     }
-                    (uses, defs) = (used.into_iter().collect(), defined.into_iter().collect());
+                    for list in [&mut uses, &mut defs] {
+                        list.sort_unstable();
+                        list.dedup();
+                    }
                 }
                 residual_vars.push((uses, defs));
             }
         }
 
+        stage.next("dominance");
         let idom = dominators(&nodes);
         let frontiers = frontiers(&nodes, &idom);
 
+        stage.next("phis");
         // Phis: one for every variable at each exposed block, and at the iterated dominance
         // frontier of each variable's definitions.
         let mut phis: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); nodes.len()];
@@ -614,6 +632,7 @@ impl Ssa {
             }
         }
 
+        stage.next("rename");
         // Rename along the dominator tree, each variable's current value on top of its stack.
         let mut children = vec![Vec::new(); ssa.nodes.len()];
         for node in 1..ssa.nodes.len() {
@@ -669,7 +688,7 @@ impl Ssa {
                     ssa.nodes[node].insts.push(inst);
                     // A move renames.
                     if let Residual::ExecWindow(w) = res && w.name() == "Move" {
-                        let (Inst { uses, defs, .. }) = &ssa.insts[inst];
+                        let Inst { uses, defs, .. } = &ssa.insts[inst];
                         classes.union(uses[0], defs[0].1);
                     }
                     for &(var, value) in &ssa.insts[inst].defs.clone() {
@@ -696,6 +715,7 @@ impl Ssa {
             }
         }
         ssa.classes = classes.numbered(ssa.values.len());
+        drop(stage);
         ssa
     }
 
@@ -1109,6 +1129,42 @@ impl Ssa {
             next += 1;
         }
         self.merge_classes(&[(self.class(old), self.class(merged))]);
+    }
+}
+
+/// A stage of building a graph, a span of the trace, which ends as the next starts or when it is
+/// dropped: `ssa-graph phases` times them.
+struct Stage {
+    #[cfg(feature = "tracing")]
+    name: &'static str,
+}
+
+impl Stage {
+    fn new(name: &'static str) -> Self {
+        #[cfg(feature = "tracing")]
+        crate::tracing::begin("ssa", name, &[]);
+        let _ = name;
+        Stage {
+            #[cfg(feature = "tracing")]
+            name,
+        }
+    }
+
+    fn next(&mut self, name: &'static str) {
+        #[cfg(feature = "tracing")]
+        {
+            crate::tracing::end("ssa", self.name, &[]);
+            crate::tracing::begin("ssa", name, &[]);
+            self.name = name;
+        }
+        let _ = name;
+    }
+}
+
+impl Drop for Stage {
+    fn drop(&mut self) {
+        #[cfg(feature = "tracing")]
+        crate::tracing::end("ssa", self.name, &[]);
     }
 }
 
