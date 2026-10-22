@@ -1486,7 +1486,7 @@ hyperfines-features +sets:
 # `unsafe padded`: every padding's runs pooled, and each padding's kept
 # (tools/bench_history.py). With `feature`, this checkout's unsafe build with
 # that cargo feature too (built into target/feature-<feature>), not recorded.
-hyperfine-padding benchmark times='10' paddings='0,1,2,4,8,16' ref='' feature='':
+hyperfine-padding benchmark times='10' paddings='0,520,1040,1560,2080,2600,3120,3640' ref='' feature='':
     #!/usr/bin/env bash
     set -euo pipefail
     just unsafe-compile
@@ -1523,7 +1523,7 @@ bench-vs base head build='unsafe padded':
 # `hyperfine-padding` over HYPERFINES, then the JIT code size of each
 # benchmark into the size history: this checkout's (`jit-sizes`), and with
 # `ref` revision `ref`'s (`jit-size-rev`).
-hyperfines-padding paddings='0,1,2,4,8,16' ref='':
+hyperfines-padding paddings='0,520,1040,1560,2080,2600,3120,3640' ref='':
     #!/usr/bin/env bash
     set -euo pipefail
     for run in {{HYPERFINES}}; do just hyperfine-padding ${run%:*} ${run#*:} {{paddings}} {{ref}}; done
