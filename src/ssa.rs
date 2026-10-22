@@ -691,6 +691,25 @@ impl Ssa {
         self.classes[value.0 as usize]
     }
 
+    /// Merge each pair of e-classes `same` names into one, numbered again: whether any two were
+    /// apart.
+    pub fn merge_classes(&mut self, same: &[(EClass, EClass)]) -> bool {
+        let count = |classes: &[EClass]| classes.iter().map(|class| class.0 + 1).max().unwrap_or(0);
+        let before = count(&self.classes);
+        // Each e-class's first value stands for it.
+        let mut first: HashMap<EClass, Value, FxBuildHasher> = HashMap::default();
+        let mut classes = UnionFind::default();
+        for (value, &class) in self.classes.iter().enumerate() {
+            let value = Value(value as u32);
+            classes.union(*first.entry(class).or_insert(value), value);
+        }
+        for (a, b) in same {
+            classes.union(first[a], first[b]);
+        }
+        self.classes = classes.numbered(self.values.len());
+        count(&self.classes) != before
+    }
+
     /// Append an instruction defining a new value of each of `defs`.
     fn inst(&mut self, op: JitResidual, uses: Vec<Value>, defs: &[usize]) -> InstId {
         let id = self.insts.len();
@@ -815,6 +834,11 @@ impl Rewriter {
     pub fn remove_guard(&mut self, at: InstId, exit: InstId) {
         self.remove(at);
         self.remove(exit);
+    }
+
+    /// Whether it holds no rewrite.
+    pub fn is_empty(&self) -> bool {
+        self.before.is_empty() && self.replaced.is_empty()
     }
 }
 

@@ -44,6 +44,8 @@ pub mod trace;
 pub mod jit;
 #[cfg(feature = "jit")]
 pub mod ssa;
+#[cfg(feature = "jit")]
+pub mod ssa_passes;
 #[cfg(feature = "jit_disasm")]
 pub mod disasm;
 pub mod gc;

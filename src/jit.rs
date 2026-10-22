@@ -2394,11 +2394,21 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         ssa.verify();
         debug!("SSA of the region entered at block {}:\n{ssa}", entry.0);
         #[cfg(feature = "tracing")]
-        {
+        let (region, line) = {
             self.jctx.ssa_regions += 1;
-            ssa.trace(self.jctx.ssa_regions, "build", unsafe { (*self.proto).line_defined } as usize);
-        }
-        self.jctx.exposed.extend(ssa.exposed);
+            (self.jctx.ssa_regions, unsafe { (*self.proto).line_defined } as usize)
+        };
+        #[cfg(feature = "tracing")]
+        ssa.trace(region, "build", line);
+        self.jctx.exposed.extend(ssa.exposed.iter().copied());
+        use crate::ssa_passes::{dead_defs, fixpoint, trivial_phis};
+        fixpoint(ssa, &[trivial_phis, dead_defs], |ssa| {
+            #[cfg(debug_assertions)]
+            ssa.verify();
+            #[cfg(feature = "tracing")]
+            ssa.trace(region, "cleanup", line);
+            let _ = ssa;
+        });
     }
 
     fn select_region(&self, root: BlockId) -> std::collections::HashSet<BlockId, FxBuildHasher> {
