@@ -46,6 +46,20 @@ impl std::fmt::Display for Var {
     }
 }
 
+/// An e-class: values that are one value on every path. See docs/jit-ssa-eclasses.md.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct EClass(pub u32);
+
+impl std::fmt::Display for EClass {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "e{}", self.0)
+    }
+}
+
+/// The class of each of a block's frame's slots' values in its context, if it knows one: slots of
+/// one class hold one value whenever the block is entered. None for a block that isn't a version.
+pub type Equal = std::rc::Rc<[Option<u32>]>;
+
 /// An SSA value, which one instruction defines.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct Value(pub u32);
@@ -149,14 +163,15 @@ pub struct Node {
     pub preds: Vec<NodeId>,
 }
 
-/// A block of a region: its residuals that run, and its frame's offset (`offset_past`) where it
-/// is entered.
-#[derive(Debug, Clone, Copy)]
+/// A block of a region: its residuals that run, its frame's offset (`offset_past`) where it is
+/// entered, and its context's equal slots.
+#[derive(Debug, Clone)]
 pub struct RegionBlock<'a> {
     pub id: BlockId,
     pub pc: usize,
     pub residuals: &'a [Residual],
     pub offset: usize,
+    pub equal: Equal,
 }
 
 /// Whether an edge to a block stays in the region or leaves it.
@@ -181,18 +196,19 @@ pub fn reach(selected: bool, compiled: bool, exposed: bool) -> Reach {
 pub fn discover<'a>(
     entry: BlockId,
     offset: usize,
-    block: impl Fn(BlockId) -> (usize, &'a [Residual]),
+    block: impl Fn(BlockId) -> (usize, &'a [Residual], Equal),
     reach: impl Fn(BlockId) -> Reach,
 ) -> Vec<RegionBlock<'a>> {
     let region_block = |id: BlockId, offset: usize| {
-        let (pc, residuals) = block(id);
-        RegionBlock { id, pc, residuals: &residuals[..runs_to(residuals)], offset }
+        let (pc, residuals, equal) = block(id);
+        RegionBlock { id, pc, residuals: &residuals[..runs_to(residuals)], offset, equal }
     };
     let mut blocks = vec![region_block(entry, offset)];
     let mut seen: HashSet<BlockId, FxBuildHasher> = HashSet::default();
     seen.insert(entry);
     let mut next = 0;
-    while let Some(&RegionBlock { residuals, mut offset, .. }) = blocks.get(next) {
+    while let Some(&RegionBlock { residuals, offset, .. }) = blocks.get(next) {
+        let mut offset = offset;
         next += 1;
         for res in residuals {
             offset = offset_past(res, offset);
@@ -324,14 +340,18 @@ pub struct Ssa {
     pub vars: Vec<Var>,
     /// The region's blocks, the entry first, which a rebuild walks.
     pub blocks: Vec<BlockInfo>,
+    /// Each value's e-class.
+    pub classes: Vec<EClass>,
 }
 
-/// A block of a region, as a rebuild needs it: its pc, and its frame offset where it is entered.
-#[derive(Debug, Clone, Copy)]
+/// A block of a region, as a rebuild needs it: its pc, its frame offset where it is entered, and
+/// its context's equal slots.
+#[derive(Debug, Clone)]
 pub struct BlockInfo {
     pub id: BlockId,
     pub pc: usize,
     pub offset: usize,
+    pub equal: Equal,
 }
 
 const START: NodeId = 0;
@@ -521,7 +541,19 @@ impl Ssa {
             exposed: exposed.iter().map(|&b| blocks[b].id).collect(),
             idom,
             vars,
-            blocks: blocks.iter().map(|block| BlockInfo { id: block.id, pc: block.pc, offset: block.offset }).collect(),
+            blocks: blocks.iter().map(|block| BlockInfo { id: block.id, pc: block.pc, offset: block.offset, equal: block.equal.clone() }).collect(),
+            classes: Vec::new(),
+        };
+        let mut classes = UnionFind::default();
+        // The values a block's context's equal slots hold where it is entered are one value. See
+        // docs/jit-ssa-eclasses.md.
+        let union_equal = |classes: &mut UnionFind, block: &RegionBlock, current: &[Vec<Value>]| {
+            let mut first: HashMap<u32, Value, FxBuildHasher> = HashMap::default();
+            for (slot, class) in block.equal.iter().enumerate() {
+                let (Some(class), Some(&var)) = (class, var_index.get(&Var::Slot(block.offset + slot))) else { continue };
+                let value = *current[var].last().expect("a value for every variable");
+                classes.union(*first.entry(*class).or_insert(value), value);
+            }
         };
         let mut phi_values: Vec<HashMap<usize, Value, FxBuildHasher>> = vec![HashMap::default(); ssa.nodes.len()];
         for node in 0..ssa.nodes.len() {
@@ -552,13 +584,16 @@ impl Ssa {
                 current[var].push(phi_values[node][&var]);
                 defined.push(var);
             }
-            if let NodeKind::Entry(_) = ssa.nodes[node].kind {
+            if let NodeKind::Entry(block) = ssa.nodes[node].kind {
                 for var in 0..ssa.vars.len() {
                     let inst = ssa.inst(JitResidual::Incoming(ssa.vars[var]), Vec::new(), &[var]);
                     ssa.nodes[node].insts.push(inst);
                     current[var].push(ssa.insts[inst].defs[0].1);
                     defined.push(var);
                 }
+                // Every jump into the block, from outside the region too, delivers its equal slots
+                // as one value.
+                union_equal(&mut classes, &blocks[index[&block]], &current);
             }
             if let NodeKind::Exit(target) = ssa.nodes[node].kind {
                 let uses = current.iter().map(|values| *values.last().expect("a value for every variable")).collect();
@@ -568,6 +603,9 @@ impl Ssa {
             // Where the Upsilons go: before a residual ending the segment.
             let mut upsilons_at = ssa.nodes[node].insts.len();
             if let NodeKind::Ebb(Ebb { block, start, .. }) = ssa.nodes[node].kind {
+                if start == 0 {
+                    union_equal(&mut classes, &blocks[index[&block]], &current);
+                }
                 let residuals = blocks[index[&block]].residuals;
                 for (i, (uses, defs)) in residual_vars[node].iter().enumerate() {
                     let res = &residuals[start + i];
@@ -578,6 +616,11 @@ impl Ssa {
                     }
                     let inst = ssa.inst(JitResidual::Residual(res.clone()), uses, defs);
                     ssa.nodes[node].insts.push(inst);
+                    // A move renames.
+                    if let Residual::ExecWindow(w) = res && w.name() == "Move" {
+                        let (Inst { uses, defs, .. }) = &ssa.insts[inst];
+                        classes.union(uses[0], defs[0].1);
+                    }
                     for &(var, value) in &ssa.insts[inst].defs.clone() {
                         current[var_index[&var]].push(value);
                     }
@@ -601,7 +644,13 @@ impl Ssa {
                 walk.push((child, false));
             }
         }
+        ssa.classes = classes.numbered(ssa.values.len());
         ssa
+    }
+
+    /// A value's e-class.
+    pub fn class(&self, value: Value) -> EClass {
+        self.classes[value.0 as usize]
     }
 
     /// Append an instruction defining a new value of each of `defs`.
@@ -747,8 +796,8 @@ impl Ssa {
         for at in rewriter.before.keys().chain(rewriter.replaced.keys()) {
             assert!(matches!(self.insts[*at].op, JitResidual::Residual(_)), "a rewrite of {}, not a residual", self.insts[*at].op);
         }
-        let info: HashMap<BlockId, BlockInfo, FxBuildHasher> = self.blocks.iter().map(|block| (block.id, *block)).collect();
-        let entry = self.blocks[0];
+        let info: HashMap<BlockId, &BlockInfo, FxBuildHasher> = self.blocks.iter().map(|block| (block.id, block)).collect();
+        let entry = self.blocks[0].clone();
         let mut rewritten: Vec<(BlockInfo, Vec<Residual>)> = Vec::new();
         let mut seen: HashSet<BlockId, FxBuildHasher> = HashSet::default();
         seen.insert(entry.id);
@@ -785,13 +834,16 @@ impl Ssa {
                 offset = offset_past(res, offset);
                 for target in jump_targets(res) {
                     if let Some(&target) = info.get(&target) && seen.insert(target.id) {
-                        work.push_back(BlockInfo { offset, ..target });
+                        work.push_back(BlockInfo { offset, ..target.clone() });
                     }
                 }
             }
             rewritten.push((block, residuals));
         }
-        let blocks: Vec<RegionBlock> = rewritten.iter().map(|(block, residuals)| RegionBlock { id: block.id, pc: block.pc, residuals, offset: block.offset }).collect();
+        let blocks: Vec<RegionBlock> = rewritten
+            .iter()
+            .map(|(block, residuals)| RegionBlock { id: block.id, pc: block.pc, residuals, offset: block.offset, equal: block.equal.clone() })
+            .collect();
         Ssa::build(&blocks)
     }
 }
@@ -844,7 +896,7 @@ impl Ssa {
             ]);
             for (index, &inst) in n.insts.iter().enumerate() {
                 let inst = &self.insts[inst];
-                let defs = list(&mut inst.defs.iter().map(|(var, value)| format!("{value}:{var}")));
+                let defs = list(&mut inst.defs.iter().map(|&(var, value)| format!("{value}={}:{var}", self.class(value))));
                 let uses = list(&mut inst.uses.iter().map(|value| value.to_string()));
                 let op = inst.op.to_string();
                 instant("ssa", "inst", &[
@@ -857,6 +909,45 @@ impl Ssa {
                 ]);
             }
         }
+    }
+}
+
+/// A union-find over a graph's values, which grows as values are defined.
+#[derive(Default)]
+struct UnionFind {
+    parent: Vec<u32>,
+}
+
+impl UnionFind {
+    fn find(&mut self, value: Value) -> u32 {
+        let mut at = value.0;
+        while (at as usize) < self.parent.len() && self.parent[at as usize] != at {
+            let up = self.parent[at as usize];
+            self.parent[at as usize] = self.parent.get(up as usize).copied().unwrap_or(up);
+            at = up;
+        }
+        at
+    }
+
+    fn union(&mut self, a: Value, b: Value) {
+        let len = a.0.max(b.0) as usize + 1;
+        while self.parent.len() < len {
+            self.parent.push(self.parent.len() as u32);
+        }
+        let (a, b) = (self.find(a), self.find(b));
+        self.parent[a.max(b) as usize] = a.min(b);
+    }
+
+    /// Each of `values` values' e-class, numbered densely in the order of each's first value.
+    fn numbered(&mut self, values: usize) -> Vec<EClass> {
+        let mut number: HashMap<u32, EClass, FxBuildHasher> = HashMap::default();
+        (0..values as u32)
+            .map(|value| {
+                let root = self.find(Value(value));
+                let next = EClass(number.len() as u32);
+                *number.entry(root).or_insert(next)
+            })
+            .collect()
     }
 }
 
@@ -949,7 +1040,7 @@ impl std::fmt::Display for Ssa {
             writeln!(f, " idom n{} <- [{}] -> [{}]", self.idom[node], list(&n.preds), succs.collect::<Vec<_>>().join(" "))?;
             for &inst in &n.insts {
                 let inst = &self.insts[inst];
-                let defs = inst.defs.iter().map(|(var, value)| format!("{value}:{var}")).collect::<Vec<_>>().join(" ");
+                let defs = inst.defs.iter().map(|&(var, value)| format!("{value}={}:{var}", self.class(value))).collect::<Vec<_>>().join(" ");
                 let uses = inst.uses.iter().map(|value| value.to_string()).collect::<Vec<_>>().join(" ");
                 writeln!(f, "    {defs}{}{} ({uses})", if defs.is_empty() { "" } else { " = " }, inst.op)?;
             }
@@ -995,7 +1086,12 @@ mod tests {
     }
 
     fn block(id: usize, residuals: &[Residual]) -> RegionBlock<'_> {
-        RegionBlock { id: BlockId(id), pc: id, residuals, offset: 0 }
+        RegionBlock { id: BlockId(id), pc: id, residuals, offset: 0, equal: Equal::from([]) }
+    }
+
+    /// A version whose context's slots have the classes `equal`.
+    fn version<'a>(id: usize, residuals: &'a [Residual], equal: &[Option<u32>]) -> RegionBlock<'a> {
+        RegionBlock { equal: Equal::from(equal), ..block(id, residuals) }
     }
 
     /// The node of the segment of `block` starting at `start`.
@@ -1090,7 +1186,7 @@ mod tests {
         let copied = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(2))];
         let exposed = [thunk()];
         let all = [&entry[..], &copied[..], &exposed[..]];
-        let blocks = discover(BlockId(0), 0, |id| (id.0, all[id.0]), |id| reach(false, id.0 != 0, id.0 == 2));
+        let blocks = discover(BlockId(0), 0, |id| (id.0, all[id.0], Equal::from([])), |id| reach(false, id.0 != 0, id.0 == 2));
         assert_eq!(blocks.iter().map(|b| b.id).collect::<Vec<_>>(), vec![BlockId(0), BlockId(1)]);
         let ssa = Ssa::build(&blocks);
         ssa.verify();
@@ -1269,5 +1365,82 @@ mod tests {
     #[should_panic(expected = "without its side exit")]
     fn guard_inserted_alone_is_refused() {
         Rewriter::default().insert_before(0, guard(0));
+    }
+
+    #[test]
+    fn move_shares_its_source_eclass_and_an_output_starts_its_own() {
+        let residuals = [exec(Move::new(&[0, 1])), exec(Bump::new(&[0])), thunk()];
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        ssa.verify();
+        let node = segment(&ssa, 0, 0);
+        let incoming = phi(&ssa, node, Var::Slot(0));
+        let moved = defined(residual(&ssa, node, 0), Var::Slot(1));
+        assert_eq!(ssa.class(moved), ssa.class(incoming));
+        let bumped = defined(residual(&ssa, node, 1), Var::Slot(0));
+        assert_ne!(ssa.class(bumped), ssa.class(incoming));
+    }
+
+    #[test]
+    fn version_unions_its_equal_slots_at_its_offset() {
+        let residuals = [exec(Store::new(&[0])), exec(Store::new(&[1])), exec(Store::new(&[2])), thunk()];
+        let entry = RegionBlock { offset: 2, ..version(0, &residuals, &[Some(0), Some(0), Some(1)]) };
+        let ssa = Ssa::build(&[entry]);
+        ssa.verify();
+        let node = segment(&ssa, 0, 0);
+        let (a, b, c) = (phi(&ssa, node, Var::Slot(2)), phi(&ssa, node, Var::Slot(3)), phi(&ssa, node, Var::Slot(4)));
+        assert_eq!(ssa.class(a), ssa.class(b));
+        assert_ne!(ssa.class(a), ssa.class(c));
+        // The virtual entry's Incomings too: every jump in delivers the equal slots as one value.
+        let entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(0))).unwrap();
+        let incoming = |var: Var| ssa.nodes[entry].insts.iter().map(|&i| &ssa.insts[i]).find(|inst| matches!(inst.op, JitResidual::Incoming(v) if v == var)).unwrap().defs[0].1;
+        assert_eq!(ssa.class(incoming(Var::Slot(2))), ssa.class(incoming(Var::Slot(3))));
+        assert_ne!(ssa.class(incoming(Var::Slot(2))), ssa.class(incoming(Var::Slot(4))));
+    }
+
+    #[test]
+    fn subblock_unions_nothing() {
+        let residuals = [exec(Store::new(&[0])), exec(Store::new(&[1])), thunk()];
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let node = segment(&ssa, 0, 0);
+        assert_ne!(ssa.class(phi(&ssa, node, Var::Slot(0))), ssa.class(phi(&ssa, node, Var::Slot(1))));
+    }
+
+    /// A diamond: block 0 branches to 1 and 2, which each load slot 1 and copy it to slot 2, and
+    /// meet at 3, a version whose context's slots have the classes `merge`.
+    fn diamond(merge: &[Option<u32>], check: impl Fn(&Ssa)) {
+        let entry = [guard(0), Residual::Jump(BlockId(1)), Residual::Jump(BlockId(2))];
+        let left = [exec(Load::new(&[1])), exec(Move::new(&[1, 2])), Residual::Jump(BlockId(3))];
+        let right = [exec(Load::new(&[1])), exec(Move::new(&[1, 2])), Residual::Jump(BlockId(3))];
+        let meet = [exec(Store::new(&[1])), exec(Store::new(&[2])), thunk()];
+        let ssa = Ssa::build(&[block(0, &entry), block(1, &left), block(2, &right), version(3, &meet, merge)]);
+        ssa.verify();
+        check(&ssa);
+    }
+
+    #[test]
+    fn merge_keeps_its_phi_apart_from_its_arguments() {
+        diamond(&[], |ssa| {
+            let (left, right) = (defined(residual(ssa, segment(ssa, 1, 0), 0), Var::Slot(1)), defined(residual(ssa, segment(ssa, 2, 0), 0), Var::Slot(1)));
+            let merged = phi(ssa, segment(ssa, 3, 0), Var::Slot(1));
+            assert_ne!(ssa.class(left), ssa.class(right));
+            assert_ne!(ssa.class(merged), ssa.class(left));
+            assert_ne!(ssa.class(merged), ssa.class(right));
+            // Unknown to the merge's context, the copies' Phi stays apart too.
+            assert_ne!(ssa.class(merged), ssa.class(phi(ssa, segment(ssa, 3, 0), Var::Slot(2))));
+        });
+    }
+
+    #[test]
+    fn merge_context_unions_its_equal_phis() {
+        diamond(&[None, Some(0), Some(0)], |ssa| {
+            let meet = segment(ssa, 3, 0);
+            let (loaded, copied) = (phi(ssa, meet, Var::Slot(1)), phi(ssa, meet, Var::Slot(2)));
+            assert_eq!(ssa.class(loaded), ssa.class(copied));
+            let left = defined(residual(ssa, segment(ssa, 1, 0), 0), Var::Slot(1));
+            let right = defined(residual(ssa, segment(ssa, 2, 0), 0), Var::Slot(1));
+            assert_ne!(ssa.class(left), ssa.class(right));
+            assert_ne!(ssa.class(loaded), ssa.class(left));
+            assert_ne!(ssa.class(loaded), ssa.class(right));
+        });
     }
 }

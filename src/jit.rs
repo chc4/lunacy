@@ -2380,7 +2380,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let region = crate::ssa::discover(
             entry,
             offset,
-            |block| (blocks[block.0].pc, &blocks[block.0].instructions[..]),
+            |block| {
+                let block = &blocks[block.0];
+                let equal = block.context.as_ref().map_or_else(|| crate::ssa::Equal::from([]), |ctx| {
+                    (0..ctx.types.len()).map(|slot| ctx.values.slot_class(slot as u16)).collect()
+                });
+                (block.pc, &block.instructions[..], equal)
+            },
             |block| crate::ssa::reach(jctx.region_set.as_ref().is_none_or(|set| set.contains(&block)), jctx.blocks.contains_key(&block), jctx.exposed.contains(&block)),
         );
         let ssa = crate::ssa::Ssa::build(&region);

@@ -316,6 +316,12 @@ impl<F: ClassFact> Classes<F> {
     }
 
     /// Whether `a` and `b` hold the same value: they are one place, or reach one.
+    /// The class of the value slot `slot` holds, if it is in one. Slots of one class hold one value.
+    pub fn slot_class(&self, slot: u16) -> Option<u32> {
+        assert!(!self.unsettled.0, "unsettled classes asked what a slot holds");
+        self.root_class(Root::Slot(slot))
+    }
+
     pub fn same(&self, a: Loc, b: Loc) -> bool {
         self.resolve(a) == self.resolve(b)
     }
