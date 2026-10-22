@@ -491,6 +491,14 @@ gas-disasm source gas:
     luac5.1 -o working/gas-bisect.bin {{source}}
     -cd working && LUNACY_GAS={{gas}} {{SAMPLED}} ../target/gas_disasm/release/lunacy gas-bisect.bin > gas-disasm.log 2>&1
 
+# `source` run as `gas-disasm` runs it, under gdb running the commands in `script`. gdb turns
+# address randomization off, so the JIT code is where `gas-disasm`'s run under gdb put it:
+# working/jit_disasm.txt, from a run of the script with no breakpoints, gives its addresses.
+gas-gdb source gas script:
+    {{SHARED}} cargo build --release --features "gas jit_disasm" --bin lunacy --target-dir target/gas_disasm
+    luac5.1 -o working/gas-bisect.bin {{source}}
+    -cd working && LUNACY_GAS={{gas}} gdb -batch -x "$(realpath ../{{script}})" --args ../target/gas_disasm/release/lunacy gas-bisect.bin
+
 # The last `lines` of `source`'s debug log (RUST_LOG=debug), run by the release
 # `lunacy` with `gas` of it, as `gas-bisect` runs it: the residuals the interpreter
 # ran after the JIT code's gas ran out, to where the run goes wrong. In
