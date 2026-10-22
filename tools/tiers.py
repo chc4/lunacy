@@ -14,11 +14,13 @@ samples in
                subblocks and thunks, and measuring calls for inlining
   contract     the contraction: finding a version's duplicates, rebuilding
                origins and trimming what they replaced, evicting versions
+  ssa          building a region's SSA form and running its passes over it, as
+               a region compiles (`lunacy::ssa`, `lunacy::ssa_passes`)
   jit compile  compiling blocks to machine code (`Specializer::jit_compile`)
   gc           the collector, and `collectgarbage` running a full collection
   other        anything else: startup, loading the chunk, teardown
 
-A sample goes to the first of gc, jit compile, specialize or contract, jit,
+A sample goes to the first of gc, ssa, jit compile, specialize or contract, jit,
 interpreter whose frames are in its call chain, so compiling or collecting
 from JIT code counts as compiling or collecting. Of specialize and contract,
 the one whose frame is nearer the sample's leaf: code a rebuild compiles is
@@ -43,8 +45,9 @@ import subprocess
 import sys
 from collections import Counter
 
-TIERS = ['jit', 'jit (unnamed)', 'interpreter', 'specialize', 'contract', 'jit compile', 'gc', 'other']
+TIERS = ['jit', 'jit (unnamed)', 'interpreter', 'specialize', 'contract', 'ssa', 'jit compile', 'gc', 'other']
 GC = re.compile(r'lunacy::gc::|lunacy::vm::collectgarbage\b')
+SSA = re.compile(r'lunacy::ssa(_passes)?::|Specializer>::region_ssa\b')
 JIT_COMPILE = re.compile(r'Specializer>::jit_compile\b')
 SPECIALIZE = re.compile(
     r'Specializer>::(compile|compile_one|subblock|version|block|new_block|make_\w+|inline_cost)\b'
@@ -98,7 +101,7 @@ def tier(frames, returns=frozenset()):
     user = [sym for ip, sym in frames if ip < KERNEL]
     if not user:
         return 'other'
-    for name, pattern in (('gc', GC), ('jit compile', JIT_COMPILE)):
+    for name, pattern in (('gc', GC), ('ssa', SSA), ('jit compile', JIT_COMPILE)):
         if any(pattern.search(f) for f in user):
             return name
     # The nearer the leaf of specializing and contracting.
