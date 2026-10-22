@@ -5,6 +5,7 @@
 
 use smallvec::SmallVec;
 
+use crate::bitset::BitSet;
 use crate::emitted::Emitted;
 use crate::trace::Slots;
 use crate::window::{Access, Window, WINDOW};
@@ -161,16 +162,6 @@ impl Emit {
     }
 }
 
-/// Whether bit `i` of `mask` is set: register or operand `i` unboxed.
-fn bit(mask: u8, i: usize) -> bool {
-    mask & 1 << i != 0
-}
-
-/// The registers `regs` names a slot for, a bit each.
-fn occupied(regs: &Placement) -> u8 {
-    (0..WINDOW).filter(|&reg| regs[reg].is_some()).fold(0, |mask, reg| mask | 1 << reg)
-}
-
 /// For each window register, the slot whose value it should hold, if any. See Note [Window
 /// allocation].
 pub type Placement = [Option<usize>; WINDOW];
@@ -211,7 +202,7 @@ pub struct Cache {
     regs: [Option<u32>; WINDOW],
     /// The registers holding theirs unboxed, bit `reg` for register `reg`: only
     /// registers holding a value. See Note [Unboxed doubles].
-    unboxed: u8,
+    unboxed: BitSet,
     /// The value each named slot has. Several slots may name one value.
     names: std::collections::BTreeMap<usize, u32>,
     /// Named slots whose stack home is stale.
@@ -232,7 +223,7 @@ impl PartialEq for Cache {
             }).collect();
             let mut dirty = cache.dirty.to_vec();
             dirty.sort_unstable();
-            (regs, cache.unboxed, dirty)
+            (regs, cache.unboxed.clone(), dirty)
         };
         shape(self) == shape(other)
     }
@@ -261,9 +252,9 @@ impl Cache {
     /// slots `equal` says hold its slot's value. A slot is dirty if it is dirty in `from`, the
     /// window of the first jump to the block, or planned dirty in `dirty`. A clean value marked
     /// dirty is only stored again, so any slot can be.
-    pub fn entry(regs: Placement, unboxed: u8, from: &Cache, dirty: &Slots, equal: &[Option<u32>]) -> Cache {
+    pub fn entry(regs: Placement, unboxed: &BitSet, from: &Cache, dirty: &Slots, equal: &[Option<u32>]) -> Cache {
         let mut entry = Cache::default();
-        entry.hold(&regs, |reg, _| bit(unboxed, reg));
+        entry.hold(&regs, |reg, _| unboxed.contains(reg));
         for reg in 0..WINDOW {
             let (Some(slot), Some(value)) = (regs[reg], entry.regs[reg]) else { continue };
             for other in 0..equal.len() {
@@ -282,13 +273,13 @@ impl Cache {
     }
 
     /// The registers holding theirs unboxed.
-    pub fn unboxed(&self) -> u8 {
-        self.unboxed
+    pub fn unboxed(&self) -> &BitSet {
+        &self.unboxed
     }
 
     /// The half of `reg` holding its value.
     pub fn loc(&self, reg: usize) -> Loc {
-        Loc { reg, unboxed: bit(self.unboxed, reg) }
+        Loc { reg, unboxed: self.unboxed.contains(reg) }
     }
 
     /// The value `slot` names, if a register holds it.
@@ -321,18 +312,18 @@ impl Cache {
     fn source(&self, slot: usize, unboxed: bool) -> Option<Loc> {
         let value = self.value(slot)?;
         let regs = || (0..WINDOW).filter(move |&reg| self.regs[reg] == Some(value));
-        regs().find(|&reg| bit(self.unboxed, reg) == unboxed).or_else(|| regs().next()).map(|reg| self.loc(reg))
+        regs().find(|&reg| self.unboxed.contains(reg) == unboxed).or_else(|| regs().next()).map(|reg| self.loc(reg))
     }
 
     /// Whether `reg` holds `slot`'s value in the form `unboxed` asks for.
     fn holds(&self, reg: usize, slot: usize, unboxed: bool) -> bool {
-        self.has(reg, slot) && bit(self.unboxed, reg) == unboxed
+        self.has(reg, slot) && self.unboxed.contains(reg) == unboxed
     }
 
     /// The store bringing dirty `slot`'s stack home up to date.
     fn store(&self, slot: usize) -> Emit {
         let reg = self.position(slot).expect("dirty slot in a register");
-        Emit::Store { slot, reg, unboxed: bit(self.unboxed, reg) }
+        Emit::Store { slot, reg, unboxed: self.unboxed.contains(reg) }
     }
 
     /// Make `reg` hold `slot`'s value in the form `unboxed` asks for, or nothing if `slot` is
@@ -342,7 +333,7 @@ impl Cache {
         want[reg] = slot;
         if slot.is_none() {
             self.regs[reg] = None;
-            self.unboxed &= !(1 << reg);
+            self.unboxed.remove(reg);
             self.prune();
             return;
         }
@@ -363,7 +354,7 @@ impl Cache {
         for reg in 0..WINDOW {
             if let (Some(value), Some(slot)) = (values[reg], want[reg]) {
                 self.regs[reg] = Some(value);
-                self.unboxed = (self.unboxed & !(1 << reg)) | (u8::from(form(reg, slot)) << reg);
+                self.unboxed.set(reg, form(reg, slot));
             }
         }
         self.prune();
@@ -374,7 +365,7 @@ impl Cache {
         let value = self.fresh();
         self.names.insert(slot, value);
         self.regs[reg] = Some(value);
-        self.unboxed = (self.unboxed & !(1 << reg)) | (u8::from(unboxed) << reg);
+        self.unboxed.set(reg, unboxed);
         if !self.dirty.contains(&slot) {
             self.dirty.push(slot);
         }
@@ -388,7 +379,7 @@ impl Cache {
         for reg in 0..WINDOW {
             if self.regs[reg].is_some_and(|value| !self.names.values().any(|&v| v == value)) {
                 self.regs[reg] = None;
-                self.unboxed &= !(1 << reg);
+                self.unboxed.remove(reg);
             }
         }
     }
@@ -486,7 +477,7 @@ impl WindowAlloc {
         let plan = skips
             .into_iter()
             .filter(|&skip| skip + slots.len() <= self.width)
-            .map(|skip| self.plan(slots, accesses, op.op.doubles(), &op.run(skip), Some(skip)))
+            .map(|skip| self.plan(slots, accesses, &op.op.doubles(), &op.run(skip), Some(skip)))
             .min_by_key(|plan| (plan.cost, plan.overwritten, plan.skip))?;
         self.cache = plan.after;
         Some(plan.emits)
@@ -531,10 +522,10 @@ impl WindowAlloc {
     /// run it. See Note [Emitted ops].
     pub fn emitted(&mut self, op: &Framed, regs: &[usize]) -> SmallVec<[Emit; 16]> {
         debug_assert!(
-            op.slots().iter().enumerate().all(|(i, &slot)| (0..i).all(|j| op.slots()[j] != slot || bit(op.op.doubles(), i) == bit(op.op.doubles(), j))),
+            op.slots().iter().enumerate().all(|(i, &slot)| (0..i).all(|j| op.slots()[j] != slot || op.op.doubles().contains(i) == op.op.doubles().contains(j))),
             "an emitted op taking a slot in two forms"
         );
-        let plan = self.plan(op.slots(), op.op.accesses(), op.op.doubles(), regs, None);
+        let plan = self.plan(op.slots(), op.op.accesses(), &op.op.doubles(), regs, None);
         self.cache = plan.after;
         plan.emits
     }
@@ -549,8 +540,8 @@ impl WindowAlloc {
         // Each wanted value in the form its op reads it in, if in one of its operands' registers,
         // else in the one it has.
         let form = |reg: usize, slot: usize| match regs.iter().zip(op.accesses()).position(|(&r, a)| r == reg && a.reads()) {
-            Some(i) => bit(op.doubles(), i),
-            None if now.has(reg, slot) => bit(now.unboxed, reg),
+            Some(i) => op.doubles().contains(i),
+            None if now.has(reg, slot) => now.unboxed.contains(reg),
             None => now.source(slot, false).is_some_and(|src| src.unboxed),
         };
         let mut after = now.clone();
@@ -632,7 +623,7 @@ impl WindowAlloc {
 
     /// Place the op with operand slots `slots` on registers `regs`, one for each operand: a
     /// window op's run at `skip`, or an emitted op's registers with none.
-    fn plan(&self, slots: &[usize], accesses: &[Access], doubles: u8, regs: &[usize], skip: Option<usize>) -> Plan {
+    fn plan(&self, slots: &[usize], accesses: &[Access], doubles: &BitSet, regs: &[usize], skip: Option<usize>) -> Plan {
         let now = &self.cache;
         let rewritten = |slot: usize| slots.iter().zip(accesses).any(|(&s, a)| s == slot && a.writes());
 
@@ -644,10 +635,10 @@ impl WindowAlloc {
                 inputs[regs[i]] = Some(slot);
             }
         }
-        after.hold(&inputs, |reg, _| regs.iter().position(|&r| r == reg).is_some_and(|i| bit(doubles, i)));
+        after.hold(&inputs, |reg, _| regs.iter().position(|&r| r == reg).is_some_and(|i| doubles.contains(i)));
         for (i, (&slot, &access)) in slots.iter().zip(accesses).enumerate() {
             if access.writes() {
-                after.write(regs[i], slot, bit(doubles, i));
+                after.write(regs[i], slot, doubles.contains(i));
             }
         }
 
@@ -665,7 +656,7 @@ impl WindowAlloc {
             }
             for slot in now.named(value).filter(|slot| now.dirty.contains(slot) && !rewritten(*slot)) {
                 if !emits.iter().any(|e| matches!(e, Emit::Store { slot: s, .. } if *s == slot)) {
-                    emits.push(Emit::Store { slot, reg, unboxed: bit(now.unboxed, reg) });
+                    emits.push(Emit::Store { slot, reg, unboxed: now.unboxed.contains(reg) });
                 }
             }
         }
@@ -675,13 +666,13 @@ impl WindowAlloc {
         let mut moves: SmallVec<[(Loc, Source); 8]> = SmallVec::new();
         let mut copies: SmallVec<[(Loc, Loc); WINDOW]> = SmallVec::new();
         for (i, (&slot, &access)) in slots.iter().zip(accesses).enumerate() {
-            let dst = Loc { reg: regs[i], unboxed: bit(doubles, i) };
+            let dst = Loc { reg: regs[i], unboxed: doubles.contains(i) };
             if access == Access::Write || now.holds(dst.reg, slot, dst.unboxed) {
                 continue;
             }
             match (0..i).find(|&j| accesses[j].reads() && slots[j] == slot) {
                 Some(first) if regs[first] == regs[i] => {}
-                Some(first) => copies.push((dst, Loc { reg: regs[first], unboxed: bit(doubles, first) })),
+                Some(first) => copies.push((dst, Loc { reg: regs[first], unboxed: doubles.contains(first) })),
                 None => moves.push((dst, now.source(slot, dst.unboxed).map_or(Source::Memory(slot), Source::Reg))),
             }
         }
@@ -787,7 +778,7 @@ impl<'a> Op<'a> {
         }
     }
 
-    pub fn doubles(self) -> u8 {
+    pub fn doubles(self) -> BitSet {
         match self {
             Op::Window(w) => w.doubles(),
             Op::Emitted(e) => e.doubles(),
@@ -891,7 +882,7 @@ pub struct TracePlan {
     pub windows: Vec<Placement>,
     pub skips: Vec<usize>,
     /// Per block start, the registers its entry window has unboxed.
-    pub unboxed: Vec<u8>,
+    pub unboxed: Vec<BitSet>,
     /// Per block start, the slots its entry window has dirty.
     pub dirty: Vec<Slots>,
     /// Per `Exit`, the window the trace leaves along it.
@@ -930,7 +921,7 @@ impl Ahead {
                     let operands = op.slots().iter().zip(op.op.accesses()).enumerate();
                     for (i, (&slot, _)) in operands.clone().filter(|(_, (_, access))| access.reads()) {
                         ahead.events[slot].push((step, true));
-                        ahead.forms[slot].push((step, bit(op.op.doubles(), i)));
+                        ahead.forms[slot].push((step, op.op.doubles().contains(i)));
                     }
                     for (_, (&slot, _)) in operands.filter(|(_, (_, access))| access.writes()) {
                         ahead.events[slot].push((step, false));
@@ -958,14 +949,14 @@ impl Ahead {
 
     /// The block starting at step `start` is entered with `window`, `unboxed`
     /// its registers holding theirs unboxed: each jump back to it reads that.
-    fn entered(&mut self, start: usize, window: &Placement, unboxed: u8) {
+    fn entered(&mut self, start: usize, window: &Placement, unboxed: &BitSet) {
         for &(back, _) in self.backs.iter().filter(|&&(_, s)| s == start) {
             for (reg, &slot) in window.iter().enumerate() {
                 let Some(slot) = slot else { continue };
                 let events = &mut self.events[slot];
                 events.insert(events.partition_point(|e| e.0 < back), (back, true));
                 let forms = &mut self.forms[slot];
-                forms.insert(forms.partition_point(|f| f.0 < back), (back, bit(unboxed, reg)));
+                forms.insert(forms.partition_point(|f| f.0 < back), (back, unboxed.contains(reg)));
             }
         }
     }
@@ -1046,7 +1037,7 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
     let mut plan = TracePlan {
         windows: vec![[None; WINDOW]; steps.len()],
         skips: vec![0; steps.len()],
-        unboxed: vec![0; steps.len()],
+        unboxed: vec![BitSet::default(); steps.len()],
         dirty: vec![Slots::default(); steps.len()],
         exits: vec![None; steps.len()],
         trivial,
@@ -1133,14 +1124,14 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
                 // Each value in the form its next read wants, else the one it
                 // has; a trivial trace's as the hint has it. See Note [Unboxed
                 // doubles].
-                let mut unboxed = 0;
+                let mut unboxed = BitSet::default();
                 for (reg, &slot) in regs.iter().enumerate() {
                     let Some(slot) = slot else { continue };
                     let has = now.source(slot, false).is_some_and(|src| src.unboxed);
-                    let form = if trivial { bit(now.unboxed, reg) } else { ahead.next_form(slot, step).unwrap_or(has) };
-                    unboxed |= u8::from(form) << reg;
+                    let form = if trivial { now.unboxed.contains(reg) } else { ahead.next_form(slot, step).unwrap_or(has) };
+                    unboxed.set(reg, form);
                 }
-                let entry = Cache::entry(regs, unboxed, &Cache::default(), &dirty, equal);
+                let entry = Cache::entry(regs, &unboxed, &Cache::default(), &dirty, equal);
                 #[cfg(feature = "tracing")]
                 crate::tracing::instant("alloc", "start", &[
                     ("trace", trace.into()),
@@ -1151,7 +1142,7 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
                     ("entry", format!("{entry}").as_str().into()),
                 ]);
                 alloc = WindowAlloc { width, cache: entry };
-                ahead.entered(step, &regs, unboxed);
+                ahead.entered(step, &regs, &unboxed);
                 plan.windows[step] = regs;
                 plan.unboxed[step] = unboxed;
                 plan.dirty[step] = dirty;
@@ -1454,7 +1445,7 @@ mod tests {
 
     /// A test op that takes and gives the operands of `1` unboxed.
     #[derive(Debug)]
-    struct Doubles(Box<dyn Window>, u8);
+    struct Doubles(Box<dyn Window>, BitSet);
 
     impl Window for Doubles {
         fn name(&self) -> &'static str { self.0.name() }
@@ -1464,7 +1455,7 @@ mod tests {
         fn arity(&self) -> usize { self.0.arity() }
         fn stencil(&self, skip: usize) -> usize { self.0.stencil(skip) }
         fn next(&self) -> usize { self.0.next() }
-        fn doubles(&self) -> u8 { self.1 }
+        fn doubles(&self) -> BitSet { self.1.clone() }
         unsafe fn run<'src, 'intern>(&self, owner: &mut crate::Owner, state: &mut crate::vm::RunState<'src, 'intern>, base: *mut LBoxed<'src, 'intern>, w: &mut crate::window::Regs<'src, 'intern>, skip: usize) {
             unsafe { self.0.run(owner, state, base, w, skip) }
         }
@@ -1473,14 +1464,14 @@ mod tests {
 
     /// A test emitted op, of a window op's operands, accesses and forms. See Note [Emitted ops].
     #[derive(Debug)]
-    struct TestEmitted(Box<dyn Window>, u8);
+    struct TestEmitted(Box<dyn Window>, BitSet);
 
     impl Emitted for TestEmitted {
         fn name(&self) -> &'static str { self.0.name() }
         fn label(&self) -> String { self.0.name().into() }
         fn operands(&self) -> &[usize] { self.0.operands() }
         fn accesses(&self) -> &'static [Access] { self.0.accesses() }
-        fn doubles(&self) -> u8 { self.1 }
+        fn doubles(&self) -> BitSet { self.1.clone() }
         fn captures(&self) -> SmallVec<[u64; 2]> { SmallVec::new() }
         fn selects(&self) -> bool { false }
         fn emit(&self, _: &mut crate::emitted::Assembler, _: &[u8], _: &crate::emitted::Exits) {}
@@ -1586,13 +1577,13 @@ mod tests {
                     let operands = op.operands().iter().zip(op.accesses()).enumerate();
                     for (i, (&slot, _)) in operands.clone().filter(|(_, (_, a))| a.reads()) {
                         let current = Self::version(&self.current, slot);
-                        let loc = Loc { reg: reg(i), unboxed: bit(op.doubles(), i) };
+                        let loc = Loc { reg: reg(i), unboxed: op.doubles().contains(i) };
                         assert_eq!(*self.half(loc), Some(current), "input {i} of {} on {regs:?}", op.name());
                     }
                     for (i, (&slot, _)) in operands.filter(|(_, (_, a))| a.writes()) {
                         let value = self.fresh();
                         self.current.insert(slot, value);
-                        *self.half(Loc { reg: reg(i), unboxed: bit(op.doubles(), i) }) = Some(value);
+                        *self.half(Loc { reg: reg(i), unboxed: op.doubles().contains(i) }) = Some(value);
                     }
                 }
             }
@@ -1601,7 +1592,7 @@ mod tests {
 
     /// The ops of a run, the `i`th taking the operands of `doubles(i)` unboxed, its arithmetic and
     /// gets emitted ops if `emitted`.
-    fn built(ops: &[TestOp], doubles: impl Fn(usize) -> u8, emitted: bool) -> Vec<Built> {
+    fn built(ops: &[TestOp], doubles: impl Fn(usize) -> BitSet, emitted: bool) -> Vec<Built> {
         windows(ops, &doubles)
             .into_iter()
             .zip(ops)
@@ -1609,8 +1600,8 @@ mod tests {
             .map(|(i, (w, op))| match op {
                 TestOp::Bin(..) | TestOp::BinFirst(..) | TestOp::Get(..) | TestOp::Set(..) if emitted => {
                     // An emitted op takes each of its operands in one form.
-                    let mask = if doubles(i) & ((1 << w.arity()) - 1) != 0 { (1 << w.arity()) - 1 } else { 0 };
-                    Built::Emitted(Box::new(TestEmitted(w, mask)))
+                    let forms = if (0..w.arity()).any(|operand| doubles(i).contains(operand)) { (0..w.arity()).collect() } else { BitSet::default() };
+                    Built::Emitted(Box::new(TestEmitted(w, forms)))
                 }
                 _ => Built::Window(w),
             })
@@ -1618,7 +1609,7 @@ mod tests {
     }
 
     /// The ops of a run, the `i`th taking the operands of `doubles(i)` unboxed.
-    fn windows(ops: &[TestOp], doubles: impl Fn(usize) -> u8) -> Vec<Box<dyn Window>> {
+    fn windows(ops: &[TestOp], doubles: impl Fn(usize) -> BitSet) -> Vec<Box<dyn Window>> {
         ops.iter()
             .enumerate()
             .map(|(i, op)| -> Box<dyn Window> {
@@ -1632,16 +1623,14 @@ mod tests {
                     TestOp::Loop(i, l, s, v) => Box::new(Loop::new(&[i, l, s, v])),
                     TestOp::Move(a, d) => Box::new(Move::new(&[a, d])),
                 };
-                match doubles(i) & ((1 << w.arity()) - 1) {
-                    0 => w,
-                    mask => Box::new(Doubles(w, mask)),
-                }
+                let forms: BitSet = doubles(i).iter().filter(|&operand| operand < w.arity()).collect();
+                if forms == BitSet::default() { w } else { Box::new(Doubles(w, forms)) }
             })
             .collect()
     }
 
     /// Allocate a run streaming and execute it in a window of `width` registers.
-    fn run(width: usize, ops: &[TestOp], doubles: impl Fn(usize) -> u8, emitted: bool) {
+    fn run(width: usize, ops: &[TestOp], doubles: impl Fn(usize) -> BitSet, emitted: bool) {
         let built = built(ops, doubles, emitted);
         let mut alloc = WindowAlloc::with_width(width);
         let mut machine = Machine::default();
@@ -1694,7 +1683,7 @@ mod tests {
 
     /// Plan a run as a trace of one block, then execute it as planned in a
     /// window of `width` registers.
-    fn run_planned(width: usize, ops: &[TestOp], doubles: impl Fn(usize) -> u8, emitted: bool) {
+    fn run_planned(width: usize, ops: &[TestOp], doubles: impl Fn(usize) -> BitSet, emitted: bool) {
         let built = built(ops, doubles, emitted);
         let steps: Vec<Step> = std::iter::once(Step::Start(None, Equal::default())).chain(built.iter().map(|b| Step::Op(b.framed(), usable(b)))).collect();
         let plan = plan_trace(&steps, width, &Cache::default(), 0);
@@ -1784,7 +1773,9 @@ mod tests {
                     })
                     .collect();
                 let width = ops.iter().map(arity).max().unwrap().max(4);
-                for doubles in [|_| 0, |i| if i % 2 == 0 { 0b101 } else { 0b110 }, |_| 0b111] {
+                let forms = |operands: &[usize]| -> BitSet { operands.iter().copied().collect() };
+                let patterns: [&dyn Fn(usize) -> BitSet; 3] = [&|_| forms(&[]), &|i| if i % 2 == 0 { forms(&[0, 2]) } else { forms(&[1, 2]) }, &|_| forms(&[0, 1, 2])];
+                for doubles in patterns {
                     for emitted in [false, true] {
                         run(width, &ops, doubles, emitted);
                         run_planned(width, &ops, doubles, emitted);
@@ -1853,9 +1844,9 @@ mod tests {
                     }
                 }
             }
-            let masks: Vec<u8> = ops.iter().map(|_| rng.below(16) as u8 * u8::from(rng.below(2) == 0)).collect();
+            let masks: Vec<BitSet> = ops.iter().map(|_| if rng.below(2) == 0 { (0..4).filter(|_| rng.below(2) == 0).collect() } else { BitSet::default() }).collect();
             let emitted = rng.below(2) == 0;
-            let built = built(&ops, |i| masks[i], emitted);
+            let built = built(&ops, |i| masks[i].clone(), emitted);
             let mut next_op = built.iter();
             let some_slots = |rng: &mut Rng| {
                 let mut slots = Slots::default();
@@ -1908,7 +1899,7 @@ mod tests {
                     match s {
                         Step::Start(rise, equal) => {
                             let from = if rise.is_some() { Cache::default() } else { alloc.cache().clone() };
-                            let entry = Cache::entry(plan.windows[step], plan.unboxed[step], &from, &plan.dirty[step], equal);
+                            let entry = Cache::entry(plan.windows[step], &plan.unboxed[step], &from, &plan.dirty[step], equal);
                             for emit in alloc.transfer(&entry) {
                                 machine.exec(emit, None, &[]);
                             }
@@ -1965,7 +1956,7 @@ mod tests {
                             // thunk's exit, and the thunk linked into a block
                             // entered with any window, lose no write.
                             let trivial = plan_trace(&[Step::Start(None, Equal::default())], width, plan.exits[step].as_ref().unwrap(), 0);
-                            let entry = Cache::entry(trivial.windows[0], trivial.unboxed[0], alloc.cache(), &trivial.dirty[0], &[]);
+                            let entry = Cache::entry(trivial.windows[0], &trivial.unboxed[0], alloc.cache(), &trivial.dirty[0], &[]);
                             let mut linked = machine.clone();
                             for emit in alloc.transfer(&entry) {
                                 linked.exec(emit, None, &[]);
@@ -2022,9 +2013,9 @@ mod tests {
             let cached: Vec<usize> = (0..SLOTS).filter(|slot| regs.contains(&Some(*slot))).collect();
             for mask in 0..1u32 << cached.len() {
                 let dirty: SmallVec<[usize; WINDOW]> = cached.iter().enumerate().filter(|(i, _)| mask & 1 << i != 0).map(|(_, &slot)| slot).collect();
-                for unboxed in [0, 0b111, 0b010] {
+                for unboxed in [BitSet::default(), [0, 1, 2].into_iter().collect(), [1].into_iter().collect()] {
                     let mut cache = Cache::default();
-                    cache.hold(&regs, |reg, _| bit(unboxed, reg));
+                    cache.hold(&regs, |reg, _| unboxed.contains(reg));
                     cache.dirty = dirty.clone();
                     caches.push(cache);
                 }
@@ -2109,7 +2100,7 @@ mod tests {
         let plan = plan_trace(&steps, WINDOW, &Cache::default(), 0);
         assert!(plan.skips[2] >= RENAME, "the move is a rename");
         assert_eq!(plan.windows[3].iter().flatten().filter(|&&slot| slot == 1 || slot == 2).count(), 1, "one register for both slots");
-        let entry = Cache::entry(plan.windows[3], plan.unboxed[3], &Cache::default(), &plan.dirty[3], &equal);
+        let entry = Cache::entry(plan.windows[3], &plan.unboxed[3], &Cache::default(), &plan.dirty[3], &equal);
         let reg = entry.position(1).expect("slot 1 in a register");
         assert_eq!(entry.position(2), Some(reg), "slot 2 named in slot 1's register");
     }

@@ -4,6 +4,7 @@ use std::rc::Rc;
 use std::cell::Cell;
 use std::collections::{HashMap, BTreeMap};
 use crate::{Owner, TLCell, TlcOwner};
+use crate::bitset::BitSet;
 use crate::vm::{BlockId, HashWitness, LBoxed, LClosure, LType, LValue, PackedLocation, Location, RunState, Tc, Vm, Witnesses};
 use crate::gc::{GcInner, GcCtx};
 use crate::lboxed::NClosureCell;
@@ -1425,7 +1426,7 @@ pub struct BlockPlan {
     /// The registers of its entry window.
     entry: Packed,
     /// Those holding theirs unboxed.
-    unboxed: u8,
+    unboxed: BitSet,
     /// The slots its entry window has dirty, whichever jump into it is
     /// compiled first.
     dirty: Slots,
@@ -1447,7 +1448,7 @@ impl BlockPlan {
     /// compiled.
     fn entry_window(&self, from: &Cache) -> Cache {
         let none = Cache::default();
-        Cache::entry(self.entry.unpack(), self.unboxed, if self.rises { &none } else { from }, &self.dirty, &self.equal)
+        Cache::entry(self.entry.unpack(), &self.unboxed, if self.rises { &none } else { from }, &self.dirty, &self.equal)
     }
 }
 
@@ -2766,7 +2767,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 let start = starts[pos];
                 let Step::Start(rise, equal) = &steps[start] else { unreachable!("a block's first step is its start") };
                 let rises = !plan.trivial && rise.is_some();
-                (ids[b], BlockPlan { entry: Packed::pack(&plan.windows[start]), unboxed: plan.unboxed[start], dirty: plan.dirty[start], rises, equal: equal.clone(), placed: placed(&step_of[pos]) })
+                (ids[b], BlockPlan { entry: Packed::pack(&plan.windows[start]), unboxed: plan.unboxed[start].clone(), dirty: plan.dirty[start], rises, equal: equal.clone(), placed: placed(&step_of[pos]) })
             })
             .collect();
         (planned, exits)
@@ -3971,7 +3972,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     let counted = window_count!(self.jctx, ops, emits);
                     window_dump!(self.jctx, "      {}{counted}", emits_line(&emits));
                     let machine: SmallVec<[u8; WINDOW]> = regs.iter().enumerate()
-                        .map(|(i, &reg)| if e.doubles() >> i & 1 == 1 { xmm(reg) } else { WINDOW_REGS[reg] })
+                        .map(|(i, &reg)| if e.doubles().contains(i) { xmm(reg) } else { WINDOW_REGS[reg] })
                         .collect();
                     // Its exits as a copied op's: before a `Branch` or `Select`, that residual's
                     // ways, else stored to `select`; its cold path through the site's record into
