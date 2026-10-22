@@ -253,6 +253,13 @@ fn labelled_targets(res: &Residual) -> SmallVec<[(BlockId, Option<&'static str>)
 struct Touch {
     reads: Slots,
     writes: Slots,
+    /// The slots it may read through a cell, and with `homes_written` write. Like `reads_from` and
+    /// `writes_from`, they touch only slots some residual names: no other slot is a variable.
+    homes: Slots,
+    homes_written: bool,
+    /// Every slot from this one on it reads, or writes.
+    reads_from: Option<usize>,
+    writes_from: Option<usize>,
     /// How it touches the state.
     state: Option<Access>,
     /// It may read and write every variable.
@@ -289,11 +296,8 @@ fn touch(res: &Residual, at: usize) -> Touch {
             touch.operands(w.operands(), w.accesses(), at);
             // A cell may be open onto a slot below the frame. See Note [Window memory].
             if let Some(cells) = w.cells() {
-                let homes = cell_homes(&cells, at);
-                touch.reads.union(&homes);
-                if cells.access.writes() {
-                    touch.writes.union(&homes);
-                }
+                touch.homes = cell_homes(&cells, at);
+                touch.homes_written = cells.access.writes();
             }
             match w.memory() {
                 Memory::None => {}
@@ -317,6 +321,20 @@ fn touch(res: &Residual, at: usize) -> Touch {
         }
         // The base moved, or the caller's frame back.
         Residual::Enter(_) | Residual::Leave(_) => touch.state = Some(Access::Update),
+        // The callee's frame overlays every slot from R(A) on, which leaves its results there, and it
+        // can write a slot below through a cell open onto it. It reads its closure and arguments.
+        Residual::LuaCall { a, b, apart, .. } => {
+            let (a, b) = (*a as usize, *b as usize);
+            match b {
+                // Arguments up to the top.
+                0 => touch.reads_from = Some(at + a),
+                b => (a..a + b).for_each(|slot| touch.reads.insert(at + slot)),
+            }
+            touch.writes_from = Some(at + a);
+            touch.homes = cell_homes(&crate::window::Cells { access: Access::Write, apart }, at + a);
+            touch.homes_written = true;
+            touch.state = Some(Access::Update);
+        }
         // The call's results are in place already: it pads them with nil to the `c - 1` it wants,
         // and sets the top. See Note [Returns].
         Residual::Arrive { a, c } | Residual::Arrived { a, c, .. } => {
@@ -505,14 +523,23 @@ impl Ssa {
                 } else if touch.bailout {
                     uses = all.clone();
                 } else {
-                    uses.extend(touch.reads.iter().map(|slot| var_index[&Var::Slot(slot)]));
-                    defs.extend(touch.writes.iter().map(|slot| var_index[&Var::Slot(slot)]));
+                    let named = |slots: &Slots| slots.iter().filter_map(|slot| var_index.get(&Var::Slot(slot)).copied()).collect::<Vec<_>>();
+                    let from = |start: Option<usize>| -> Vec<usize> {
+                        let Some(start) = start else { return Vec::new() };
+                        vars.iter().enumerate().filter(|(_, var)| matches!(var, Var::Slot(slot) if *slot >= start)).map(|(i, _)| i).collect()
+                    };
+                    let mut used: BTreeSet<usize> = named(&touch.reads).into_iter().chain(named(&touch.homes)).chain(from(touch.reads_from)).collect();
+                    let mut defined: BTreeSet<usize> = named(&touch.writes).into_iter().chain(from(touch.writes_from)).collect();
+                    if touch.homes_written {
+                        defined.extend(named(&touch.homes));
+                    }
                     if touch.state.is_some() {
-                        uses.push(state);
+                        used.insert(state);
                     }
                     if touch.state.is_some_and(Access::writes) {
-                        defs.push(state);
+                        defined.insert(state);
                     }
+                    (uses, defs) = (used.into_iter().collect(), defined.into_iter().collect());
                 }
                 residual_vars.push((uses, defs));
             }
@@ -1209,6 +1236,32 @@ mod tests {
         let ssa = Ssa::build(&[block(0, &all)]);
         let arrive = residual(&ssa, segment(&ssa, 0, 0), 0);
         assert!(arrive.defs.is_empty() && arrive.uses.is_empty());
+    }
+
+    #[test]
+    fn lua_call_writes_its_frame_and_captured_slots_below() {
+        // No cell is open onto slot 2, one below R(3).
+        let mut apart = Slots::default();
+        apart.insert(0);
+        let call = Residual::LuaCall {
+            entry: crate::specialize::CallEntry::Block(BlockId(9)),
+            a: 3,
+            b: 2,
+            c: 2,
+            stack: 4,
+            vararg: false,
+            callee: core::ptr::null(),
+            apart: Rc::new(apart),
+        };
+        let residuals = [exec(Move::new(&[0, 1])), exec(Store::new(&[2])), call, exec(Store::new(&[5])), thunk()];
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        ssa.verify();
+        assert_eq!(ssa.vars, [0, 1, 2, 3, 4, 5].map(Var::Slot).into_iter().chain([Var::State]).collect::<Vec<_>>());
+        let call = residual(&ssa, segment(&ssa, 0, 0), 2);
+        let vars = |values: &[Value]| values.iter().map(|&value| ssa.values[value.0 as usize].1).collect::<Vec<_>>();
+        let defined: Vec<Var> = call.defs.iter().map(|&(var, _)| var).collect();
+        assert_eq!(defined, [0, 1, 3, 4, 5].map(Var::Slot).into_iter().chain([Var::State]).collect::<Vec<_>>());
+        assert_eq!(vars(&call.uses), [0, 1, 3, 4].map(Var::Slot).into_iter().chain([Var::State]).collect::<Vec<_>>());
     }
 
     #[test]

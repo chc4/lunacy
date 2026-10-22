@@ -56,9 +56,16 @@ Reference: Filip Pizlo's notes on SSA in Phi/Upsilon ("Pizlo") form,
   So an op touching cells also uses those slots, and one setting an upvalue also defines them. It
   uses and defines state as well. Treating the cells as state alone would make SSA say a slot was
   unchanged across a store into it through a cell.
-- R3.5 Residuals the region cannot see inside (calls, `Exec`, frame ops, `GC`, and any residual the
-  window allocator treats as a flush) use every stack variable and state, and define every stack
-  variable and state.
+- R3.5 Residuals the region cannot see inside (`Exec`, frame ops, `GC`, calls other than a Lua call,
+  and any residual the window allocator treats as a flush) use every stack variable and state, and
+  define every stack variable and state.
+- R3.6 A Lua call of R(A) uses its closure and arguments, or every slot from R(A) on when it passes
+  up to the top. It defines every slot from R(A) on, which its callee's frame overlays. Below R(A)
+  its callee can write only a slot a cell is open onto, so it uses and defines every slot below
+  except those the call says no cell is open onto (its `apart`). It uses and defines state. An
+  `Arrive` after it uses and defines only the results it pads, and the state for the top.
+- R3.7 What a residual may touch through a range or a cell (every slot from R(A) on, a cell's
+  homes) touches only slots that are variables. It never makes another slot one.
 
 ## R4. Residual reads and writes
 

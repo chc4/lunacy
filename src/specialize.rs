@@ -1399,8 +1399,9 @@ pub enum Residual {
     NativeCall { nf: NativeFunc, a: u16, b: u16, c: u16 },
     /// A call to the Lua function in R(A), The target `entry` is a prototype a `LuaGuard` or the
     /// context knows, `callee`, whose `max_stack` is `stack`. `vararg` if the prototype is vararg
-    /// (Note [Vararg frames]). See Note [Call sites].
-    LuaCall { entry: CallEntry, a: u16, b: u16, c: u16, stack: u8, vararg: bool, callee: LProto<'static, 'static> },
+    /// (Note [Vararg frames]). `apart` are the slots below R(A) no upvalue's cell is open onto
+    /// (`apart_below_call`), which the callee can't write. See Note [Call sites].
+    LuaCall { entry: CallEntry, a: u16, b: u16, c: u16, stack: u8, vararg: bool, callee: LProto<'static, 'static>, apart: Rc<crate::window::Slots> },
     /// A tail call of the Lua function in R(A), `entry` as a `LuaCall`'s: its frame replaces the
     /// running function's, which closes its open upvalues if `closes` (as `Ret`) and is vararg if
     /// `vararg`. The running function's `effects` are joined into the callee's
@@ -1968,6 +1969,21 @@ fn apart_below(ctx: &Context) -> crate::window::Slots {
                 apart.insert(base - slot - 1);
             }
         }
+    }
+    apart
+}
+
+/// The slots below a call of R(A) in `ctx` no upvalue's cell is open onto, by their distance below
+/// R(A), less one: the calling frame's own it knows uncaptured, then those of the frames it is
+/// inlined into (`apart_below`). The callee can write any other through a cell. See Note [Window
+/// memory].
+fn apart_below_call(ctx: &Context, a: usize) -> crate::window::Slots {
+    let mut apart = crate::window::Slots::default();
+    for slot in (0..a).filter(|&slot| ctx.values.is_uncaptured(slot as u16)) {
+        apart.insert(a - 1 - slot);
+    }
+    for distance in apart_below(ctx).iter().filter(|&distance| a + distance < MAX_INLINE_SLOTS) {
+        apart.insert(a + distance);
     }
     apart
 }
@@ -6398,7 +6414,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     let (stack, vararg) = unsafe { ((*proto).max_stack, (*proto).is_vararg != 0) };
                     let entry = Rc::new(entry_context(&calling, unsafe { &*proto }, a, b));
                     let off = vm.blocks[block.0].instructions.len() + layout.len();
-                    layout.push(Residual::LuaCall { entry: CallEntry::Context(entry), a: a16, b: b16, c: c16, stack, vararg, callee: proto as LProto<'static, 'static> });
+                    let apart = Rc::new(apart_below_call(&calling, a));
+                    layout.push(Residual::LuaCall { entry: CallEntry::Context(entry), a: a16, b: b16, c: c16, stack, vararg, callee: proto as LProto<'static, 'static>, apart });
                     if let Some((ctx, captured, rest)) = &continuation {
                         // See Notes [Call continuations] and [Inlined calls].
                         let call = InlineCall { block, off, pc, callee: proto as LProto<'static, 'static>, calling: calling.clone(), b };
@@ -8743,8 +8760,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     w.interp(owner, &mut state);
                     off += if state.select == 1 { 2 } else { 1 };
                 },
-                &Residual::LuaCall { ref entry, a, b, c, stack, vararg, callee: called } => {
-                    let entry = entry.clone();
+                &Residual::LuaCall { ref entry, a, b, c, stack, vararg, callee: called, ref apart } => {
+                    let (entry, apart) = (entry.clone(), apart.clone());
                     let (caller, call) = (id, off);
                     off += 1;
                     state.call_lua(owner, Location(id, off).pack(), a, b);
@@ -8759,7 +8776,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             self.versions.entry(callee.ro(owner).prototype).or_insert_with(|| HashMap::default());
                             let block = self.version(owner, 0, ctx);
                             self.set_current(callee.ro(owner).prototype);
-                            self.blocks[caller.0].instructions[call] = Residual::LuaCall { entry: CallEntry::Block(block), a, b, c, stack, vararg, callee: called };
+                            self.blocks[caller.0].instructions[call] = Residual::LuaCall { entry: CallEntry::Block(block), a, b, c, stack, vararg, callee: called, apart };
                             block
                         },
                     };

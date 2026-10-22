@@ -3237,7 +3237,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; no_trap:
                     );
                 },
-                Residual::LuaCall { entry, a, b, c, stack, vararg, callee } => {
+                Residual::LuaCall { entry, a, b, c, stack, vararg, callee, .. } => {
                     // The callee's version's code, if the call has found the version
                     // and it has some; a version with none yet is linked when it has
                     // some (Note [Call linking]); else the call goes as one to a
