@@ -172,6 +172,10 @@ struct Manager<'a> {
     complete: Vec<usize>,
     /// The walk's clock: a node's entry and its subtree's exit each tick it.
     now: usize,
+    /// Each node's entry and its subtree's exit on the clock: a node dominates those entered
+    /// within its own.
+    enter: Vec<usize>,
+    exit: Vec<usize>,
     /// The passes waiting on each value's next use.
     waiting: Vec<Vec<Driven>>,
     rewriter: Rewriter,
@@ -193,6 +197,8 @@ impl<'a> Manager<'a> {
             upsilons: Grouped::new(ssa.values.len(), upsilons),
             complete: vec![usize::MAX; ssa.values.len()],
             now: 0,
+            enter: vec![0; ssa.nodes.len()],
+            exit: vec![0; ssa.nodes.len()],
             waiting: std::iter::repeat_with(Vec::new).take(ssa.values.len()).collect(),
             rewriter: Rewriter::default(),
             claimed: vec![UNCLAIMED; ssa.insts.len()],
@@ -215,22 +221,22 @@ impl<'a> Manager<'a> {
         // The walk's order, and each node's subtree's exit on its clock.
         let children = Grouped::new(ssa.nodes.len(), (1..ssa.nodes.len()).map(|node| (ssa.idom[node], node)).collect());
         let mut order = Vec::new();
-        let mut exit = vec![0; ssa.nodes.len()];
         let (mut clock, mut walk) = (0, vec![(0, false)]);
         while let Some((node, done)) = walk.pop() {
             clock += 1;
             if done {
-                exit[node] = clock;
+                self.exit[node] = clock;
                 order.push((node, true));
                 continue;
             }
+            self.enter[node] = clock;
             order.push((node, false));
             walk.push((node, true));
             walk.extend(children.get(node).iter().rev().map(|&child| (child, false)));
         }
         let mut completes_at = Vec::with_capacity(ssa.values.len());
         for (value, &(inst, _)) in ssa.values.iter().enumerate() {
-            let at = exit[ssa.node_of(inst)];
+            let at = self.exit[ssa.node_of(inst)];
             self.complete[value] = at;
             completes_at.push((at, Value(value as u32)));
         }
@@ -288,7 +294,7 @@ impl<'a> Manager<'a> {
                 Ask::EdgeValue { from, phi } => Answer::Value(ssa.edge_value(from, phi)),
                 Ask::Preds(node) => Answer::Nodes(ssa.preds(node).to_vec()),
                 Ask::Succs(node) => Answer::Succs(ssa.succs(node).to_vec()),
-                Ask::Dominates(a, b) => Answer::Dominates(ssa.dominates(a, b)),
+                Ask::Dominates(a, b) => Answer::Dominates(self.enter[a] <= self.enter[b] && self.exit[b] <= self.exit[a]),
                 Ask::Insts(node) => Answer::Insts(ssa.insts_of(node).collect()),
                 Ask::Cycle(node) => Answer::Cycle(self.cycles.get_or_init(|| ssa.cycles()).iter().find(|cycle| cycle.contains(node)).cloned()),
                 Ask::Uses(value) => {
@@ -509,32 +515,31 @@ pub fn sink_stores() -> Box<dyn Pass> {
             let Answer::At(store) = yield Ask::Accept(|op| matches!(op, JitResidual::Store(_))) else { return };
             let Answer::Inst(view) = yield Ask::Inst(store) else { return };
             let [(var, memory)] = view.defs[..] else { return };
-            // Its uses arrive in dominator-tree preorder, so a copy dominating one is before it.
-            let (mut copies, mut moves): (Vec<(InstId, NodeId)>, bool) = (Vec::new(), false);
+            // Its uses arrive in dominator-tree preorder, so those of the copies dominating one are on
+            // the tree's path to it: a stack, the nearest on top.
+            let (mut copies, mut path, mut moves): (Vec<InstId>, Vec<NodeId>, bool) = (Vec::new(), Vec::new(), false);
             while let Answer::At(used) = yield Ask::Uses(memory) {
                 let Answer::Inst(reader) = yield Ask::Inst(used) else { return };
-                let mut covered = false;
-                for k in 0..copies.len() {
-                    let node = copies[k].1;
-                    covered = node == reader.node || {
-                        let Answer::Dominates(dominates) = yield Ask::Dominates(node, reader.node) else { return };
-                        dominates
-                    };
-                    if covered {
-                        break;
+                let covered = loop {
+                    let Some(&node) = path.last() else { break false };
+                    let Answer::Dominates(dominates) = yield Ask::Dominates(node, reader.node) else { return };
+                    if dominates {
+                        break true;
                     }
-                }
+                    path.pop();
+                };
                 if !covered {
                     // Only a copy past its node takes it off a path; one in its node is where it is.
                     moves |= reader.node != view.node;
-                    copies.push((used, reader.node));
+                    copies.push(used);
+                    path.push(reader.node);
                 }
             }
             if !moves {
                 return;
             }
             let Answer::Ok = yield Ask::Claim(vec![store]) else { return };
-            for (at, _) in copies {
+            for at in copies {
                 let place = Place::Before(at);
                 yield Ask::Rewrite(Rewrite::Insert { place, op: view.op.clone(), uses: view.uses.clone(), defs: vec![var], replaces: vec![memory], offset: view.offset });
             }
