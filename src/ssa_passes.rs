@@ -53,7 +53,10 @@ pub enum Rewrite {
     /// The window op at the instruction, its `operand`th operand produced by the window op at
     /// `producer`, as one op, if it fuses with it (`Window::fuse`): `Ok`, or `Refused`.
     Fuse { at: InstId, operand: usize, producer: InstId },
-    /// The instruction, a pure window op of one output invariant in the cycle it is in, hoisted
+    /// The load at the instruction, of the memory a store defines, is the vreg the store stored:
+    /// `Ok`, or `Refused` if it isn't.
+    Forward(InstId),
+    /// The instruction, a pure window op or load of one output invariant in the cycle it is in, hoisted
     /// out of it (`Rewriter::hoist`): `Ok`, or `Refused` if it isn't, or its cycle has no header.
     Hoist(InstId),
 }
@@ -287,7 +290,8 @@ impl<'a> Manager<'a> {
                 .operands()
                 .iter()
                 .zip(w.accesses())
-                .map(|(&slot, access)| access.reads().then(|| ssa.operand_use(at, slot)).flatten().map(|value| ssa.class(value)))
+                .enumerate()
+                .map(|(operand, _)| ssa.operand_value(at, operand).map(|value| ssa.class(value)))
                 .collect(),
             _ => Vec::new(),
         };
@@ -307,7 +311,12 @@ impl<'a> Manager<'a> {
                 }
                 return Answer::Ok;
             }
-            Rewrite::InsertBefore(at, _) | Rewrite::Replace(at, _) | Rewrite::Remove(at) | Rewrite::Fuse { at, .. } | Rewrite::Hoist(at) => *at,
+            Rewrite::InsertBefore(at, _)
+            | Rewrite::Replace(at, _)
+            | Rewrite::Remove(at)
+            | Rewrite::Fuse { at, .. }
+            | Rewrite::Forward(at)
+            | Rewrite::Hoist(at) => *at,
         };
         if self.claimed.contains(&at) {
             return Answer::Taken;
@@ -325,6 +334,10 @@ impl<'a> Manager<'a> {
                 true => self.rewriter.hoist(at),
                 false => return Answer::Refused,
             },
+            Rewrite::Forward(at) => match self.stored(at) {
+                Some(value) => self.rewriter.replace_with(at, JitResidual::Identity, vec![value]),
+                None => return Answer::Refused,
+            },
             Rewrite::Same(..) => unreachable!(),
         }
         self.claimed.insert(at);
@@ -337,7 +350,7 @@ impl<'a> Manager<'a> {
     fn invariant(&self, at: InstId) -> bool {
         let ssa = self.ssa;
         let inst = &ssa.insts[at];
-        if !(pure(&inst.op) && matches!(inst.op, JitResidual::Residual(Residual::ExecWindow(_))) && inst.defs.len() == 1) {
+        if !(hoistable(&inst.op) && inst.defs.len() == 1) {
             return false;
         }
         let node = ssa.node_of(at);
@@ -357,6 +370,17 @@ impl<'a> Manager<'a> {
         })
     }
 
+    /// The vreg stored by the store defining the memory the load at `at` reads, if a store does.
+    fn stored(&self, at: InstId) -> Option<Value> {
+        let ssa = self.ssa;
+        let JitResidual::Load(slot) = ssa.insts[at].op else { return None };
+        let def = ssa.values[ssa.uses(at)[0].0 as usize].0;
+        match ssa.insts[def].op {
+            JitResidual::Store(stored) if stored == slot => Some(ssa.uses(def)[0]),
+            _ => None,
+        }
+    }
+
     /// The window op at `at` fused with the one at `producer` producing its `operand`th operand,
     /// using what each of its operands reads: the value at `at`, or the value at `producer`.
     fn fuse(&self, at: InstId, operand: usize, producer: InstId) -> Option<(JitResidual, Vec<Value>)> {
@@ -366,6 +390,11 @@ impl<'a> Manager<'a> {
             _ => None,
         };
         let (consumer, made) = (window(at)?, window(producer)?);
+        // Its producer's operands must reach it.
+        let (from, to) = (ssa.node_of(producer), ssa.node_of(at));
+        if !(if from == to { producer < at } else { ssa.dominates(from, to) }) {
+            return None;
+        }
         let fused = consumer.fuse(operand, &*made)?;
         let mut uses = Vec::new();
         for (i, (source, access)) in fused.operands.iter().zip(fused.op.accesses()).enumerate() {
@@ -373,8 +402,8 @@ impl<'a> Manager<'a> {
                 continue;
             }
             let value = match *source {
-                Operand::Own(own) => ssa.operand_use(at, consumer.operands()[own]),
-                Operand::Producer(of) => ssa.operand_use(producer, made.operands()[of]),
+                Operand::Own(own) => ssa.operand_value(at, own),
+                Operand::Producer(of) => ssa.operand_value(producer, of),
             };
             uses.push(value.unwrap_or_else(|| panic!("fused {}'s operand {i} reads no value", fused.op.name())));
         }
@@ -401,9 +430,11 @@ pub fn trivial_phis() -> Box<dyn Pass> {
     )
 }
 
-/// Whether a residual only computes its outputs from its inputs: no memory, no exit, no guard.
+/// Whether a residual only computes its outputs from its inputs: no memory, no exit, no guard. A
+/// load computes its vreg from the memory it uses.
 fn pure(op: &JitResidual) -> bool {
     match op {
+        JitResidual::Load(_) => true,
         JitResidual::Residual(res @ Residual::ExecWindow(w)) => w.memory() == Memory::None && w.cells().is_none() && !w.selects() && !is_guard(res),
         JitResidual::Residual(Residual::Emit(e)) => !e.selects(),
         _ => false,
@@ -430,25 +461,42 @@ pub fn fusions() -> Box<dyn Pass> {
     )
 }
 
-/// A pure window op invariant in the cycle it is in is hoisted out of it: a copy on each edge
+/// A load of the memory a store defines is the vreg the store stored.
+pub fn forward_loads() -> Box<dyn Pass> {
+    Box::new(
+        #[coroutine]
+        |_: Answer| {
+            let Answer::At(at) = yield Ask::Accept(|op| matches!(op, JitResidual::Load(_))) else { return };
+            yield Ask::Rewrite(Rewrite::Forward(at));
+        },
+    )
+}
+
+/// Whether an instruction may be hoisted, if invariant: a pure window op, or a load.
+fn hoistable(op: &JitResidual) -> bool {
+    pure(op) && matches!(op, JitResidual::Residual(Residual::ExecWindow(_)) | JitResidual::Load(_))
+}
+
+/// A pure window op or load invariant in the cycle it is in is hoisted out of it: a copy on each edge
 /// entering the cycle, merged by a Phi of its header (`Rewriter::hoist`). An op using it is invariant
 /// once it is, so a chain of them leaves one a round.
 pub fn licm() -> Box<dyn Pass> {
     Box::new(
         #[coroutine]
         |_: Answer| {
-            let Answer::At(at) = yield Ask::Accept(|op| pure(op) && matches!(op, JitResidual::Residual(Residual::ExecWindow(_)))) else { return };
+            let Answer::At(at) = yield Ask::Accept(hoistable) else { return };
             yield Ask::Rewrite(Rewrite::Hoist(at));
         },
     )
 }
 
-/// A pure residual whose one output's e-class is never used is removed.
+/// A pure residual, or a store, whose one definition's e-class is never used is removed: a store
+/// nothing observes before its slot is stored again is dead.
 pub fn dead_defs() -> Box<dyn Pass> {
     Box::new(
         #[coroutine]
         |_: Answer| {
-            let Answer::At(at) = yield Ask::Accept(pure) else { return };
+            let Answer::At(at) = yield Ask::Accept(|op| pure(op) || matches!(op, JitResidual::Store(_))) else { return };
             let Answer::Inst(view) = yield Ask::Inst(at) else { return };
             let [(_, class)] = view.defs[..] else { return };
             if let Answer::Use(_) = yield Ask::Uses(class) {
@@ -473,6 +521,10 @@ mod tests {
     use std::rc::Rc;
 
     windowed!(Move, [], [], |owner, state, base| (a, out d) {
+        *d = a;
+    });
+    // A copy that isn't a move, so its op stays when lifted.
+    windowed!(Copy, [], [], |owner, state, base| (a, out d) {
         *d = a;
     });
     windowed!(Bump, [], [], |owner, state, base| (inout a) {
@@ -524,12 +576,6 @@ mod tests {
         Value(ssa.insts[inst].defs.start)
     }
 
-    /// The value the first residual of `block` defines.
-    fn first_def(ssa: &Ssa, block: usize) -> Value {
-        let inst = ssa.insts_of(first_node(ssa, block)).find(|&i| matches!(ssa.insts[i].op, JitResidual::Residual(_))).unwrap();
-        Value(ssa.insts[inst].defs.start)
-    }
-
     fn incoming(ssa: &Ssa, block: usize, var: Var) -> Value {
         let entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(block))).unwrap();
         let inst = ssa.insts_of(entry).find(|&i| matches!(ssa.insts[i].op, JitResidual::Incoming(v) if v == var)).unwrap();
@@ -549,32 +595,19 @@ mod tests {
     }
 
     #[test]
-    fn trivial_phis_reach_a_fixpoint() {
-        // Two diamonds: both ways through the first copy slot 0 to slot 1, so their merge's Phi is
-        // the copy; one way through the second copies again, so its merge's Phi is too, once the
-        // first is known to be.
+    fn copies_on_both_ways_are_no_trivial_phi() {
+        // Both ways copy slot 0 to slot 1: two stores, each its own memory, which the merge's Phi
+        // merges. That they store one value is for forwarding through the Phi to find.
         let entry = [guard(0), Residual::Jump(BlockId(1)), Residual::Jump(BlockId(2))];
-        let left = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(3))];
-        let right = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(3))];
-        let meet = [guard(0), Residual::Jump(BlockId(4)), Residual::Jump(BlockId(5))];
-        let copies = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(6))];
-        let keeps = [Residual::Jump(BlockId(6))];
+        let left = [exec(Copy::new(&[0, 1])), Residual::Jump(BlockId(3))];
+        let right = [exec(Copy::new(&[0, 1])), Residual::Jump(BlockId(3))];
         let last = [exec(Store::new(&[1])), thunk()];
-        let blocks = [block(0, &entry), block(1, &left), block(2, &right), block(3, &meet), block(4, &copies), block(5, &keeps), block(6, &last)];
-        let ssa = build(&blocks);
-        let copied = ssa.class(first_def(&ssa, 1));
-        // One walk finds only the first merge's Phi trivial.
-        let rewriter = run(&ssa, vec![trivial_phis()]);
-        let first = ssa.class(phi(&ssa, 3, Var::Slot(1)));
-        let second = ssa.class(phi(&ssa, 6, Var::Slot(1)));
-        assert!(rewriter.same.iter().any(|&(a, b)| (a, b) == (first, copied) || (b, a) == (first, copied)));
-        assert!(!rewriter.same.iter().any(|&(a, b)| a == second || b == second));
-        let ssa = fixpoint(ssa, &[trivial_phis], |_| {});
+        let ssa = fixpoint(build(&[block(0, &entry), block(1, &left), block(2, &right), block(3, &last)]), &[trivial_phis], |_| {});
         ssa.verify();
-        let copied = ssa.class(first_def(&ssa, 1));
-        assert_eq!(ssa.class(phi(&ssa, 3, Var::Slot(1))), copied);
-        assert_eq!(ssa.class(phi(&ssa, 6, Var::Slot(1))), copied);
-        assert_eq!(ssa.class(first_def(&ssa, 4)), copied);
+        let merged = phi(&ssa, 3, Var::Slot(1));
+        let stored: Vec<EClass> = ssa.upsilons()[&merged].iter().map(|&i| ssa.class(ssa.uses(i)[0])).collect();
+        assert_eq!(stored.len(), 2);
+        assert!(stored[0] != stored[1] && !stored.contains(&ssa.class(merged)));
     }
 
     #[test]
@@ -593,14 +626,17 @@ mod tests {
         const LSHIFT: u8 = 3;
         let k = crate::generators::LoadK::new(LBoxed::from_int(8).bits(), &[2]);
         let residuals = [exec(k), exec(BitBinary::<LSHIFT, true, true>::new(&[1, 2, 3])), exec(Store::new(&[3])), exec(Konst::new(&[2])), thunk()];
-        let ssa = fixpoint(build(&[block(0, &residuals)]), &[fusions, dead_defs], |_| {});
+        let ssa = fixpoint(build(&[block(0, &residuals)]), &[forward_loads, fusions, dead_defs], |_| {});
         ssa.verify();
         let fused = ssa.insts.iter().position(|inst| inst.op.to_string().contains("BitBinary")).unwrap();
         let JitResidual::Residual(Residual::ExecWindow(w)) = &ssa.insts[fused].op else { panic!("a window op") };
         let fused_op = w.as_any().downcast_ref::<BitBinaryK<LSHIFT, true>>().expect("BitBinaryK");
         assert_eq!(fused_op.y, 8);
         // It reads slot 1 as the region was entered.
-        assert_eq!(ssa.uses(fused), &[phi(&ssa, 0, Var::Slot(1))]);
+        let [x] = ssa.uses(fused) else { panic!("one operand read") };
+        let load = ssa.values[x.0 as usize].0;
+        assert!(matches!(ssa.insts[load].op, JitResidual::Load(1)));
+        assert_eq!(ssa.uses(load), &[phi(&ssa, 0, Var::Slot(1))]);
         // The constant, used by nothing else, is gone.
         assert!(ssa.insts.iter().all(|inst| !inst.op.to_string().contains("LoadK")));
     }
@@ -611,7 +647,7 @@ mod tests {
         const LSHIFT: u8 = 3;
         let k = crate::generators::LoadK::new(LBoxed::from_int(8).bits(), &[2]);
         let residuals = [exec(k), exec(BitBinary::<LSHIFT, true, true>::new(&[1, 2, 3])), thunk()];
-        let ssa = fixpoint(build(&[block(0, &residuals)]), &[fusions, dead_defs], |_| {});
+        let ssa = fixpoint(build(&[block(0, &residuals)]), &[forward_loads, fusions, dead_defs], |_| {});
         ssa.verify();
         assert!(ssa.insts.iter().any(|inst| inst.op.to_string().contains("BitBinaryK")));
         assert!(ssa.insts.iter().any(|inst| inst.op.to_string().contains("LoadK")));
@@ -626,26 +662,34 @@ mod tests {
         (0..ssa.insts.len()).find(|&i| matches!(ssa.nodes[ssa.node_of(i)].kind, NodeKind::Ebb(_)) && ssa.insts[i].op.to_string().contains(name)).unwrap()
     }
 
-    /// The `nth` residual of `block`'s first segment.
-    fn nth_residual(ssa: &Ssa, block: usize, nth: usize) -> InstId {
-        ssa.insts_of(first_node(ssa, block)).filter(|&i| !matches!(ssa.insts[i].op, JitResidual::Phi(_) | JitResidual::Upsilon { .. })).nth(nth).unwrap()
+
+    /// How many of the instructions in `block`'s code do what `name` names.
+    fn count_in(ssa: &Ssa, block: usize, name: &str) -> usize {
+        let nodes = (0..ssa.nodes.len()).filter(|&node| matches!(ssa.nodes[node].kind, NodeKind::Ebb(ebb) if ebb.block == BlockId(block)));
+        nodes.flat_map(|node| ssa.insts_of(node)).filter(|&i| ssa.insts[i].op.to_string().contains(name)).count()
+    }
+
+    /// The value the store into `slot` in `block`'s code stores.
+    fn stored_in(ssa: &Ssa, block: usize, slot: usize) -> Value {
+        let nodes: Vec<NodeId> = (0..ssa.nodes.len()).filter(|&node| matches!(ssa.nodes[node].kind, NodeKind::Ebb(ebb) if ebb.block == BlockId(block))).collect();
+        let store = nodes.into_iter().flat_map(|node| ssa.insts_of(node)).find(|&i| matches!(ssa.insts[i].op, JitResidual::Store(s) if s == slot)).unwrap();
+        ssa.uses(store)[0]
     }
 
     #[test]
     fn invariant_op_leaves_its_loop() {
         // A loop entered only from outside the region: its virtual entry is its one way in.
         let body = [exec(Konst::new(&[3])), exec(Bump::new(&[2])), guard(2), thunk(), Residual::Jump(BlockId(0))];
-        let ssa = fixpoint(build(&[block(0, &body)]), &[licm], |ssa| ssa.verify());
+        let ssa = fixpoint(build(&[block(0, &body)]), &[forward_loads, licm], |ssa| ssa.verify());
         ssa.verify();
-        let (konst, bump) = (nth_residual(&ssa, 0, 0), nth_residual(&ssa, 0, 1));
-        assert!(matches!(ssa.insts[konst].op, JitResidual::Identity));
-        assert!(ssa.insts[bump].op.to_string().contains("Bump"), "bumped every time round, it stays");
+        assert_eq!(count_in(&ssa, 0, "Konst"), 0);
+        assert_eq!(count_in(&ssa, 0, "Bump"), 1, "bumped every time round, it stays");
         let entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(0))).unwrap();
         assert_eq!(ops_of(&ssa, entry).iter().filter(|op| op.contains("Konst")).count(), 1);
-        // The loop's own way round stores the merged value again.
-        let merged = ssa.uses(konst)[0];
-        assert!(ssa.insts[ssa.values[merged.0 as usize].0].op.is_phi());
-        assert_eq!(ssa.class(Value(ssa.insts[konst].defs.start)), ssa.class(merged));
+        // The loop stores the value its header merges, which its own way round stores again.
+        let merged = stored_in(&ssa, 0, 3);
+        let phi = ssa.values[merged.0 as usize].0;
+        assert!(ssa.insts[phi].op.is_phi() && matches!(ssa.nodes[ssa.node_of(phi)].kind, NodeKind::Ebb(ebb) if ebb.start == 0));
     }
 
     #[test]
@@ -653,13 +697,13 @@ mod tests {
         let body = [exec(Konst::new(&[3])), exec(Add2::new(&[3, 3, 4])), exec(Bump::new(&[2])), guard(2), thunk(), Residual::Jump(BlockId(0))];
         let built = build(&[block(0, &body)]);
         let konst = residual_at(&built, "Konst");
-        // One walk hoists the constant only: the op using it is invariant once it is gone.
-        let first = run(&built, vec![licm()]);
+        // One walk hoists the constant only: the op using it is invariant once its loads are
+        // forwarded the constant, and the constant is gone.
+        let first = run(&built, vec![forward_loads(), licm()]);
         let hoists: Vec<InstId> = first.actions.iter().filter(|(_, action)| matches!(action, Action::Hoist)).map(|&(at, _)| at).collect();
         assert_eq!(hoists, vec![konst]);
-        let ssa = fixpoint(built, &[licm], |ssa| ssa.verify());
-        assert!(matches!(ssa.insts[nth_residual(&ssa, 0, 0)].op, JitResidual::Identity));
-        assert!(matches!(ssa.insts[nth_residual(&ssa, 0, 1)].op, JitResidual::Identity));
+        let ssa = fixpoint(built, &[forward_loads, licm], |ssa| ssa.verify());
+        assert_eq!(count_in(&ssa, 0, "Konst") + count_in(&ssa, 0, "Add2"), 0);
         let entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(0))).unwrap();
         let ops = ops_of(&ssa, entry);
         let (k, a) = (ops.iter().position(|op| op.contains("Konst")).unwrap(), ops.iter().position(|op| op.contains("Add2")).unwrap());
@@ -696,7 +740,7 @@ mod tests {
         let out = [thunk()];
         let ssa = fixpoint(build(&[block(0, &entry), block(1, &header), block(2, &body), block(3, &out)]), &[licm], |ssa| ssa.verify());
         ssa.verify();
-        assert!(matches!(ssa.insts[nth_residual(&ssa, 2, 0)].op, JitResidual::Identity));
+        assert_eq!(count_in(&ssa, 2, "Konst"), 0);
     }
 
     #[test]
@@ -706,9 +750,9 @@ mod tests {
         let entry = [Residual::Branch { hot: BlockId(1), cold: BlockId(2) }];
         let body = [exec(Konst::new(&[3])), exec(Add2::new(&[3, 3, 4])), exec(Bump::new(&[2])), guard(2), thunk(), Residual::Jump(BlockId(1))];
         let other = [thunk()];
-        let ssa = fixpoint(build(&[block(0, &entry), block(1, &body), block(2, &other)]), &[licm], |ssa| ssa.verify());
+        let ssa = fixpoint(build(&[block(0, &entry), block(1, &body), block(2, &other)]), &[forward_loads, licm], |ssa| ssa.verify());
         ssa.verify();
-        assert!(matches!(ssa.insts[nth_residual(&ssa, 1, 1)].op, JitResidual::Identity));
+        assert_eq!(count_in(&ssa, 1, "Add2"), 0);
     }
 
     #[test]

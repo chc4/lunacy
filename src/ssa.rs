@@ -30,6 +30,13 @@ use crate::window::{Access, Memory, Slots};
 // A guard's side exit is the residual after it. So a block is split into segments at each guard,
 // and dominance is over segments: a value defined past a guard is not available at its side exit.
 //
+// The slots are memory, which the SSA versions. A residual with a window form runs on its operands
+// wherever they are, so it is lifted to operate on vregs, values of no slot: a load of each slot it
+// reads, then the op, defining a vreg for each slot it writes, then a store of each. Two vregs of
+// one slot don't conflict, as only a store changes the slot. Any other residual, and an exit,
+// observes the slots' memory itself. Merges are of memory only; a later pass forwards values
+// through the stores and loads around them.
+//
 // A graph is arrays: its nodes in the order a walk from its start reaches them, each node's
 // instructions contiguous, and each instruction's uses and definitions ranges of shared lists. It
 // is built once from the region's residuals. A rewrite of it is a walk copying it into a new graph,
@@ -43,6 +50,8 @@ use crate::window::{Access, Memory, Slots};
 pub enum Var {
     Slot(usize),
     State,
+    /// A vreg: a value no slot holds, which a lifted window op uses or defines.
+    Reg,
 }
 
 impl std::fmt::Display for Var {
@@ -50,6 +59,7 @@ impl std::fmt::Display for Var {
         match self {
             Var::Slot(slot) => write!(f, "s{slot}"),
             Var::State => write!(f, "state"),
+            Var::Reg => write!(f, "r"),
         }
     }
 }
@@ -97,6 +107,10 @@ pub enum JitResidual {
     Identity,
     /// Nothing: what a removed instruction is replaced by, which a rebuild drops.
     Nop,
+    /// The value in the region's slot, as the memory it uses holds it: a vreg.
+    Load(usize),
+    /// The vreg it uses, stored into the region's slot: the slot's memory from here on.
+    Store(usize),
 }
 
 impl JitResidual {
@@ -142,6 +156,8 @@ impl std::fmt::Display for JitResidual {
             JitResidual::Exit(block) => write!(f, "exit({})", block.0),
             JitResidual::Identity => write!(f, "identity"),
             JitResidual::Nop => write!(f, "nop"),
+            JitResidual::Load(slot) => write!(f, "load s{slot}"),
+            JitResidual::Store(slot) => write!(f, "store s{slot}"),
         }
     }
 }
@@ -322,6 +338,7 @@ impl Defined {
             || match var {
                 Var::State => self.state,
                 Var::Slot(slot) => self.slots.contains(slot) || self.from.is_some_and(|from| slot >= from),
+                Var::Reg => unreachable!("a vreg is no variable"),
             }
     }
 }
@@ -471,6 +488,125 @@ fn touch(res: &Residual, at: usize) -> Touch {
         _ => touch.opaque = true,
     }
     touch
+}
+
+/// A residual's operands and how it accesses each, into `into`, if it has a window form: it runs
+/// on its operands wherever they are, which lifting makes vregs. A window op that may reach the
+/// whole frame hasn't one. See Note [Region SSA].
+fn window_operands(res: &Residual, into: &mut Vec<(usize, Access)>) -> bool {
+    into.clear();
+    match res {
+        Residual::ExecWindow(w) if w.memory() != Memory::Frame => into.extend(w.operands().iter().copied().zip(w.accesses().iter().copied())),
+        Residual::Emit(e) => into.extend(e.operands().iter().copied().zip(e.accesses().iter().copied())),
+        res if inline_guard(res) => into.push((guarded_slot(res), Access::Read)),
+        _ => return false,
+    }
+    true
+}
+
+/// Where a lifted residual's instructions go: a graph being built, or a rewriter's insertions.
+trait Emitter {
+    /// The value variable `var` (its position among the graph's variables) holds here.
+    fn current(&mut self, var: usize) -> Value;
+    /// Emit an instruction at frame offset `offset`, defining a value of each of `defs`: their
+    /// values.
+    fn emit(&mut self, op: JitResidual, uses: &[Value], defs: &[Var], offset: usize) -> Range<u32>;
+    /// Variable `var` holds `value` from here on.
+    fn define(&mut self, var: usize, value: Value);
+}
+
+/// Buffers `lift` reuses.
+#[derive(Default)]
+struct Lift {
+    operands: Vec<(usize, Access)>,
+    use_vars: Vec<usize>,
+    def_vars: Vec<usize>,
+    uses: Vec<Value>,
+    defs: Vec<Var>,
+}
+
+/// Whether a residual is a `Move`, `R(to) := R(from)`: a copy of one slot into another.
+fn is_move(res: &Residual) -> bool {
+    matches!(res, Residual::ExecWindow(w) if w.name() == "Move" && w.accesses() == [Access::Read, Access::Write])
+}
+
+/// Lift `res`, at frame offset `offset`, into `e`, the graph's variables `vars`, each slot's
+/// `slot_var`'s. A residual with a window form is a load of each slot it reads, its op on the
+/// loaded vregs, defining a vreg for each slot it writes, and a store of each of those, in order;
+/// what it reaches otherwise, through cells and the state, it uses and defines itself. A move is
+/// only its load and store, of the copy. Any other residual uses and defines its slots' memory. A
+/// residual ending its segment is returned with its uses rather than emitted, as it goes after the
+/// segment's Upsilons. See Note [Region SSA].
+fn lift(e: &mut impl Emitter, res: &Residual, offset: usize, slot_var: &[Option<usize>; 256], vars: &[Var], scratch: &mut Lift) -> Option<(JitResidual, Vec<Value>)> {
+    let mut touched = touch(res, offset);
+    let Lift { operands, use_vars, def_vars, uses, defs } = scratch;
+    uses.clear();
+    defs.clear();
+    let var_of = |slot: usize| slot_var[slot].expect("a variable for each slot an operand names");
+    if window_operands(res, operands) {
+        for &(slot, access) in operands.iter().filter(|(_, access)| access.reads()) {
+            let slot = slot.wrapping_add(offset);
+            let memory = e.current(var_of(slot));
+            uses.push(Value(e.emit(JitResidual::Load(slot), &[memory], &[Var::Reg], offset).start));
+            let _ = access;
+        }
+        // Only what it reaches besides its operands is memory.
+        touched.reads = Slots::default();
+        touched.writes = Slots::default();
+        defs.extend(operands.iter().filter(|(_, access)| access.writes()).map(|_| Var::Reg));
+    } else {
+        operands.clear();
+    }
+    if is_move(res) {
+        let to = operands[1].0.wrapping_add(offset);
+        let stored = e.emit(JitResidual::Store(to), &[uses[0]], &[Var::Slot(to)], offset).start;
+        e.define(var_of(to), Value(stored));
+        return None;
+    }
+    let outputs = defs.len();
+    touched.variables(slot_var, vars.len(), use_vars, def_vars);
+    for &var in use_vars.iter() {
+        uses.push(e.current(var));
+    }
+    defs.extend(def_vars.iter().map(|&var| vars[var]));
+    if ends_segment(res) {
+        debug_assert!(defs.is_empty(), "a residual ending its segment defines a value: {res}");
+        return Some((JitResidual::Residual(res.clone()), uses.clone()));
+    }
+    let values = e.emit(JitResidual::Residual(res.clone()), uses, defs, offset);
+    for (value, &var) in values.clone().skip(outputs).zip(def_vars.iter()) {
+        e.define(var, Value(value));
+    }
+    for (output, &(slot, _)) in values.zip(operands.iter().filter(|(_, access)| access.writes())) {
+        let slot = slot.wrapping_add(offset);
+        let stored = e.emit(JitResidual::Store(slot), &[Value(output)], &[Var::Slot(slot)], offset).start;
+        e.define(var_of(slot), Value(stored));
+    }
+    None
+}
+
+/// The graph being built, as `lift` emits into it.
+struct Building<'a> {
+    graph: &'a mut Builder,
+    current: &'a mut [Vec<Value>],
+    pushed: &'a mut Vec<usize>,
+}
+
+impl Emitter for Building<'_> {
+    fn current(&mut self, var: usize) -> Value {
+        *self.current[var].last().expect("a value for every variable")
+    }
+
+    fn emit(&mut self, op: JitResidual, uses: &[Value], defs: &[Var], offset: usize) -> Range<u32> {
+        let inst = self.graph.emit(op, uses.iter().copied(), defs.iter().copied());
+        self.graph.insts[inst].offset = offset;
+        self.graph.insts[inst].defs.clone()
+    }
+
+    fn define(&mut self, var: usize, value: Value) {
+        self.current[var].push(value);
+        self.pushed.push(var);
+    }
 }
 
 /// A region's residuals in SSA form. See Note [Region SSA].
@@ -794,24 +930,12 @@ impl Ssa {
         stage.next("rename");
         // Rename along the dominator tree, each variable's current value on top of its stack, each
         // node's instructions emitted at once.
-        let mut classes = UnionFind::default();
-        let union_equal = |classes: &mut UnionFind, block: &RegionBlock, current: &[Vec<Value>]| {
-            let mut first: Vec<(u32, Value)> = Vec::new();
-            for (slot, class) in block.equal.iter().enumerate() {
-                let (Some(class), Some(var)) = (class, slot_var.get(block.offset + slot).copied().flatten()) else { continue };
-                let value = *current[var].last().expect("a value for every variable");
-                match first.iter().find(|&&(c, _)| c == *class) {
-                    Some(&(_, at)) => classes.union(at, value),
-                    None => first.push((*class, value)),
-                }
-            }
-        };
         let top = |current: &[Vec<Value>], var: usize| *current[var].last().expect("a value for every variable");
         let (child_start, child_list) = grouped(n, (1..n).map(|node| (idom[node], node)));
         let mut current: Vec<Vec<Value>> = vec![Vec::new(); vars.len()];
         let mut pushed: Vec<usize> = Vec::new();
         let mut marks = vec![0; n];
-        let (mut use_vars, mut def_vars, mut uses) = (Vec::new(), Vec::new(), Vec::new());
+        let mut scratch = Lift::default();
         let mut walk = vec![(START, false)];
         while let Some((node, done)) = walk.pop() {
             if done {
@@ -836,10 +960,6 @@ impl Ssa {
                         current[var].push(Value(graph.insts[inst].defs.start));
                         pushed.push(var);
                     }
-                    // Every jump into the block, from outside the region too, delivers its equal
-                    // slots as one value.
-                    let b = exposed[entries.iter().position(|&entry| entry == node).unwrap()];
-                    union_equal(&mut classes, &blocks[b], &current);
                 }
                 NodeKind::Exit(target) => {
                     let all: Vec<Value> = (0..vars.len()).map(|var| top(&current, var)).collect();
@@ -847,32 +967,15 @@ impl Ssa {
                 }
                 NodeKind::Ebb(Ebb { start, end, .. }) => {
                     let block = &blocks[node_block[node]];
-                    if start == 0 {
-                        union_equal(&mut classes, block, &current);
-                    }
                     let mut offset = node_offset[node];
                     for res in &block.residuals[start..end] {
-                        touch(res, offset).variables(&slot_var, vars.len(), &mut use_vars, &mut def_vars);
-                        uses.clear();
-                        uses.extend(use_vars.iter().map(|&var| top(&current, var)));
-                        if ends_segment(res) {
+                        let mut building = Building { graph: &mut graph, current: &mut current, pushed: &mut pushed };
+                        if let Some((op, uses)) = lift(&mut building, res, offset, &slot_var, &vars, &mut scratch) {
                             // Emitted after the Upsilons.
-                            debug_assert!(def_vars.is_empty(), "a residual ending its segment defines a value: {res}");
-                            control = Some((res, offset, uses.clone()));
+                            control = Some((op, offset, uses));
                             break;
                         }
-                        let inst = graph.emit(JitResidual::Residual(res.clone()), uses.iter().copied(), def_vars.iter().map(|&var| vars[var]));
-                        graph.insts[inst].offset = offset;
                         offset = offset_past(res, offset);
-                        let defs = graph.insts[inst].defs.clone();
-                        // A move renames.
-                        if let Residual::ExecWindow(w) = res && w.name() == "Move" {
-                            classes.union(uses[0], Value(defs.start));
-                        }
-                        for (value, &var) in defs.zip(&def_vars) {
-                            current[var].push(Value(value));
-                            pushed.push(var);
-                        }
                     }
                 }
                 NodeKind::Start | NodeKind::Edge { .. } => {}
@@ -883,8 +986,8 @@ impl Ssa {
                     graph.emit(JitResidual::Upsilon { phi }, [top(&current, var)], []);
                 }
             }
-            if let Some((res, offset, uses)) = control {
-                let inst = graph.emit(JitResidual::Residual(res.clone()), uses, []);
+            if let Some((op, offset, uses)) = control {
+                let inst = graph.emit(op, uses, []);
                 graph.insts[inst].offset = offset;
             }
             graph.end();
@@ -892,7 +995,8 @@ impl Ssa {
             let children = &child_list[child_start[node] as usize..child_start[node + 1] as usize];
             walk.extend(children.iter().rev().map(|&child| (child, false)));
         }
-        let classes = classes.numbered(graph.values.len());
+        // Each value its own e-class: only rewrites merge them.
+        let classes = (0..graph.values.len() as u32).map(EClass).collect();
         drop(stage);
         Ssa {
             nodes: graph.nodes,
@@ -943,10 +1047,15 @@ impl Ssa {
         self.insts[inst].node
     }
 
-    /// The value an instruction uses for the slot its residual's operand `slot` names.
-    pub fn operand_use(&self, inst: InstId, slot: usize) -> Option<Value> {
-        let var = Var::Slot(slot.wrapping_add(self.insts[inst].offset));
-        self.uses(inst).iter().copied().find(|&value| self.values[value.0 as usize].1 == var)
+    /// The vreg a lifted residual reads as its `operand`th operand, if it reads it. See `lift`.
+    pub fn operand_value(&self, inst: InstId, operand: usize) -> Option<Value> {
+        let JitResidual::Residual(res) = &self.insts[inst].op else { return None };
+        let mut operands = Vec::new();
+        if !window_operands(res, &mut operands) || !operands.get(operand)?.1.reads() {
+            return None;
+        }
+        let read = operands[..operand].iter().filter(|(_, access)| access.reads()).count();
+        Some(self.uses(inst)[read])
     }
 
     /// The value `var` holds just before instruction `at`: the last definition of it before `at` in
@@ -1079,13 +1188,16 @@ pub(crate) enum Action {
     Hoist,
 }
 
-/// An instruction inserted before another: the values it uses, and for each variable it defines,
-/// the value reaching it, which its own replaces where it dominates.
+/// An instruction inserted before another: the values it uses, which may be those an insertion
+/// defines, the variables it defines, numbered from `fresh` on past the graph's own values, and
+/// for each of its definitions of a variable, the value it replaces where it dominates.
 #[derive(Debug, Clone)]
 pub(crate) struct Inserted {
     op: JitResidual,
     uses: Vec<Value>,
-    defs: Vec<(Var, Value)>,
+    defs: Vec<Var>,
+    fresh: u32,
+    shadows: Vec<(u32, Value)>,
     offset: usize,
 }
 
@@ -1096,6 +1208,35 @@ pub struct Rewriter {
     pub(crate) actions: Vec<(InstId, Action)>,
     pub(crate) inserts: Vec<(InstId, Inserted)>,
     pub(crate) same: Vec<(EClass, EClass)>,
+    /// The number the next value an insertion defines gets.
+    next: u32,
+}
+
+/// A rewriter's insertions before an instruction, as `lift` emits into them.
+struct Inserting<'a> {
+    ssa: &'a Ssa,
+    at: InstId,
+    rewriter: &'a mut Rewriter,
+}
+
+impl Emitter for Inserting<'_> {
+    fn current(&mut self, var: usize) -> Value {
+        self.ssa.value_before(self.at, self.ssa.vars[var])
+    }
+
+    fn emit(&mut self, op: JitResidual, uses: &[Value], defs: &[Var], offset: usize) -> Range<u32> {
+        let fresh = self.rewriter.next;
+        self.rewriter.next += defs.len() as u32;
+        let inserted = Inserted { op, uses: uses.to_vec(), defs: defs.to_vec(), fresh, shadows: Vec::new(), offset };
+        self.rewriter.inserts.push((self.at, inserted));
+        fresh..self.rewriter.next
+    }
+
+    fn define(&mut self, var: usize, value: Value) {
+        let shadowed = self.ssa.value_before(self.at, self.ssa.vars[var]);
+        let inserted = &mut self.rewriter.inserts.last_mut().expect("an insertion defining it").1;
+        inserted.shadows.push((value.0 - inserted.fresh, shadowed));
+    }
 }
 
 impl Rewriter {
@@ -1106,11 +1247,25 @@ impl Rewriter {
         self.insert(ssa, at, res);
     }
 
+    /// Insert `res` lifted (`lift`), using what reaches `at`, and defining values numbered past the
+    /// graph's.
     fn insert(&mut self, ssa: &Ssa, at: InstId, res: Residual) {
-        let (uses, vars) = ssa.reaching(at, &res);
-        let defs = vars.into_iter().map(|var| (var, ssa.value_before(at, var))).collect();
+        let mut slot_var = [None; 256];
+        for (i, &var) in ssa.vars.iter().enumerate() {
+            if let Var::Slot(slot) = var {
+                slot_var[slot] = Some(i);
+            }
+        }
+        let touched = touch(&res, ssa.insts[at].offset);
+        for slot in touched.reads.iter().chain(touched.writes.iter()) {
+            assert!(slot_var[slot].is_some(), "{res} names slot {slot}, which isn't a variable");
+        }
+        self.next = self.next.max(ssa.values.len() as u32);
         let offset = ssa.insts[at].offset;
-        self.inserts.push((at, Inserted { op: JitResidual::Residual(res), uses, defs, offset }));
+        let mut inserting = Inserting { ssa, at, rewriter: self };
+        if let Some((op, uses)) = lift(&mut inserting, &res, offset, &slot_var, &ssa.vars, &mut Lift::default()) {
+            inserting.emit(op, &uses, &[], offset);
+        }
     }
 
     /// Insert `guard` and its side exit `exit` before instruction `at`.
@@ -1120,9 +1275,11 @@ impl Rewriter {
         self.insert(ssa, at, exit);
     }
 
-    /// Replace instruction `at` with residual `res`, using what reaches `at`. It defines what `at`
-    /// did, or nothing.
+    /// Replace instruction `at` with residual `res`, one without a window form, using what reaches
+    /// `at`. It defines what `at` did, or nothing. A window op's replacement names its vregs, by
+    /// `replace_with`.
     pub fn replace(&mut self, ssa: &Ssa, at: InstId, res: Residual) {
+        assert!(!window_operands(&res, &mut Vec::new()), "{res} replaces by its slots, not its vregs");
         let (uses, defs) = ssa.reaching(at, &res);
         let defines = !defs.is_empty();
         assert!(!defines || ssa.defs(at).map(|(var, _)| var).eq(defs.iter().copied()), "{res} defines other than what it replaces did");
@@ -1295,7 +1452,7 @@ impl Ssa {
             cycles,
             hoisted,
             graph: Builder::default(),
-            new_value: vec![u32::MAX; self.values.len()],
+            new_value: vec![u32::MAX; self.values.len().max(rewriter.next as usize)],
             new_node: vec![usize::MAX; self.nodes.len()],
             queue: VecDeque::new(),
             replaced: Vec::new(),
@@ -1396,6 +1553,7 @@ impl<'a> Copy<'a> {
     /// An old value's new one. A Phi's is made when first named, as an Upsilon can name it before
     /// the walk reaches its node.
     fn value(&mut self, value: Value) -> Value {
+        assert!(value.0 < self.old.values.len() as u32 || self.new_value[value.0 as usize] != u32::MAX, "{value}, inserted, used before its insertion");
         if self.new_value[value.0 as usize] == u32::MAX {
             let (inst, var) = self.old.values[value.0 as usize];
             assert!(self.old.insts[inst].op.is_phi(), "{value} used before the walk reached its definition");
@@ -1442,19 +1600,28 @@ impl<'a> Copy<'a> {
                 self.graph.insts[inst].offset = self.old.insts[at].offset;
                 return;
             }
-            Item::Replaced(inst, op, uses, true) => (op.clone(), uses.to_vec(), Some(inst), self.old.insts[inst].offset),
+            // An identity isn't copied: what it defines is what it uses.
             Item::Hoisted(h) => {
-                let (phi, at, old) = (self.hoisted_phi(h), self.hoisted[h].at, self.old);
-                let inst = self.graph.emit(JitResidual::Identity, [phi], old.defs(at).map(|(var, _)| var));
-                self.map_defs(at, inst);
+                let (phi, at) = (self.hoisted_phi(h), self.hoisted[h].at);
+                self.alias(at, phi);
                 return;
             }
+            Item::Replaced(inst, JitResidual::Identity, uses, true) => {
+                let source = self.use_at(uses[0], at);
+                self.alias(inst, source);
+                return;
+            }
+            Item::Replaced(inst, op, uses, true) => (op.clone(), uses.to_vec(), Some(inst), self.old.insts[inst].offset),
             Item::Inserted(inserted) => {
                 let uses: Vec<Value> = inserted.uses.iter().map(|&value| self.use_at(value, at)).collect();
-                let inst = self.graph.emit(inserted.op.clone(), uses, inserted.defs.iter().map(|&(var, _)| var));
+                let inst = self.graph.emit(inserted.op.clone(), uses, inserted.defs.iter().copied());
                 self.graph.insts[inst].offset = inserted.offset;
-                for (&(_, of), new) in inserted.defs.iter().zip(self.graph.insts[inst].defs.clone()) {
-                    self.replaced.push((of, Value(new), at));
+                let first = self.graph.insts[inst].defs.start;
+                for k in 0..inserted.defs.len() as u32 {
+                    self.new_value[(inserted.fresh + k) as usize] = first + k;
+                }
+                for &(k, of) in &inserted.shadows {
+                    self.replaced.push((of, Value(first + k), at));
                 }
                 return;
             }
@@ -1469,6 +1636,13 @@ impl<'a> Copy<'a> {
         let inst = self.graph.emit(op, uses, old.defs(old_inst).map(|(var, _)| var));
         self.graph.insts[inst].offset = offset;
         self.map_defs(old_inst, inst);
+    }
+
+    /// The old instruction's one definition is `value`.
+    fn alias(&mut self, old_inst: InstId, value: Value) {
+        let defs = self.old.insts[old_inst].defs.clone();
+        assert_eq!(defs.len(), 1, "an identity of one value");
+        self.new_value[defs.start as usize] = value.0;
     }
 
     /// The old instruction's definitions are the new one's.
@@ -1694,10 +1868,15 @@ impl<'a> Copy<'a> {
         });
         // E-classes over the old ones and, past them, one for each new value no old one is.
         let old_classes = old.classes.iter().map(|class| class.0 as usize + 1).max().unwrap_or(0);
+        // Each new value's old one, and old values one new value is: an identity's and its source's.
         let mut origin = vec![u32::MAX; self.graph.values.len()];
-        for (old_value, &new) in self.new_value.iter().enumerate() {
+        let mut aliases = Vec::new();
+        for (old_value, &new) in self.new_value.iter().enumerate().take(old.values.len()) {
             if new != u32::MAX {
-                origin[new as usize] = old_value as u32;
+                match origin[new as usize] {
+                    u32::MAX => origin[new as usize] = old_value as u32,
+                    other => aliases.push((other, old_value)),
+                }
             }
         }
         let class_of = |value: usize| match origin[value] {
@@ -1707,6 +1886,9 @@ impl<'a> Copy<'a> {
         let mut classes = UnionFind::default();
         for &(a, b) in &self.rewriter.same {
             classes.union(Value(a.0), Value(b.0));
+        }
+        for &(a, b) in &aliases {
+            classes.union(Value(old.classes[a as usize].0), Value(old.classes[b].0));
         }
         for h in &self.hoisted {
             if let Some(phi) = h.phi {
@@ -1890,18 +2072,6 @@ impl UnionFind {
         let (a, b) = (self.find(a), self.find(b));
         self.parent[a.max(b) as usize] = a.min(b);
     }
-
-    /// Each of `values` values' e-class, numbered densely in the order of each's first value.
-    fn numbered(&mut self, values: usize) -> Vec<EClass> {
-        let mut number: HashMap<u32, EClass, FxBuildHasher> = HashMap::default();
-        (0..values as u32)
-            .map(|value| {
-                let root = self.find(Value(value));
-                let next = EClass(number.len() as u32);
-                *number.entry(root).or_insert(next)
-            })
-            .collect()
-    }
 }
 
 /// Each node's immediate dominator, by Cooper, Harvey and Kennedy's iterative algorithm ("A Simple,
@@ -2018,6 +2188,10 @@ mod tests {
     windowed!(Move, [], [], |owner, state, base| (a, out d) {
         *d = a;
     });
+    // A copy that isn't a move, so its op stays when lifted.
+    windowed!(Copy, [], [], |owner, state, base| (a, out d) {
+        *d = a;
+    });
     windowed!(Bump, [], [], |owner, state, base| (inout a) {
         core::hint::black_box(a);
     });
@@ -2054,11 +2228,6 @@ mod tests {
         Ssa::build(&blocks)
     }
 
-    /// A version whose context's slots have the classes `equal`.
-    fn version<'a>(id: usize, residuals: &'a [Residual], equal: &[Option<u32>]) -> RegionBlock<'a> {
-        RegionBlock { equal: Equal::from(equal), ..block(id, residuals) }
-    }
-
     /// The node of the segment of `block` starting at `start`.
     fn segment(ssa: &Ssa, block: usize, start: usize) -> NodeId {
         ssa.nodes.iter().position(|n| matches!(n.kind, NodeKind::Ebb(ebb) if ebb.block == BlockId(block) && ebb.start == start)).unwrap()
@@ -2069,13 +2238,25 @@ mod tests {
         ssa.insts_of(node).filter(|&i| matches!(ssa.insts[i].op, JitResidual::Residual(_))).nth(nth).unwrap()
     }
 
-    /// The value of `var` an instruction uses.
+    /// The memory of `var` an instruction uses: itself, or for a lifted op, through the load of
+    /// the slot.
     fn used(ssa: &Ssa, inst: InstId, var: Var) -> Value {
-        *ssa.uses(inst).iter().find(|&&value| ssa.values[value.0 as usize].1 == var).unwrap()
+        let direct = ssa.uses(inst).iter().copied().find(|&value| ssa.values[value.0 as usize].1 == var);
+        direct.unwrap_or_else(|| {
+            let Var::Slot(slot) = var else { panic!("no use of {var}") };
+            let load = ssa.uses(inst).iter().map(|&value| ssa.values[value.0 as usize].0).find(|&def| matches!(ssa.insts[def].op, JitResidual::Load(s) if s == slot));
+            ssa.uses(load.unwrap_or_else(|| panic!("no use of {var}")))[0]
+        })
     }
 
+    /// The memory of `var` an instruction defines: itself, or for a lifted op, by the store of
+    /// the slot after it.
     fn defined(ssa: &Ssa, inst: InstId, var: Var) -> Value {
-        ssa.def(inst, var).unwrap()
+        ssa.def(inst, var).unwrap_or_else(|| {
+            let Var::Slot(slot) = var else { panic!("no definition of {var}") };
+            let store = (inst + 1..ssa.insts_of(ssa.node_of(inst)).end).find(|&i| matches!(ssa.insts[i].op, JitResidual::Store(s) if s == slot));
+            ssa.def(store.unwrap_or_else(|| panic!("no definition of {var}")), var).unwrap()
+        })
     }
 
     /// The vars of an instruction's uses.
@@ -2092,19 +2273,13 @@ mod tests {
         Value(ssa.insts[inst].defs.start)
     }
 
-    fn incoming(ssa: &Ssa, block: usize, var: Var) -> Value {
-        let entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(block))).unwrap();
-        let inst = ssa.insts_of(entry).find(|&i| matches!(ssa.insts[i].op, JitResidual::Incoming(v) if v == var)).unwrap();
-        Value(ssa.insts[inst].defs.start)
-    }
-
     fn succ_nodes(ssa: &Ssa, node: NodeId) -> Vec<NodeId> {
         ssa.succs(node).iter().map(|edge| edge.to).collect()
     }
 
     #[test]
     fn side_exit_sees_values_before_its_guard() {
-        let residuals = [guard(0), thunk(), exec(Move::new(&[0, 1])), thunk()];
+        let residuals = [guard(0), thunk(), exec(Copy::new(&[0, 1])), thunk()];
         let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         let (pass, fail) = (segment(&ssa, 0, 2), segment(&ssa, 0, 1));
@@ -2117,7 +2292,7 @@ mod tests {
 
     #[test]
     fn loop_header_merges_its_back_edge() {
-        let entry = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(1))];
+        let entry = [exec(Copy::new(&[0, 1])), Residual::Jump(BlockId(1))];
         let body = [exec(Bump::new(&[1])), guard(1), thunk(), Residual::Jump(BlockId(1))];
         let ssa = build(&[block(0, &entry), block(1, &body)]);
         ssa.verify();
@@ -2139,7 +2314,7 @@ mod tests {
 
     #[test]
     fn virtual_entry_stores_every_variable() {
-        let residuals = [exec(Move::new(&[0, 3])), thunk()];
+        let residuals = [exec(Copy::new(&[0, 3])), thunk()];
         let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         assert_eq!(ssa.vars, vec![Var::Slot(0), Var::Slot(3), Var::State]);
@@ -2151,7 +2326,7 @@ mod tests {
 
     #[test]
     fn state_orders_effects_and_bailouts() {
-        let residuals = [exec(Store::new(&[0])), exec(Load::new(&[1])), exec(Move::new(&[1, 2])), thunk()];
+        let residuals = [exec(Store::new(&[0])), exec(Load::new(&[1])), exec(Copy::new(&[1, 2])), thunk()];
         let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         let node = segment(&ssa, 0, 0);
@@ -2167,7 +2342,7 @@ mod tests {
 
     #[test]
     fn arrive_writes_only_the_results_it_pads() {
-        let residuals = [exec(Move::new(&[0, 1])), Residual::Arrive { a: 2, c: 3 }, exec(Store::new(&[4])), thunk()];
+        let residuals = [exec(Copy::new(&[0, 1])), Residual::Arrive { a: 2, c: 3 }, exec(Store::new(&[4])), thunk()];
         let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         let node = segment(&ssa, 0, 0);
@@ -2200,7 +2375,7 @@ mod tests {
             callee: core::ptr::null(),
             apart: Rc::new(apart),
         };
-        let residuals = [exec(Move::new(&[0, 1])), exec(Store::new(&[2])), call, exec(Store::new(&[5])), thunk()];
+        let residuals = [exec(Copy::new(&[0, 1])), exec(Store::new(&[2])), call, exec(Store::new(&[5])), thunk()];
         let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         assert_eq!(ssa.vars, [0, 1, 2, 3, 4, 5].map(Var::Slot).into_iter().chain([Var::State]).collect::<Vec<_>>());
@@ -2212,7 +2387,7 @@ mod tests {
     #[test]
     fn unexposed_code_is_copied() {
         let entry = [Residual::Jump(BlockId(1))];
-        let copied = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(2))];
+        let copied = [exec(Copy::new(&[0, 1])), Residual::Jump(BlockId(2))];
         let exposed = [thunk()];
         let all = [&entry[..], &copied[..], &exposed[..]];
         let blocks = discover(BlockId(0), 0, |id| (id.0, all[id.0], Equal::from([])), |id| reach(false, id.0 != 0, id.0 == 2));
@@ -2272,7 +2447,7 @@ mod tests {
     }
 
     fn guarded_block() -> [Residual; 5] {
-        [exec(Move::new(&[0, 1])), guard(1), thunk(), exec(Move::new(&[1, 2])), thunk()]
+        [exec(Copy::new(&[0, 1])), guard(1), thunk(), exec(Copy::new(&[1, 2])), thunk()]
     }
 
     #[test]
@@ -2281,7 +2456,7 @@ mod tests {
         let ssa = build(&[block(0, &residuals)]);
         assert_eq!(segments(&ssa, 0), vec![(0, 2), (2, 3), (3, 5)]);
         let mut rewriter = Rewriter::default();
-        rewriter.insert_before(&ssa, insts_of(&ssa, 0)[0], exec(Move::new(&[0, 2])));
+        rewriter.insert_before(&ssa, insts_of(&ssa, 0)[0], exec(Copy::new(&[0, 2])));
         let rebuilt = ssa.rebuild(&rewriter);
         rebuilt.verify();
         assert_eq!(segments(&rebuilt, 0), vec![(0, 3), (3, 4), (4, 6)]);
@@ -2308,14 +2483,18 @@ mod tests {
     #[test]
     fn nop_removes_an_instruction() {
         // The first move into slot 2 is overwritten before anything reads it.
-        let residuals = [exec(Move::new(&[0, 1])), guard(1), thunk(), exec(Move::new(&[1, 2])), exec(Move::new(&[0, 2])), thunk()];
+        let residuals = [exec(Copy::new(&[0, 1])), guard(1), thunk(), exec(Copy::new(&[1, 2])), exec(Copy::new(&[0, 2])), thunk()];
         let ssa = build(&[block(0, &residuals)]);
+        // The move and its store, which uses its vreg.
+        let moved = insts_of(&ssa, 0)[3];
+        let store = (moved..ssa.insts.len()).find(|&i| matches!(ssa.insts[i].op, JitResidual::Store(_))).unwrap();
         let mut rewriter = Rewriter::default();
-        rewriter.remove(insts_of(&ssa, 0)[3]);
+        rewriter.remove(moved);
+        rewriter.remove(store);
         let rebuilt = ssa.rebuild(&rewriter);
         rebuilt.verify();
         assert_eq!(segments(&rebuilt, 0), vec![(0, 2), (2, 3), (3, 5)]);
-        assert_eq!(ops(&rebuilt, 0).iter().filter(|op| op.contains("Move")).count(), 2);
+        assert_eq!(ops(&rebuilt, 0).iter().filter(|op| op.contains("Copy")).count(), 2);
         assert!(rebuilt.insts.iter().all(|inst| !matches!(inst.op, JitResidual::Nop)));
     }
 
@@ -2341,7 +2520,7 @@ mod tests {
         // The guard fails into block 1 and passes to block 2, which block 1 jumps to as well; its
         // side exit, redirected to block 2, stores into block 2's Phis.
         let entry = [guard(0), Residual::Jump(BlockId(1)), Residual::Jump(BlockId(2))];
-        let middle = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(2))];
+        let middle = [exec(Copy::new(&[0, 1])), Residual::Jump(BlockId(2))];
         let last = [thunk()];
         let ssa = build(&[block(0, &entry), block(1, &middle), block(2, &last)]);
         let mut rewriter = Rewriter::default();
@@ -2358,7 +2537,7 @@ mod tests {
     fn code_past_a_rewritten_jump_is_dropped() {
         // The guard's pass, rewritten to jump where it fails to: the code after is gone, and what
         // block 1 reads still dominates it.
-        let residuals = [guard(1), Residual::Jump(BlockId(1)), exec(Move::new(&[1, 2])), thunk()];
+        let residuals = [guard(1), Residual::Jump(BlockId(1)), exec(Copy::new(&[1, 2])), thunk()];
         let others = [thunk()];
         let ssa = build(&[block(0, &residuals), block(1, &others)]);
         let mut rewriter = Rewriter::default();
@@ -2372,12 +2551,12 @@ mod tests {
 
     #[test]
     fn insertions_before_one_instruction_keep_their_order() {
-        let residuals = [exec(Move::new(&[0, 1])), exec(Move::new(&[2, 3])), thunk()];
+        let residuals = [exec(Copy::new(&[0, 1])), exec(Copy::new(&[2, 3])), thunk()];
         let ssa = build(&[block(0, &residuals)]);
         let at = insts_of(&ssa, 0)[0];
         let mut rewriter = Rewriter::default();
-        rewriter.insert_before(&ssa, at, exec(Move::new(&[0, 2])));
-        rewriter.insert_before(&ssa, at, exec(Move::new(&[2, 3])));
+        rewriter.insert_before(&ssa, at, exec(Copy::new(&[0, 2])));
+        rewriter.insert_before(&ssa, at, exec(Copy::new(&[2, 3])));
         let rebuilt = ssa.rebuild(&rewriter);
         rebuilt.verify();
         let insts = insts_of(&rebuilt, 0);
@@ -2394,7 +2573,7 @@ mod tests {
         let residuals = guarded_block();
         let ssa = build(&[block(0, &residuals)]);
         let mut rewriter = Rewriter::default();
-        rewriter.insert_before(&ssa, insts_of(&ssa, 0)[2], exec(Move::new(&[0, 2])));
+        rewriter.insert_before(&ssa, insts_of(&ssa, 0)[2], exec(Copy::new(&[0, 2])));
         ssa.rebuild(&rewriter);
     }
 
@@ -2427,78 +2606,46 @@ mod tests {
     }
 
     #[test]
-    fn move_shares_its_source_eclass_and_an_output_starts_its_own() {
+    fn move_is_a_load_and_a_store_of_the_copy() {
         let residuals = [exec(Move::new(&[0, 1])), exec(Bump::new(&[0])), thunk()];
         let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
         let node = segment(&ssa, 0, 0);
-        let incoming = phi(&ssa, node, Var::Slot(0));
-        let moved = defined(&ssa, residual(&ssa, node, 0), Var::Slot(1));
-        assert_eq!(ssa.class(moved), ssa.class(incoming));
-        let bumped = defined(&ssa, residual(&ssa, node, 1), Var::Slot(0));
-        assert_ne!(ssa.class(bumped), ssa.class(incoming));
-    }
-
-    #[test]
-    fn version_unions_its_equal_slots_at_its_offset() {
-        let residuals = [exec(Store::new(&[0])), exec(Store::new(&[1])), exec(Store::new(&[2])), thunk()];
-        let entry = RegionBlock { offset: 2, ..version(0, &residuals, &[Some(0), Some(0), Some(1)]) };
-        let ssa = build(&[entry]);
-        ssa.verify();
-        let node = segment(&ssa, 0, 0);
-        let (a, b, c) = (phi(&ssa, node, Var::Slot(2)), phi(&ssa, node, Var::Slot(3)), phi(&ssa, node, Var::Slot(4)));
-        assert_eq!(ssa.class(a), ssa.class(b));
-        assert_ne!(ssa.class(a), ssa.class(c));
-        // The virtual entry's Incomings too: every jump in delivers the equal slots as one value.
-        let incoming = |var: Var| incoming(&ssa, 0, var);
-        assert_eq!(ssa.class(incoming(Var::Slot(2))), ssa.class(incoming(Var::Slot(3))));
-        assert_ne!(ssa.class(incoming(Var::Slot(2))), ssa.class(incoming(Var::Slot(4))));
-    }
-
-    #[test]
-    fn subblock_unions_nothing() {
-        let residuals = [exec(Store::new(&[0])), exec(Store::new(&[1])), thunk()];
-        let ssa = build(&[block(0, &residuals)]);
-        let node = segment(&ssa, 0, 0);
-        assert_ne!(ssa.class(phi(&ssa, node, Var::Slot(0))), ssa.class(phi(&ssa, node, Var::Slot(1))));
+        let ops: Vec<String> = ssa.insts_of(node).filter(|&i| !matches!(ssa.insts[i].op, JitResidual::Phi(_))).map(|i| ssa.insts[i].op.to_string()).collect();
+        assert_eq!(ops[..2], ["load s0".to_string(), "store s1".to_string()]);
+        // The store stores the vreg the load read from slot 0's memory as the block was entered.
+        let store = ssa.insts_of(node).find(|&i| matches!(ssa.insts[i].op, JitResidual::Store(1))).unwrap();
+        let load = ssa.values[ssa.uses(store)[0].0 as usize].0;
+        assert_eq!(ssa.uses(load), &[phi(&ssa, node, Var::Slot(0))]);
+        // Memory and the values in it are apart: neither slot's memory is the vreg's e-class.
+        let moved = ssa.def(store, Var::Slot(1)).unwrap();
+        assert_ne!(ssa.class(moved), ssa.class(ssa.uses(store)[0]));
+        assert_ne!(ssa.class(moved), ssa.class(phi(&ssa, node, Var::Slot(0))));
     }
 
     /// A diamond: block 0 branches to 1 and 2, which each load slot 1 and copy it to slot 2, and
-    /// meet at 3, a version whose context's slots have the classes `merge`.
-    fn diamond(merge: &[Option<u32>], check: impl Fn(&Ssa)) {
+    /// meet at 3.
+    fn diamond(check: impl Fn(&Ssa)) {
         let entry = [guard(0), Residual::Jump(BlockId(1)), Residual::Jump(BlockId(2))];
-        let left = [exec(Load::new(&[1])), exec(Move::new(&[1, 2])), Residual::Jump(BlockId(3))];
-        let right = [exec(Load::new(&[1])), exec(Move::new(&[1, 2])), Residual::Jump(BlockId(3))];
+        let left = [exec(Load::new(&[1])), exec(Copy::new(&[1, 2])), Residual::Jump(BlockId(3))];
+        let right = [exec(Load::new(&[1])), exec(Copy::new(&[1, 2])), Residual::Jump(BlockId(3))];
         let meet = [exec(Store::new(&[1])), exec(Store::new(&[2])), thunk()];
-        let ssa = build(&[block(0, &entry), block(1, &left), block(2, &right), version(3, &meet, merge)]);
+        let ssa = build(&[block(0, &entry), block(1, &left), block(2, &right), block(3, &meet)]);
         ssa.verify();
         check(&ssa);
     }
 
     #[test]
     fn merge_keeps_its_phi_apart_from_its_arguments() {
-        diamond(&[], |ssa| {
+        diamond(|ssa| {
             let (left, right) = (defined(ssa, residual(ssa, segment(ssa, 1, 0), 0), Var::Slot(1)), defined(ssa, residual(ssa, segment(ssa, 2, 0), 0), Var::Slot(1)));
             let merged = phi(ssa, segment(ssa, 3, 0), Var::Slot(1));
             assert_ne!(ssa.class(left), ssa.class(right));
             assert_ne!(ssa.class(merged), ssa.class(left));
             assert_ne!(ssa.class(merged), ssa.class(right));
-            // Unknown to the merge's context, the copies' Phi stays apart too.
+            // The copies' Phi stays apart too.
             assert_ne!(ssa.class(merged), ssa.class(phi(ssa, segment(ssa, 3, 0), Var::Slot(2))));
         });
     }
 
-    #[test]
-    fn merge_context_unions_its_equal_phis() {
-        diamond(&[None, Some(0), Some(0)], |ssa| {
-            let meet = segment(ssa, 3, 0);
-            let (loaded, copied) = (phi(ssa, meet, Var::Slot(1)), phi(ssa, meet, Var::Slot(2)));
-            assert_eq!(ssa.class(loaded), ssa.class(copied));
-            let left = defined(ssa, residual(ssa, segment(ssa, 1, 0), 0), Var::Slot(1));
-            let right = defined(ssa, residual(ssa, segment(ssa, 2, 0), 0), Var::Slot(1));
-            assert_ne!(ssa.class(left), ssa.class(right));
-            assert_ne!(ssa.class(loaded), ssa.class(left));
-            assert_ne!(ssa.class(loaded), ssa.class(right));
-        });
-    }
 }
