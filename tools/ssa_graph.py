@@ -179,6 +179,13 @@ def dot(nodes, naming, before):
     ops_before = {key(n): collections.Counter(i['op'] for i in n['insts']) for n in before.values()} if before else {}
     text = ['digraph ssa {', '  node [shape=box fontname="monospace" fontsize=10 margin=0.05];',
             '  edge [color="#59636e"];']
+    # A side exit, a node that only bails out, sits beside the node branching to it, so the code
+    # going on stays one straight column.
+    side = {node for node, n in nodes.items() if n['bailout'] and not n['succs']}
+    for node, n in nodes.items():
+        exits = [succ for succ in n['succs'] if succ in side]
+        if exits and node not in side:
+            text.append(f'  {{ rank=same; n{node}; {"; ".join(f"n{succ}" for succ in exits)} }}')
     for node, n in nodes.items():
         had = ops_before.get(key(n))
         new_ops = collections.Counter(i['op'] for i in n['insts'])
@@ -189,9 +196,12 @@ def dot(nodes, naming, before):
         border = ' color="#c8a400" penwidth=2' if before is not None and had is None else ''
         if n['bailout']:
             border = ' color="#cf222e" penwidth=2'
-        text.append(f'  n{node} [label={label(node, n, naming, new_ops)}{border}];')
+        group = '' if node in side else ' group=main'
+        text.append(f'  n{node} [label={label(node, n, naming, new_ops)}{border}{group}];')
         for succ, edge in zip(n['succs'], n['labels']):
             attrs = ['style=dashed'] if n['kind'] in ('start', 'entry') else []
+            if succ in side:
+                attrs.append('constraint=false')
             if edge:
                 attrs.append(f'label="{edge}" fontname="monospace" fontsize=9')
             text.append(f'  n{node} -> n{succ} [{" ".join(attrs)}];')
