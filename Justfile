@@ -190,10 +190,11 @@ golden-watchpoints:
 golden +names:
     LUNACY_GOLDEN={{replace(names, " ", ",")}} {{SHARED}} cargo test --features gc_sanitize --test golden_tests test_golden
 
-# `golden` built optimized, with no features: JIT code from release stencils, which a debug run
-# doesn't copy.
+# `golden` built optimized, with the features `GOLDEN_FEATURES` names (`just GOLDEN_FEATURES=gas
+# golden-release ...`): JIT code from release stencils, which a debug run doesn't copy.
+GOLDEN_FEATURES := ""
 golden-release +names:
-    LUNACY_GOLDEN={{replace(names, " ", ",")}} {{SHARED}} cargo test --release --test golden_tests test_golden
+    LUNACY_GOLDEN={{replace(names, " ", ",")}} {{SHARED}} cargo test --release --features "{{GOLDEN_FEATURES}}" --test golden_tests test_golden
 
 # The golden tests, each with random gas (`LUNACY_GOLDEN_GAS_SEED`, from `seed`, else
 # a random one, printed): JIT code stopped anywhere must leave a test's output as it
