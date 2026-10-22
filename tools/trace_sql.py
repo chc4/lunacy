@@ -76,6 +76,12 @@ The specializer's are also views, one column per argument:
   alloc_op(trace, step, name, before, worth, skip, emits, after)
       each window op planned: the window before it and its values' worth, its
       SKIP, what it emits (stores, loads, moves), and the window after.
+  alloc_flush(trace, step, window)
+      each flush planned, ending a run of window ops: the window it stores
+      the dirty values of (`*`).
+  alloc_exit(trace, step, hot, window)
+      each exit planned: whether it is hot, and the window it leaves with,
+      whose dirty values (`*`) it stores.
   contractible(ts, line, pc, duplicates, origins, context, theirs)
       each version about to be compiled at `pc` for `context` while versions
       (`duplicates`) differ from it only in facts no code relied on, or in a
@@ -157,6 +163,8 @@ VIEWS = {
     'alloc_step': ['trace', 'step', 'line', 'block', 'pc', 'off'],
     'alloc_start': ['trace', 'step', 'rise', 'arrives', 'worth', 'entry'],
     'alloc_op': ['trace', 'step', 'name', 'before', 'worth', 'skip', 'emits', 'after'],
+    'alloc_flush': ['trace', 'step', 'window'],
+    'alloc_exit': ['trace', 'step', 'hot', 'window'],
     'contractible': ['line', 'pc', 'duplicates', 'origins', 'context', 'theirs'],
     'contract': ['line', 'origins', 'how', 'offsets', 'forgotten'],
     'contract_deferred': ['line', 'origins', 'at'],
@@ -184,6 +192,7 @@ VIEWS = {
 }
 EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 'block_summary': ('spec', 'block_summary'),
           'alloc_step': ('alloc', 'step'), 'alloc_start': ('alloc', 'start'), 'alloc_op': ('alloc', 'op'),
+          'alloc_flush': ('alloc', 'flush'), 'alloc_exit': ('alloc', 'exit'),
           'contractible': ('spec', 'contractible'), 'contract': ('spec', 'contract'),
           'contract_deferred': ('spec', 'contract_deferred'), 'contract_refused': ('spec', 'contract_refused'),
           'unreachable': ('spec', 'unreachable'), 'encoding': ('spec', 'encoding'),

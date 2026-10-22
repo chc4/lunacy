@@ -12,6 +12,9 @@ pass that rewrote it, are its rewrites in order.
                                                       each laid out by graphviz
     tools/ssa_graph.py stats [--pass PASS]            every graph of a pass's instructions and their
                                                       uses and definitions, by kind
+    tools/ssa_graph.py compare [--pass PASS]          each function's loads, stores and ops: in its
+                                                      regions' last graphs (or PASS's), and as the
+                                                      window planner planned its traces
     tools/ssa_graph.py phases [--top N]               how long building each region's SSA and each
                                                       cleanup round took, from the `ssa/construction`
                                                       spans, less the time spent tracing graphs
@@ -64,6 +67,9 @@ def load(tp, graph):
         nodes[row.node]['insts'].append({'defs': defs, 'op': op, 'uses': (row.uses or '').split(), 'phi': phi and phi.group(1)})
     return nodes
 
+
+# The ops that leave the region, observing every slot's memory.
+BAILOUTS = {'thunk', 'exit', 'tripped', 'patchable_jump', 'ret', 'tail_call'}
 
 # How values are named: a use by its value, a definition by its value and variable.
 NAMING = (lambda value: value), (lambda d: f"{d[0]}:{d[1]}")
@@ -260,6 +266,7 @@ def main():
     page.add_argument('region', type=int)
     page.add_argument('-o', '--output')
     sub.add_parser('stats').add_argument('--pass', dest='pass_', default='build')
+    sub.add_parser('compare').add_argument('--pass', dest='pass_')
     sub.add_parser('phases').add_argument('--top', type=int, default=10)
     args = parser.parse_args()
     tp = connect(args.trace)
@@ -291,6 +298,73 @@ def main():
         regions = tp.query(f"SELECT COUNT(*) AS graphs, SUM(nodes) AS nodes FROM ssa_rebuild WHERE pass = '{args.pass_}'")
         for r in regions:
             print(f"{r.graphs} graphs, {r.nodes} nodes")
+    elif args.command == 'compare':
+        # The SSA: each region's last graph, or its graph of the pass. A window op or emitted op is
+        # an op; loads and stores are the lifted ones.
+        pick = f"WHERE pass = '{args.pass_}'" if args.pass_ else ''
+        last = {}
+        for g in graphs(tp, pick):
+            last[g.region] = (g.graph, g.line)
+        ssa = collections.defaultdict(lambda: [0, 0, 0, 0])
+        # What defines the memory each load reads, and what reads each store's memory.
+        sources = collections.Counter()
+        stored_for = collections.Counter()
+        for graph, line in last.values():
+            counts = ssa[line]
+            counts[3] += 1
+            rows = [(row.op or '', row.defs or '', row.uses or '') for row in tp.query(f"SELECT op, defs, uses FROM ssa_inst WHERE graph = {graph}")]
+            defined_by = {d.split(':')[0]: op for op, defs, _ in rows for d in defs.split()}
+            readers = collections.defaultdict(set)
+            for op, _, uses in rows:
+                kind = pseudo(op) or op.split('(')[0].split()[0] if op else ''
+                for used in uses.split():
+                    readers[used].add(kind)
+                if op.startswith('load '):
+                    source = defined_by.get(uses.split()[0], '')
+                    sources[pseudo(source) or source.split('(')[0].split()[0]] += 1
+            for op, defs, _ in rows:
+                if op.startswith('store '):
+                    kinds = readers[defs.split(':')[0]]
+                    stored_for['only bailouts' if kinds and kinds <= BAILOUTS else 'others' if kinds else 'nothing'] += 1
+            for op, _, _ in rows:
+                if op.startswith('load '):
+                    counts[0] += 1
+                elif op.startswith('store '):
+                    counts[1] += 1
+                elif op.startswith(('window(', 'emit(')):
+                    counts[2] += 1
+        # The window planner: each op's loads and stores, and the dirty values each flush and exit
+        # stores. The moves of a jump's window into its target's aren't traced, nor the entry
+        # stubs' loads.
+        line_of = {r.trace: r.line for r in tp.query("SELECT trace, MIN(line) AS line FROM alloc_step GROUP BY trace")}
+        window = collections.defaultdict(lambda: [0, 0, 0, 0])
+        for trace in line_of:
+            window[line_of[trace]][3] += 1
+        for r in tp.query("SELECT trace, emits FROM alloc_op"):
+            counts = window[line_of[r.trace]]
+            emits = (r.emits or '').split('; ')
+            counts[0] += sum(1 for e in emits if re.search(r'<- \[\d+\]$', e))
+            counts[1] += sum(1 for e in emits if e.startswith('['))
+            counts[2] += 1
+        for view in ('alloc_flush', 'alloc_exit'):
+            for r in tp.query(f"SELECT trace, window FROM {view}"):
+                window[line_of[r.trace]][1] += (r.window or '').count('*')
+        print(f"{'line':>6}  {'ssa: regions':>12} {'loads':>7} {'stores':>7} {'ops':>6}   {'window: traces':>14} {'loads':>7} {'stores':>7} {'ops':>6}")
+        total = [[0] * 4, [0] * 4]
+        for line in sorted(set(ssa) | set(window)):
+            s, w = ssa.get(line, [0] * 4), window.get(line, [0] * 4)
+            for i in range(4):
+                total[0][i] += s[i]
+                total[1][i] += w[i]
+            print(f"{line:>6}  {s[3]:>12} {s[0]:>7} {s[1]:>7} {s[2]:>6}   {w[3]:>14} {w[0]:>7} {w[1]:>7} {w[2]:>6}")
+        s, w = total
+        print(f"{'all':>6}  {s[3]:>12} {s[0]:>7} {s[1]:>7} {s[2]:>6}   {w[3]:>14} {w[0]:>7} {w[1]:>7} {w[2]:>6}")
+        print("the SSA's loads, by what defines the memory they read:")
+        for source, n in sources.most_common():
+            print(f"  {source:<16} {n:>7}")
+        print("the SSA's stores, by what reads the memory they define (an Upsilon counts as another):")
+        for readers, n in stored_for.most_common():
+            print(f"  {readers:<16} {n:>7}")
     elif args.command == 'phases':
         # Each region's construction is a span; each graph traced in it ends a phase, which starts
         # where the graph before it was done being traced, or where the span starts.
