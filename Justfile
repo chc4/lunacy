@@ -143,9 +143,10 @@ show-trace:
 trace-sql query:
     python3 tools/trace_sql.py "{{query}}"
 
-# The JIT regions' SSA graphs in `trace`'s working/lunacy.fxt (tools/ssa_graph.py):
-# `list`, `dump GRAPH`, or `html REGION`, a page stepping through a region's
-# graphs, one per pass, in working/ssa-REGION.html.
+# The JIT regions' SSA graphs in `trace`'s working/lunacy.fxt (tools/ssa_graph.py),
+# values named by e-class: `list`, `dump GRAPH [--group]`, `unions GRAPH`, or
+# `html REGION`, a page stepping through a region's graphs, one per pass, in
+# working/ssa-REGION.html.
 ssa-graph +args:
     python3 tools/ssa_graph.py {{args}}
 

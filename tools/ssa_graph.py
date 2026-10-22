@@ -5,11 +5,18 @@ which the `ssa/node` and `ssa/inst` events after it fill (`ssa_rebuild`,
 `ssa_node` and `ssa_inst` in tools/trace_sql.py). A region's graphs, one per
 pass that rewrote it, are its rewrites in order.
 
-    tools/ssa_graph.py list [--line L]        each graph: its region, pass, function and size
-    tools/ssa_graph.py dump GRAPH             a graph as text
-    tools/ssa_graph.py dot GRAPH              a graph in graphviz's language
-    tools/ssa_graph.py html REGION [-o FILE]  a page stepping through a region's graphs,
-                                              each laid out by graphviz
+    tools/ssa_graph.py list [--line L]                each graph: its region, pass, function and size
+    tools/ssa_graph.py dump GRAPH [--group] [--values]  a graph as text
+    tools/ssa_graph.py dot GRAPH [--values]           a graph in graphviz's language
+    tools/ssa_graph.py html REGION [-o FILE] [--values]  a page stepping through a region's graphs,
+                                                      each laid out by graphviz
+    tools/ssa_graph.py unions GRAPH                   the Phis and Incomings of one node sharing an
+                                                      e-class: what its block's context unioned
+
+Values are named by their e-class (docs/jit-ssa-eclasses.md), each definition as
+`e12:s3`; `--values` names them by SSA value instead, each definition as
+`v40=e12:s3`. `--group` puts each run of Phis, Incomings or Upsilons on one line
+and counts long lists of uses, as the page does.
 
 On the page, an instruction whose operation the node's graph before it lacked
 is highlighted: values are renumbered by each pass, so only operations compare.
@@ -21,13 +28,14 @@ import collections
 import html
 import json
 import os
+import re
 import subprocess
 import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from trace_sql import connect  # noqa: E402
 
-# Uses past this many are counted, not listed, on the page.
+# Uses past this many are counted, not listed, when grouping.
 MAX_USES = 8
 # Phis, Incomings and Upsilons per line on the page.
 PER_LINE = 6
@@ -38,16 +46,29 @@ def graphs(tp, where=''):
 
 
 def load(tp, graph):
-    """A graph's nodes, in order, each with its instructions in order."""
-    nodes = {}
+    """A graph's nodes, in order, each with its instructions in order, and each value's e-class.
+    An instruction's definitions are (value, e-class, variable) and its uses values; an Upsilon
+    also names the Phi it stores into."""
+    nodes, classes = {}, {}
     for row in tp.query(f"SELECT * FROM ssa_node WHERE graph = {graph} ORDER BY node"):
         succs = [int(s) for s in (row.succs or '').split()]
         labels = ['' if label == '-' else label for label in (row.labels or '').split()]
         nodes[row.node] = {'kind': row.kind, 'block': row.block, 'start': row.start, 'end': row.end,
                            'idom': row.idom, 'succs': succs, 'labels': labels, 'bailout': bool(row.bailout), 'insts': []}
     for row in tp.query(f"SELECT * FROM ssa_inst WHERE graph = {graph} ORDER BY node, position"):
-        nodes[row.node]['insts'].append({'defs': row.defs or '', 'op': row.op or '', 'uses': row.uses or ''})
-    return nodes
+        defs = [re.fullmatch(r'(v\d+)=(e\d+):(\S+)', d).groups() for d in (row.defs or '').split()]
+        classes.update((value, eclass) for value, eclass, _ in defs)
+        op = row.op or ''
+        phi = re.fullmatch(r'upsilon \^(v\d+)', op)
+        nodes[row.node]['insts'].append({'defs': defs, 'op': op, 'uses': (row.uses or '').split(), 'phi': phi and phi.group(1)})
+    return nodes, classes
+
+
+def namer(classes, values):
+    """How values are named: by e-class, or with `values` by SSA value."""
+    name = (lambda value: value) if values else (lambda value: classes.get(value, value))
+    defined = (lambda d: f"{d[0]}={d[1]}:{d[2]}") if values else (lambda d: f"{d[1]}:{d[2]}")
+    return name, defined
 
 
 def preds(nodes):
@@ -73,66 +94,91 @@ def key(n):
     return (n['kind'], n['block'], n['start'], n['end'])
 
 
-def dump(nodes):
-    into = preds(nodes)
-    lines = []
-    for node, n in nodes.items():
-        p = ' '.join(f"n{x}" for x in into[node])
-        s = ' '.join(f"n{x}:{label}" if label else f"n{x}" for x, label in zip(n['succs'], n['labels']))
-        lines.append(f"{header(node, n)} idom n{n['idom']} <- [{p}] -> [{s}]")
-        for inst in n['insts']:
-            eq = ' = ' if inst['defs'] else ''
-            lines.append(f"    {inst['defs']}{eq}{inst['op']} ({inst['uses']})")
-    return '\n'.join(lines)
-
-
 def pseudo(op):
-    """The kind of a pseudo-instruction, or None for a residual."""
+    """The kind of a pseudo-instruction that `--group` runs together, or None."""
     for kind in ('phi', 'incoming', 'upsilon'):
         if op.startswith(kind + ' '):
             return kind
     return None
 
 
-def label(node, n, new_ops):
-    """A node's graphviz label: pseudo-instructions grouped, residuals one per line, an op the
-    graph before lacked highlighted."""
-    rows = [f'<TR><TD ALIGN="LEFT" BGCOLOR="#dde4ee"><B>{html.escape(header(node, n))}</B></TD></TR>']
-    group, kind = [], None
+def lines(n, naming, group):
+    """A node's instructions as lines: (None, text, op) for each one, but with `group` (kind,
+    items) for each run of one kind of pseudo-instruction, and long lists of uses counted."""
+    name, defined = naming
+    out, run, kind = [], [], None
 
     def flush():
-        for i in range(0, len(group), PER_LINE):
-            rows.append(f'<TR><TD ALIGN="LEFT"><FONT COLOR="#59636e">{html.escape(kind)} {html.escape("  ".join(group[i:i + PER_LINE]))}</FONT></TD></TR>')
-        group.clear()
+        if run:
+            out.append((kind, list(run)))
+        run.clear()
 
     for inst in n['insts']:
-        op, uses = inst['op'], inst['uses'].split()
-        k = pseudo(op)
+        k = pseudo(inst['op']) if group else None
         if k:
             if k != kind:
                 flush()
                 kind = k
-            if k == 'upsilon':
-                group.append(f"{uses[0]}→{op.split()[1]}")
-            else:
-                group.append(inst['defs'])
+            run.append(f"{name(inst['uses'][0])}→^{name(inst['phi'])}" if k == 'upsilon' else defined(inst['defs'][0]))
             continue
         flush()
         kind = None
-        shown = ' '.join(uses) if len(uses) <= MAX_USES else f"{len(uses)} values"
-        text = f"{inst['defs']}{' = ' if inst['defs'] else ''}{op} ({shown})"
+        defs = ' '.join(defined(d) for d in inst['defs'])
+        op = f"upsilon ^{name(inst['phi'])}" if inst['phi'] else inst['op']
+        uses = [name(use) for use in inst['uses']]
+        shown = f"{len(uses)} values" if group and len(uses) > MAX_USES else ' '.join(uses)
+        out.append((None, f"{defs}{' = ' if defs else ''}{op} ({shown})", inst['op']))
+    flush()
+    return out
+
+
+def dump(nodes, naming, group):
+    into = preds(nodes)
+    text = []
+    for node, n in nodes.items():
+        p = ' '.join(f"n{x}" for x in into[node])
+        s = ' '.join(f"n{x}:{label}" if label else f"n{x}" for x, label in zip(n['succs'], n['labels']))
+        text.append(f"{header(node, n)} idom n{n['idom']} <- [{p}] -> [{s}]")
+        for kind, *line in lines(n, naming, group):
+            text.append(f"    {line[0]}" if kind is None else f"    {kind} {'  '.join(line[0])}")
+    return '\n'.join(text)
+
+
+def unions(nodes, classes):
+    """Each node's Phis and Incomings sharing an e-class, as (node, e-class, variables)."""
+    found = []
+    for node, n in nodes.items():
+        shared = collections.defaultdict(list)
+        for inst in n['insts']:
+            if pseudo(inst['op']) in ('phi', 'incoming'):
+                value, eclass, var = inst['defs'][0]
+                shared[eclass].append(var)
+        found.extend((node, eclass, variables) for eclass, variables in shared.items() if len(variables) > 1)
+    return found
+
+
+def label(node, n, naming, new_ops):
+    """A node's graphviz label: pseudo-instructions grouped, residuals one per line, an op the
+    graph before lacked highlighted."""
+    rows = [f'<TR><TD ALIGN="LEFT" BGCOLOR="#dde4ee"><B>{html.escape(header(node, n))}</B></TD></TR>']
+    for kind, *line in lines(n, naming, True):
+        if kind is not None:
+            items = line[0]
+            for i in range(0, len(items), PER_LINE):
+                rows.append(f'<TR><TD ALIGN="LEFT"><FONT COLOR="#59636e">{html.escape(kind)} {html.escape("  ".join(items[i:i + PER_LINE]))}</FONT></TD></TR>')
+            continue
+        text, op = line
         colour = ' BGCOLOR="#fff1a8"' if new_ops[op] > 0 else ''
         new_ops[op] -= 1
         rows.append(f'<TR><TD ALIGN="LEFT"{colour}>{html.escape(text)}</TD></TR>')
-    flush()
     return '<<TABLE BORDER="0" CELLBORDER="0" CELLSPACING="0" CELLPADDING="2">' + ''.join(rows) + '</TABLE>>'
 
 
-def dot(nodes, before):
+def dot(nodes, naming, before):
     """A graph in graphviz's language. `before` is the graph before it, or None."""
     ops_before = {key(n): collections.Counter(i['op'] for i in n['insts']) for n in before.values()} if before else {}
-    lines = ['digraph ssa {', '  node [shape=box fontname="monospace" fontsize=10 margin=0.05];',
-             '  edge [color="#59636e"];']
+    text = ['digraph ssa {', '  node [shape=box fontname="monospace" fontsize=10 margin=0.05];',
+            '  edge [color="#59636e"];']
     for node, n in nodes.items():
         had = ops_before.get(key(n))
         new_ops = collections.Counter(i['op'] for i in n['insts'])
@@ -143,14 +189,14 @@ def dot(nodes, before):
         border = ' color="#c8a400" penwidth=2' if before is not None and had is None else ''
         if n['bailout']:
             border = ' color="#cf222e" penwidth=2'
-        lines.append(f'  n{node} [label={label(node, n, new_ops)}{border}];')
+        text.append(f'  n{node} [label={label(node, n, naming, new_ops)}{border}];')
         for succ, edge in zip(n['succs'], n['labels']):
             attrs = ['style=dashed'] if n['kind'] in ('start', 'entry') else []
             if edge:
                 attrs.append(f'label="{edge}" fontname="monospace" fontsize=9')
-            lines.append(f'  n{node} -> n{succ} [{" ".join(attrs)}];')
-    lines.append('}')
-    return '\n'.join(lines)
+            text.append(f'  n{node} -> n{succ} [{" ".join(attrs)}];')
+    text.append('}')
+    return '\n'.join(text)
 
 
 def svg(source):
@@ -206,15 +252,19 @@ show(0);
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--trace', default='working/lunacy.fxt')
+    named = argparse.ArgumentParser(add_help=False)
+    named.add_argument('--values', action='store_true', help='name values by SSA value, not e-class')
     sub = parser.add_subparsers(dest='command', required=True)
     listing = sub.add_parser('list')
     listing.add_argument('--line', type=int)
-    dumping = sub.add_parser('dump')
+    dumping = sub.add_parser('dump', parents=[named])
     dumping.add_argument('graph', type=int)
-    sub.add_parser('dot').add_argument('graph', type=int)
-    page = sub.add_parser('html')
+    dumping.add_argument('--group', action='store_true', help='one line per run of Phis, Incomings or Upsilons')
+    sub.add_parser('dot', parents=[named]).add_argument('graph', type=int)
+    page = sub.add_parser('html', parents=[named])
     page.add_argument('region', type=int)
     page.add_argument('-o', '--output')
+    sub.add_parser('unions').add_argument('graph', type=int)
     args = parser.parse_args()
     tp = connect(args.trace)
     if args.command == 'list':
@@ -223,15 +273,24 @@ def main():
         for g in graphs(tp, where):
             print(f"{g.graph:>6} {g.region:>6} {getattr(g, 'pass'):<10} {g.line:>5} {g.entry:>6} {g.nodes:>6} {g.insts:>6}")
     elif args.command == 'dump':
-        print(dump(load(tp, args.graph)))
+        nodes, classes = load(tp, args.graph)
+        print(dump(nodes, namer(classes, args.values), args.group))
     elif args.command == 'dot':
-        print(dot(load(tp, args.graph), None))
+        nodes, classes = load(tp, args.graph)
+        print(dot(nodes, namer(classes, args.values), None))
+    elif args.command == 'unions':
+        nodes, classes = load(tp, args.graph)
+        found = unions(nodes, classes)
+        for node, eclass, variables in found:
+            print(f"n{node} {eclass}: {' '.join(variables)}")
+        if not found:
+            print("no Phis or Incomings of one node share an e-class")
     else:
         steps, before = [], None
         for g in graphs(tp, f"WHERE region = {args.region}"):
-            nodes = load(tp, g.graph)
+            nodes, classes = load(tp, g.graph)
             steps.append({'graph': g.graph, 'pass': getattr(g, 'pass'), 'line': g.line, 'entry': g.entry,
-                          'nodes': g.nodes, 'insts': g.insts, 'svg': svg(dot(nodes, before))})
+                          'nodes': g.nodes, 'insts': g.insts, 'svg': svg(dot(nodes, namer(classes, args.values), before))})
             before = nodes
         if not steps:
             sys.exit(f"no graphs of region {args.region}")
