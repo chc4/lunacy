@@ -47,6 +47,8 @@ test:
     just golden-watchpoints
     # Heap reset frees (no leak); needs the real finalizer, so runs without gc_sanitize
     {{SHARED}} cargo test --test gc_reset_frees
+    # mimalloc's heap visitor, with mimalloc checking its own heap as it goes
+    {{SHARED}} cargo test --test mimalloc_heap_visit --features alloc_debug
     # The golden tests with random gas, a new seed each time, which a failure prints to
     # rerun it with (`just golden-gas <seed>`)
     just golden-gas

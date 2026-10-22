@@ -77,6 +77,8 @@ glow = { version = "0.14", optional = true }
 
 [dev-dependencies]
 regex = "1.11.1"
+# For tests/mimalloc_heap_visit.rs: mimalloc's heap API, which its `extended` bindings expose.
+libmimalloc-sys = { version = "0.1", features = ["extended"] }
 
 [target.sandbox]
 
