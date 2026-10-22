@@ -87,6 +87,8 @@ pub enum JitResidual {
     Nop,
     /// A bailout along an edge leaving the region, to the block: it uses every variable.
     Exit(BlockId),
+    /// The value it uses, under another name: what a hoisted instruction leaves in its place.
+    Identity,
 }
 
 impl JitResidual {
@@ -122,6 +124,7 @@ impl std::fmt::Display for JitResidual {
             JitResidual::Upsilon { phi } => write!(f, "upsilon ^{phi}"),
             JitResidual::Nop => write!(f, "nop"),
             JitResidual::Exit(block) => write!(f, "exit({})", block.0),
+            JitResidual::Identity => write!(f, "identity"),
         }
     }
 }
@@ -154,6 +157,8 @@ pub enum NodeKind {
     Ebb(Ebb),
     /// An edge leaving the region, to the block: a bailout.
     Exit(BlockId),
+    /// A block on the edge between two nodes, which code placed on the edge goes in.
+    Edge { from: NodeId, to: NodeId },
 }
 
 #[derive(Debug, Clone)]
@@ -933,6 +938,180 @@ impl Ssa {
     }
 }
 
+/// A cycle of a graph's nodes: a strongly connected component with an edge inside it. Its entries
+/// are the edges into it from outside; its header, if they all reach one node, is that node, which
+/// then dominates every node of it.
+#[derive(Debug, Clone)]
+pub struct Cycle {
+    pub nodes: BTreeSet<NodeId>,
+    pub entries: Vec<(NodeId, NodeId)>,
+    pub header: Option<NodeId>,
+}
+
+impl Ssa {
+    /// The graph's cycles.
+    pub fn cycles(&self) -> Vec<Cycle> {
+        // Kosaraju: nodes by when a walk along successors finishes them, then each component
+        // walking predecessors in the reverse of that order.
+        let n = self.nodes.len();
+        let mut finished = Vec::with_capacity(n);
+        let mut seen = vec![false; n];
+        for root in 0..n {
+            if seen[root] {
+                continue;
+            }
+            seen[root] = true;
+            let mut stack = vec![(root, 0)];
+            while let Some((node, next)) = stack.last_mut() {
+                let node = *node;
+                match self.nodes[node].succs.get(*next) {
+                    Some(&succ) => {
+                        *next += 1;
+                        if !seen[succ] {
+                            seen[succ] = true;
+                            stack.push((succ, 0));
+                        }
+                    }
+                    None => {
+                        finished.push(node);
+                        stack.pop();
+                    }
+                }
+            }
+        }
+        let mut component = vec![usize::MAX; n];
+        let mut cycles = Vec::new();
+        for &root in finished.iter().rev() {
+            if component[root] != usize::MAX {
+                continue;
+            }
+            let mut nodes = BTreeSet::new();
+            let mut work = vec![root];
+            component[root] = root;
+            while let Some(node) = work.pop() {
+                nodes.insert(node);
+                for &pred in &self.nodes[node].preds {
+                    if component[pred] == usize::MAX {
+                        component[pred] = root;
+                        work.push(pred);
+                    }
+                }
+            }
+            let cyclic = nodes.len() > 1 || self.nodes[root].succs.contains(&root);
+            if !cyclic {
+                continue;
+            }
+            let entries: Vec<(NodeId, NodeId)> = nodes
+                .iter()
+                .flat_map(|&node| self.nodes[node].preds.iter().filter(|pred| !nodes.contains(pred)).map(move |&pred| (pred, node)))
+                .collect();
+            let header = entries.first().map(|&(_, header)| header).filter(|&header| entries.iter().all(|&(_, to)| to == header));
+            cycles.push(Cycle { nodes, entries, header });
+        }
+        cycles
+    }
+
+    /// `value`, through the identities naming it.
+    pub fn through_identity(&self, mut value: Value) -> Value {
+        while let inst @ Inst { op: JitResidual::Identity, .. } = &self.insts[self.values[value.0 as usize].0] {
+            value = inst.uses[0];
+        }
+        value
+    }
+
+    /// The node an instruction is in.
+    pub fn node_of(&self, inst: InstId) -> NodeId {
+        self.nodes.iter().position(|n| n.insts.contains(&inst)).expect("an instruction in a node")
+    }
+
+    /// Where an instruction goes at the end of `node`: before the residual ending it, if one does.
+    fn end_of(&self, node: NodeId) -> usize {
+        let insts = &self.nodes[node].insts;
+        match insts.last() {
+            Some(&last) if matches!(&self.insts[last].op, JitResidual::Residual(res) if ends_segment(res)) => insts.len() - 1,
+            _ => insts.len(),
+        }
+    }
+
+    /// The node code on the edge from `from` to `to` goes in: `from` itself if it has no other
+    /// successor, else a block on the edge, made if it isn't already.
+    fn edge_node(&mut self, from: NodeId, to: NodeId) -> NodeId {
+        if self.nodes[from].succs.len() == 1 {
+            return from;
+        }
+        // The edge's label stays on `from`'s edge, now into the block.
+        let edge = self.nodes.len();
+        self.nodes.push(Node { kind: NodeKind::Edge { from, to }, insts: Vec::new(), succs: vec![to], labels: vec![String::new()], preds: vec![from] });
+        let succ = self.nodes[from].succs.iter().position(|&succ| succ == to).expect("an edge");
+        self.nodes[from].succs[succ] = edge;
+        let pred = self.nodes[to].preds.iter().position(|&pred| pred == from).unwrap();
+        self.nodes[to].preds[pred] = edge;
+        self.idom.push(from);
+        edge
+    }
+
+    /// The value the edge into `cycle`'s header from `pred` gives `value`, an operand of an
+    /// instruction invariant in it: a Phi of the header, what the edge stores into it, else itself.
+    pub fn on_entry(&self, value: Value, pred: NodeId, cycle: &Cycle) -> Value {
+        let header = cycle.header.expect("a cycle with a header");
+        let source = self.through_identity(value);
+        let def = self.values[source.0 as usize].0;
+        if !(self.insts[def].op.is_phi() && self.nodes[header].insts.contains(&def)) {
+            return value;
+        }
+        // An edge's Upsilons are in its source, or in the node the edge's block is on.
+        let mut at = pred;
+        loop {
+            let stored = self.nodes[at].insts.iter().find(|&&inst| self.insts[inst].op.upsilon_phi() == Some(source));
+            if let Some(&upsilon) = stored {
+                return self.insts[upsilon].uses[0];
+            }
+            match self.nodes[at].kind {
+                NodeKind::Edge { from, .. } => at = from,
+                _ => panic!("no Upsilon into {source} on the edge from n{pred}"),
+            }
+        }
+    }
+
+    /// Hoist instruction `at`, invariant in `cycle`, out of it: a copy of it on each edge entering
+    /// it, the copies merged by a new Phi of its header, which the cycle's own edges into the
+    /// header store again, and `at` that Phi's identity. See `crate::ssa_passes::licm`.
+    pub fn hoist(&mut self, at: InstId, cycle: &Cycle) {
+        let header = cycle.header.expect("a cycle with a header");
+        let Inst { op, uses, defs, offset } = self.insts[at].clone();
+        let [(var, old)] = defs[..] else { panic!("hoisting an instruction of one output") };
+        let var_index = self.vars.iter().position(|&v| v == var).expect("a variable");
+        let phi = self.inst(JitResidual::Phi(var), Vec::new(), &[var_index]);
+        self.nodes[header].insts.insert(0, phi);
+        let merged = self.insts[phi].defs[0].1;
+        for &(pred, _) in &cycle.entries {
+            let copied = uses.iter().map(|&value| self.on_entry(value, pred, cycle)).collect();
+            let node = self.edge_node(pred, header);
+            let copy = self.inst(op.clone(), copied, &[var_index]);
+            self.insts[copy].offset = offset;
+            let upsilon = self.inst(JitResidual::Upsilon { phi: merged }, vec![self.insts[copy].defs[0].1], &[]);
+            let end = self.end_of(node);
+            self.nodes[node].insts.splice(end..end, [copy, upsilon]);
+        }
+        for pred in self.nodes[header].preds.clone() {
+            if cycle.nodes.contains(&pred) {
+                let upsilon = self.inst(JitResidual::Upsilon { phi: merged }, vec![merged], &[]);
+                let end = self.end_of(pred);
+                self.nodes[pred].insts.insert(end, upsilon);
+            }
+        }
+        self.insts[at].op = JitResidual::Identity;
+        self.insts[at].uses = vec![merged];
+        // Each new value an e-class of its own, then the hoisted value the Phi's.
+        let mut next = self.classes.iter().map(|class| class.0 + 1).max().unwrap_or(0);
+        while self.classes.len() < self.values.len() {
+            self.classes.push(EClass(next));
+            next += 1;
+        }
+        self.merge_classes(&[(self.class(old), self.class(merged))]);
+    }
+}
+
 /// How many graphs have been traced, which numbers the next.
 #[cfg(feature = "tracing")]
 static TRACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -961,6 +1140,7 @@ impl Ssa {
                 NodeKind::Start => ("start", 0, 0, 0),
                 NodeKind::Entry(block) => ("entry", block.0, 0, 0),
                 NodeKind::Exit(block) => ("exit", block.0, 0, 0),
+                NodeKind::Edge { from, to } => ("edge", 0, from, to),
                 NodeKind::Ebb(Ebb { block, start, end }) => ("ebb", block.0, start, end),
             };
             let succs = list(&mut n.succs.iter().map(|succ| succ.to_string()));
@@ -1119,6 +1299,7 @@ impl std::fmt::Display for Ssa {
                 NodeKind::Start => write!(f, "n{node} start")?,
                 NodeKind::Entry(block) => write!(f, "n{node} entry of block {}", block.0)?,
                 NodeKind::Exit(block) => write!(f, "n{node} exit to block {}", block.0)?,
+                NodeKind::Edge { from, to } => write!(f, "n{node} edge n{from} -> n{to}")?,
                 NodeKind::Ebb(Ebb { block, start, end }) => write!(f, "n{node} block {} [{start}..{end})", block.0)?,
             }
             let succs = n.succs.iter().zip(&n.labels).map(|(succ, label)| if label.is_empty() { format!("n{succ}") } else { format!("n{succ}:{label}") });

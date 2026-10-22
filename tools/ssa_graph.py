@@ -86,6 +86,8 @@ def header(node, n):
         return f"n{node} entry of block {n['block']}"
     if n['kind'] == 'exit':
         return f"n{node} exit to block {n['block']}"
+    if n['kind'] == 'edge':
+        return f"n{node} edge n{n['start']} -> n{n['end']}"
     return f"n{node} block {n['block']} [{n['start']}..{n['end']})"
 
 

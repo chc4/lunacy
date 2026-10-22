@@ -23,7 +23,7 @@ use rustc_hash::FxBuildHasher;
 
 use crate::jit::is_guard;
 use crate::specialize::Residual;
-use crate::ssa::{EClass, InstId, JitResidual, NodeId, Rewriter, Ssa, Value, Var};
+use crate::ssa::{Cycle, EClass, InstId, JitResidual, NodeId, Rewriter, Ssa, Value, Var};
 use crate::window::{Memory, Operand};
 
 /// What a pass asks the pass manager.
@@ -54,6 +54,9 @@ pub enum Rewrite {
     /// The window op at the instruction, its `operand`th operand produced by the window op at
     /// `producer`, as one op, if it fuses with it (`Window::fuse`): `Ok`, or `Refused`.
     Fuse { at: InstId, operand: usize, producer: InstId },
+    /// The instruction, a pure window op of one output invariant in the cycle it is in, hoisted
+    /// out of it (`Ssa::hoist`): `Ok`, or `Refused` if it isn't, or its cycle has no header.
+    Hoist(InstId),
 }
 
 #[derive(Clone)]
@@ -100,6 +103,7 @@ pub struct Rewrites {
     pub same: Vec<(EClass, EClass)>,
     /// Instructions to become another op in place, using the values given: a fusion, or a `Nop`.
     pub become_op: Vec<(InstId, JitResidual, Vec<Value>)>,
+    pub hoists: Vec<InstId>,
 }
 
 /// Run `passes` over `ssa` in one walk, and what they rewrote.
@@ -114,9 +118,15 @@ pub fn fixpoint(mut ssa: Ssa, passes: &[fn() -> Box<dyn Pass>], mut changed: imp
     loop {
         let rewrites = run(&ssa, passes.iter().map(|pass| pass()).collect());
         let merged = ssa.merge_classes(&rewrites.same);
-        let became = !rewrites.become_op.is_empty();
+        let became = !rewrites.become_op.is_empty() || !rewrites.hoists.is_empty();
         for (at, op, uses) in rewrites.become_op {
             ssa.become_op(at, op, uses);
+        }
+        for at in rewrites.hoists {
+            // Each hoist adds blocks on edges, so the next finds its cycle anew.
+            let node = ssa.node_of(at);
+            let cycle = ssa.cycles().into_iter().find(|cycle| cycle.nodes.contains(&node)).expect("a hoisted instruction's cycle");
+            ssa.hoist(at, &cycle);
         }
         let rewritten = !rewrites.rewriter.is_empty();
         if rewritten {
@@ -141,6 +151,9 @@ struct Manager<'a> {
     waiting: HashMap<EClass, Vec<Box<dyn Pass>>, FxBuildHasher>,
     rewrites: Rewrites,
     claimed: HashSet<InstId, FxBuildHasher>,
+    cycles: Vec<Cycle>,
+    /// The node each instruction is in.
+    node_of: Vec<NodeId>,
 }
 
 impl<'a> Manager<'a> {
@@ -155,7 +168,22 @@ impl<'a> Manager<'a> {
                 defs.entry(ssa.class(value)).or_default().push(id);
             }
         }
-        Manager { ssa, upsilons, defs, complete: HashMap::default(), now: 0, waiting: HashMap::default(), rewrites: Rewrites::default(), claimed: HashSet::default() }
+        let mut node_of = vec![0; ssa.insts.len()];
+        for (node, n) in ssa.nodes.iter().enumerate() {
+            n.insts.iter().for_each(|&inst| node_of[inst] = node);
+        }
+        Manager {
+            ssa,
+            upsilons,
+            defs,
+            complete: HashMap::default(),
+            now: 0,
+            waiting: HashMap::default(),
+            rewrites: Rewrites::default(),
+            claimed: HashSet::default(),
+            cycles: ssa.cycles(),
+            node_of,
+        }
     }
 
     fn run(mut self, passes: Vec<Box<dyn Pass>>) -> Rewrites {
@@ -188,10 +216,7 @@ impl<'a> Manager<'a> {
             walk.push((node, true));
             walk.extend(children[node].iter().rev().map(|&child| (child, false)));
         }
-        let mut node_of = vec![0; ssa.insts.len()];
-        for (node, n) in ssa.nodes.iter().enumerate() {
-            n.insts.iter().for_each(|&inst| node_of[inst] = node);
-        }
+        let node_of = self.node_of.clone();
         let mut completes_at: HashMap<usize, Vec<EClass>, FxBuildHasher> = HashMap::default();
         for (&class, insts) in &self.defs {
             let at = insts.iter().map(|&inst| exit[node_of[inst]]).max().expect("a definition");
@@ -280,7 +305,7 @@ impl<'a> Manager<'a> {
                 self.rewrites.same.push((*a, *b));
                 return Answer::Ok;
             }
-            Rewrite::InsertBefore(at, _) | Rewrite::Replace(at, _) | Rewrite::Remove(at) | Rewrite::Fuse { at, .. } => *at,
+            Rewrite::InsertBefore(at, _) | Rewrite::Replace(at, _) | Rewrite::Remove(at) | Rewrite::Fuse { at, .. } | Rewrite::Hoist(at) => *at,
         };
         if self.claimed.contains(&at) {
             return Answer::Taken;
@@ -294,10 +319,40 @@ impl<'a> Manager<'a> {
                 Some(fused) => self.rewrites.become_op.push(fused),
                 None => return Answer::Refused,
             },
+            Rewrite::Hoist(at) => match self.invariant(at) {
+                true => self.rewrites.hoists.push(at),
+                false => return Answer::Refused,
+            },
             Rewrite::Same(..) => unreachable!(),
         }
         self.claimed.insert(at);
         Answer::Ok
+    }
+
+    /// Whether instruction `at` is a pure window op of one output, in a cycle with a header, each
+    /// value it uses defined outside the cycle or a Phi of the header the cycle's own edges store
+    /// again. See `licm`.
+    fn invariant(&self, at: InstId) -> bool {
+        let ssa = self.ssa;
+        let inst = &ssa.insts[at];
+        if !(pure(&inst.op) && matches!(inst.op, JitResidual::Residual(Residual::ExecWindow(_))) && inst.defs.len() == 1) {
+            return false;
+        }
+        let node = self.node_of[at];
+        let Some(cycle) = self.cycles.iter().find(|cycle| cycle.nodes.contains(&node)) else { return false };
+        let Some(header) = cycle.header else { return false };
+        inst.uses.iter().all(|&value| {
+            let source = ssa.through_identity(value);
+            let def = ssa.values[source.0 as usize].0;
+            if !cycle.nodes.contains(&self.node_of[def]) {
+                return true;
+            }
+            let phi_of_header = ssa.insts[def].op.is_phi() && self.node_of[def] == header;
+            phi_of_header
+                && self.upsilons.get(&def).into_iter().flatten().all(|&(upsilon, _)| {
+                    !cycle.nodes.contains(&self.node_of[upsilon]) || ssa.through_identity(ssa.insts[upsilon].uses[0]) == source
+                })
+        })
     }
 
     /// The window op at `at` fused with the one at `producer` producing its `operand`th operand,
@@ -371,6 +426,19 @@ pub fn fusions() -> Box<dyn Pass> {
     )
 }
 
+/// A pure window op invariant in the cycle it is in is hoisted out of it: a copy on each edge
+/// entering the cycle, merged by a Phi of its header (`Ssa::hoist`). An op using it is invariant
+/// once it is, so a chain of them leaves one a round.
+pub fn licm() -> Box<dyn Pass> {
+    Box::new(
+        #[coroutine]
+        |_: Answer| {
+            let Answer::At(at) = yield Ask::Accept(|op| pure(op) && matches!(op, JitResidual::Residual(Residual::ExecWindow(_)))) else { return };
+            yield Ask::Rewrite(Rewrite::Hoist(at));
+        },
+    )
+}
+
 /// A pure residual whose one output's e-class is never used is removed.
 pub fn dead_defs() -> Box<dyn Pass> {
     Box::new(
@@ -410,6 +478,9 @@ mod tests {
     });
     windowed!(writes Store, [], [], |owner, state, base| (a) {
         core::hint::black_box(a);
+    });
+    windowed!(Add2, [], [], |owner, state, base| (a, b, out d) {
+        *d = LBoxed::from_bits(a.bits() ^ b.bits());
     });
 
     fn exec(w: impl Window + 'static) -> Residual {
@@ -521,6 +592,71 @@ mod tests {
         ssa.verify();
         assert!(ssa.insts.iter().any(|inst| inst.op.to_string().contains("BitBinaryK")));
         assert!(ssa.insts.iter().any(|inst| inst.op.to_string().contains("LoadK")));
+    }
+
+    /// The instructions of a node, by what they do.
+    fn ops_of(ssa: &Ssa, node: NodeId) -> Vec<String> {
+        ssa.nodes[node].insts.iter().map(|&i| ssa.insts[i].op.to_string()).collect()
+    }
+
+    fn residual_at(ssa: &Ssa, name: &str) -> InstId {
+        ssa.nodes.iter().filter(|n| matches!(n.kind, NodeKind::Ebb(_))).flat_map(|n| n.insts.iter().copied()).find(|&i| ssa.insts[i].op.to_string().contains(name)).unwrap()
+    }
+
+    #[test]
+    fn invariant_op_leaves_its_loop() {
+        // A loop entered only from outside the region: its virtual entry is its one way in.
+        let body = [exec(Konst::new(&[3])), exec(Bump::new(&[2])), guard(2), thunk(), Residual::Jump(BlockId(0))];
+        let built = Ssa::build(&[block(0, &body)]);
+        let konst = residual_at(&built, "Konst");
+        let bump = residual_at(&built, "Bump");
+        let ssa = fixpoint(built, &[licm], |ssa| ssa.verify());
+        ssa.verify();
+        assert!(matches!(ssa.insts[konst].op, JitResidual::Identity));
+        assert!(matches!(&ssa.insts[bump].op, JitResidual::Residual(_)), "bumped every time round, it stays");
+        let entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(0))).unwrap();
+        assert_eq!(ops_of(&ssa, entry).iter().filter(|op| op.contains("Konst")).count(), 1);
+        // The loop's own way round stores the merged value again.
+        let merged = ssa.insts[konst].uses[0];
+        assert!(ssa.insts[ssa.values[merged.0 as usize].0].op.is_phi());
+        assert_eq!(ssa.class(ssa.insts[konst].defs[0].1), ssa.class(merged));
+    }
+
+    #[test]
+    fn invariant_chain_leaves_one_a_round() {
+        let body = [exec(Konst::new(&[3])), exec(Add2::new(&[3, 3, 4])), exec(Bump::new(&[2])), guard(2), thunk(), Residual::Jump(BlockId(0))];
+        let built = Ssa::build(&[block(0, &body)]);
+        let (konst, add) = (residual_at(&built, "Konst"), residual_at(&built, "Add2"));
+        // One walk hoists the constant only: the op using it is invariant once it is gone.
+        let first = run(&built, vec![licm()]);
+        assert_eq!(first.hoists, vec![konst]);
+        let ssa = fixpoint(built, &[licm], |ssa| ssa.verify());
+        assert!(matches!(ssa.insts[konst].op, JitResidual::Identity));
+        assert!(matches!(ssa.insts[add].op, JitResidual::Identity));
+        let entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(0))).unwrap();
+        let ops = ops_of(&ssa, entry);
+        let (k, a) = (ops.iter().position(|op| op.contains("Konst")).unwrap(), ops.iter().position(|op| op.contains("Add2")).unwrap());
+        assert!(k < a, "the copies in the order they compute: {ops:?}");
+    }
+
+    #[test]
+    fn entry_from_a_branching_block_gets_a_block_on_its_edge() {
+        let entry = [Residual::Branch { hot: BlockId(1), cold: BlockId(2) }];
+        let body = [exec(Konst::new(&[3])), exec(Bump::new(&[2])), guard(2), thunk(), Residual::Jump(BlockId(1))];
+        let other = [thunk()];
+        let ssa = fixpoint(Ssa::build(&[block(0, &entry), block(1, &body), block(2, &other)]), &[licm], |ssa| ssa.verify());
+        ssa.verify();
+        let edge = ssa.nodes.iter().position(|n| matches!(n.kind, NodeKind::Edge { .. })).expect("a block on the branch's edge into the loop");
+        assert!(ops_of(&ssa, edge).iter().any(|op| op.contains("Konst")));
+        // The loop's virtual entry has its own copy.
+        let virtual_entry = ssa.nodes.iter().position(|n| n.kind == NodeKind::Entry(BlockId(1))).unwrap();
+        assert!(ops_of(&ssa, virtual_entry).iter().any(|op| op.contains("Konst")));
+        // The branch's label stays on its edge.
+        let branch = ssa.nodes.iter().position(|n| matches!(n.kind, NodeKind::Ebb(ebb) if ebb.block == BlockId(0))).unwrap();
+        let NodeKind::Edge { from, .. } = ssa.nodes[edge].kind else { unreachable!() };
+        assert_eq!(from, branch);
+        let to_edge = ssa.nodes[branch].succs.iter().position(|&succ| succ == edge).unwrap();
+        assert_eq!(ssa.nodes[branch].labels[to_edge], "hot");
     }
 
     #[test]
