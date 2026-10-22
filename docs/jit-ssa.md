@@ -32,6 +32,7 @@ Reference: Filip Pizlo's notes on SSA in Phi/Upsilon ("Pizlo") form,
   holds there. A virtual entry's Upsilons need a value to store, and this is it.
 - R2.3 Each instruction lists the values it uses and the values it defines, with the variable each
   definition is of. These lists are the SSA. The residual itself is not rewritten.
+- R2.4 An `Exit(block)` pseudo-instruction is a bailout along an edge leaving the region (R8.4).
 
 ## R3. Variables
 
@@ -118,8 +119,11 @@ Reference: Filip Pizlo's notes on SSA in Phi/Upsilon ("Pizlo") form,
 - R8.1 A bailout uses every stack variable and state, so the interpreter it resumes in sees a
   coherent stack and state.
 - R8.2 Bailouts are: thunks, trips, cold edges, edges to another region's exposed blocks, patchable
-  jumps (a trip can unlink them into exits), returns, and tail calls. A jump with some targets
-  outside the region counts as one bailout.
+  jumps (a trip can unlink them into exits), returns, and tail calls.
+- R8.4 Every bailout is in the graph, never elided, since code motion must respect each one. An
+  edge from a jump, select or branch that leaves the region goes to an exit node of its own. The
+  node holds one `Exit` instruction, which uses every variable, and the edge keeps its label. The
+  jump itself uses only what it reads.
 - R8.3 A guard is not itself a bailout. Its side exit is the residual after it, which is.
 
 ## R9. Construction

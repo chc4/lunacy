@@ -71,6 +71,8 @@ pub enum JitResidual {
     Upsilon { phi: Value },
     /// Nothing: an instruction a `Rewriter` removes becomes one, and a rebuild drops it.
     Nop,
+    /// A bailout along an edge leaving the region, to the block: it uses every variable.
+    Exit(BlockId),
 }
 
 impl JitResidual {
@@ -105,6 +107,7 @@ impl std::fmt::Display for JitResidual {
             JitResidual::Phi(var) => write!(f, "phi {var}"),
             JitResidual::Upsilon { phi } => write!(f, "upsilon ^{phi}"),
             JitResidual::Nop => write!(f, "nop"),
+            JitResidual::Exit(block) => write!(f, "exit({})", block.0),
         }
     }
 }
@@ -132,6 +135,8 @@ pub enum NodeKind {
     /// The virtual entry of an exposed block.
     Entry(BlockId),
     Ebb(Ebb),
+    /// An edge leaving the region, to the block: a bailout.
+    Exit(BlockId),
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +144,8 @@ pub struct Node {
     pub kind: NodeKind,
     pub insts: Vec<InstId>,
     pub succs: Vec<NodeId>,
+    /// Each successor's edge's label, as the `graph` feature labels edges: empty for none.
+    pub labels: Vec<String>,
     pub preds: Vec<NodeId>,
 }
 
@@ -215,6 +222,16 @@ fn ends_segment(res: &Residual) -> bool {
         )
 }
 
+/// The blocks a jump, select or branch goes to, each with its edge's label as the `graph`
+/// feature labels it: a select's target's name, a branch's `hot` or `cold`, none for a jump.
+fn labelled_targets(res: &Residual) -> SmallVec<[(BlockId, Option<&'static str>); 2]> {
+    match res {
+        Residual::Select(targets) => targets.iter().map(|&(name, target)| (target, Some(name))).collect(),
+        Residual::Branch { hot, cold } => smallvec::smallvec![(*hot, Some("hot")), (*cold, Some("cold"))],
+        res => jump_targets(res).into_iter().map(|target| (target, None)).collect(),
+    }
+}
+
 /// What a residual does to the region's variables.
 #[derive(Default)]
 struct Touch {
@@ -242,9 +259,14 @@ impl Touch {
     }
 }
 
-/// What `res`, at frame offset `at`, does to the region's variables. `leaves` says whether a
-/// jump to a block leaves the region.
-fn touch(res: &Residual, at: usize, leaves: impl Fn(BlockId) -> bool) -> Touch {
+/// Whether a residual leaves the region itself: a thunk, a trip, a return, a tail call, or a
+/// patchable jump, which a trip can unlink into an exit (Note [Watched tables]).
+fn bails_out(res: &Residual) -> bool {
+    matches!(res, Residual::Thunk(_) | Residual::Tripped(_) | Residual::Ret(..) | Residual::TailCall { .. } | Residual::PatchableJump(_))
+}
+
+/// What `res`, at frame offset `at`, does to the region's variables.
+fn touch(res: &Residual, at: usize) -> Touch {
     let mut touch = Touch::default();
     match res {
         Residual::ExecWindow(w) | Residual::GuardDynamic(w) => {
@@ -280,12 +302,9 @@ fn touch(res: &Residual, at: usize, leaves: impl Fn(BlockId) -> bool) -> Touch {
         // The base moved, or the caller's frame back.
         Residual::Enter(_) | Residual::Leave(_) => touch.state = Some(Access::Update),
         res if keeps_frame(res) => touch.state = Some(Access::Update),
-        Residual::Jump(_) | Residual::Select(_) | Residual::Branch { .. } => {
-            touch.bailout = jump_targets(res).into_iter().any(|target| leaves(target));
-        }
-        // A trip can unlink it into an exit. See Note [Watched tables].
-        Residual::PatchableJump(_) => touch.bailout = true,
-        Residual::Thunk(_) | Residual::Tripped(_) | Residual::Ret(..) | Residual::TailCall { .. } => touch.bailout = true,
+        // Each edge leaving the region is a bailout of its own, an exit node.
+        Residual::Jump(_) | Residual::Select(_) | Residual::Branch { .. } => {}
+        res if bails_out(res) => touch.bailout = true,
         _ => touch.opaque = true,
     }
     touch
@@ -322,7 +341,6 @@ impl Ssa {
     /// leaves the region.
     pub fn build(blocks: &[RegionBlock]) -> Ssa {
         let index: HashMap<BlockId, usize, FxBuildHasher> = blocks.iter().enumerate().map(|(b, block)| (block.id, b)).collect();
-        let leaves = |target: BlockId| !index.contains_key(&target);
 
         // The exposed blocks: the entry and the targets of retreating edges. See Note [Region root].
         let region = Region::new(
@@ -346,9 +364,9 @@ impl Ssa {
         }
 
         // Each block's segments and their frame offsets.
-        let mut nodes = vec![Node { kind: NodeKind::Start, insts: Vec::new(), succs: Vec::new(), preds: Vec::new() }];
+        let mut nodes = vec![Node { kind: NodeKind::Start, insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() }];
         let entries: Vec<NodeId> = exposed.iter().map(|&b| {
-            nodes.push(Node { kind: NodeKind::Entry(blocks[b].id), insts: Vec::new(), succs: Vec::new(), preds: Vec::new() });
+            nodes.push(Node { kind: NodeKind::Entry(blocks[b].id), insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() });
             nodes.len() - 1
         }).collect();
         let mut segment_at: Vec<BTreeMap<usize, NodeId>> = vec![BTreeMap::new(); blocks.len()];
@@ -369,23 +387,23 @@ impl Ssa {
             for (i, &start) in starts.iter().enumerate() {
                 let end = starts.get(i + 1).copied().unwrap_or(residuals.len());
                 segment_at[b].insert(start, nodes.len());
-                nodes.push(Node { kind: NodeKind::Ebb(Ebb { block: block.id, start, end }), insts: Vec::new(), succs: Vec::new(), preds: Vec::new() });
+                nodes.push(Node { kind: NodeKind::Ebb(Ebb { block: block.id, start, end }), insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() });
             }
             let mut offset = block.offset;
             touches.push(residuals.iter().map(|res| {
                 let at = offset;
                 offset = offset_past(res, offset);
-                touch(res, at, leaves)
+                touch(res, at)
             }).collect());
         }
 
         // The edges.
-        let mut edges = Vec::new();
+        let mut edges: Vec<(NodeId, NodeId, Option<&'static str>)> = Vec::new();
         for &entry in &entries {
-            edges.push((START, entry));
+            edges.push((START, entry, None));
         }
         for (&b, &entry) in exposed.iter().zip(&entries) {
-            edges.push((entry, segment_at[b][&0]));
+            edges.push((entry, segment_at[b][&0], None));
         }
         for (b, block) in blocks.iter().enumerate() {
             for (&start, &node) in &segment_at[b] {
@@ -395,22 +413,40 @@ impl Ssa {
                 let at = |off: usize| segment_at[b].get(&off).copied();
                 if is_guard(last) {
                     // Failing to the residual after it, passing to the one after that.
-                    edges.extend([at(end), at(end + 1)].into_iter().flatten().map(|to| (node, to)));
+                    edges.extend([(at(end), "fail"), (at(end + 1), "pass")].into_iter().filter_map(|(to, label)| Some((node, to?, Some(label)))));
                 } else if ends_segment(last) {
-                    for target in jump_targets(last) {
-                        if let Some(&t) = index.get(&target) {
-                            edges.push((node, segment_at[t][&0]));
-                        }
+                    for (target, label) in labelled_targets(last) {
+                        let to = match index.get(&target) {
+                            Some(&t) => segment_at[t][&0],
+                            None => {
+                                nodes.push(Node { kind: NodeKind::Exit(target), insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() });
+                                nodes.len() - 1
+                            }
+                        };
+                        edges.push((node, to, label));
                     }
                 } else if let Some(to) = at(end) {
-                    edges.push((node, to));
+                    edges.push((node, to, None));
                 }
             }
         }
-        for (from, to) in edges {
-            if !nodes[from].succs.contains(&to) {
-                nodes[from].succs.push(to);
-                nodes[to].preds.push(from);
+        for (from, to, label) in edges {
+            match nodes[from].succs.iter().position(|&succ| succ == to) {
+                // A select's targets with one block: one edge, its names joined.
+                Some(i) => {
+                    if let Some(label) = label {
+                        let labels = &mut nodes[from].labels[i];
+                        if !labels.is_empty() {
+                            labels.push('/');
+                        }
+                        labels.push_str(label);
+                    }
+                }
+                None => {
+                    nodes[from].succs.push(to);
+                    nodes[from].labels.push(label.unwrap_or_default().to_string());
+                    nodes[to].preds.push(from);
+                }
             }
         }
 
@@ -523,6 +559,11 @@ impl Ssa {
                     current[var].push(ssa.insts[inst].defs[0].1);
                     defined.push(var);
                 }
+            }
+            if let NodeKind::Exit(target) = ssa.nodes[node].kind {
+                let uses = current.iter().map(|values| *values.last().expect("a value for every variable")).collect();
+                let inst = ssa.inst(JitResidual::Exit(target), uses, &[]);
+                ssa.nodes[node].insts.push(inst);
             }
             // Where the Upsilons go: before a residual ending the segment.
             let mut upsilons_at = ssa.nodes[node].insts.len();
@@ -782,9 +823,13 @@ impl Ssa {
             let (kind, block, start, end) = match n.kind {
                 NodeKind::Start => ("start", 0, 0, 0),
                 NodeKind::Entry(block) => ("entry", block.0, 0, 0),
+                NodeKind::Exit(block) => ("exit", block.0, 0, 0),
                 NodeKind::Ebb(Ebb { block, start, end }) => ("ebb", block.0, start, end),
             };
             let succs = list(&mut n.succs.iter().map(|succ| succ.to_string()));
+            let labels = list(&mut n.labels.iter().map(|label| if label.is_empty() { "-".to_string() } else { label.clone() }));
+            let bailout = matches!(n.kind, NodeKind::Exit(_))
+                || n.insts.iter().any(|&inst| matches!(&self.insts[inst].op, JitResidual::Residual(res) if bails_out(res)));
             instant("ssa", "node", &[
                 ("graph", graph.into()),
                 ("node", node.into()),
@@ -794,6 +839,8 @@ impl Ssa {
                 ("end", end.into()),
                 ("idom", self.idom[node].into()),
                 ("succs", succs.as_str().into()),
+                ("labels", labels.as_str().into()),
+                ("bailout", (bailout as u64).into()),
             ]);
             for (index, &inst) in n.insts.iter().enumerate() {
                 let inst = &self.insts[inst];
@@ -895,9 +942,11 @@ impl std::fmt::Display for Ssa {
             match n.kind {
                 NodeKind::Start => write!(f, "n{node} start")?,
                 NodeKind::Entry(block) => write!(f, "n{node} entry of block {}", block.0)?,
+                NodeKind::Exit(block) => write!(f, "n{node} exit to block {}", block.0)?,
                 NodeKind::Ebb(Ebb { block, start, end }) => write!(f, "n{node} block {} [{start}..{end})", block.0)?,
             }
-            writeln!(f, " idom n{} <- [{}] -> [{}]", self.idom[node], list(&n.preds), list(&n.succs))?;
+            let succs = n.succs.iter().zip(&n.labels).map(|(succ, label)| if label.is_empty() { format!("n{succ}") } else { format!("n{succ}:{label}") });
+            writeln!(f, " idom n{} <- [{}] -> [{}]", self.idom[node], list(&n.preds), succs.collect::<Vec<_>>().join(" "))?;
             for &inst in &n.insts {
                 let inst = &self.insts[inst];
                 let defs = inst.defs.iter().map(|(var, value)| format!("{value}:{var}")).collect::<Vec<_>>().join(" ");
@@ -1045,9 +1094,16 @@ mod tests {
         assert_eq!(blocks.iter().map(|b| b.id).collect::<Vec<_>>(), vec![BlockId(0), BlockId(1)]);
         let ssa = Ssa::build(&blocks);
         ssa.verify();
-        // The jump into the other region's exposed block is a bailout.
-        let jump = residual(&ssa, segment(&ssa, 1, 0), 1);
-        assert_eq!(jump.uses.len(), ssa.vars.len());
+        // The jump into the other region's exposed block is a bailout: an exit node using every
+        // variable, after the jump.
+        let node = segment(&ssa, 1, 0);
+        assert!(residual(&ssa, node, 1).uses.is_empty());
+        let exit = ssa.nodes.iter().position(|n| n.kind == NodeKind::Exit(BlockId(2))).unwrap();
+        assert_eq!(ssa.nodes[node].succs, vec![exit]);
+        let exit = &ssa.insts[ssa.nodes[exit].insts[0]];
+        assert!(matches!(exit.op, JitResidual::Exit(BlockId(2))));
+        assert_eq!(exit.uses.len(), ssa.vars.len());
+        assert_eq!(used(&ssa, exit, Var::Slot(1)), defined(residual(&ssa, node, 0), Var::Slot(1)));
         assert_eq!(reach(true, false, false), Reach::Inside);
         assert_eq!(reach(false, false, false), Reach::Leaves);
     }

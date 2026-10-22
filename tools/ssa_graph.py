@@ -42,8 +42,9 @@ def load(tp, graph):
     nodes = {}
     for row in tp.query(f"SELECT * FROM ssa_node WHERE graph = {graph} ORDER BY node"):
         succs = [int(s) for s in (row.succs or '').split()]
+        labels = ['' if label == '-' else label for label in (row.labels or '').split()]
         nodes[row.node] = {'kind': row.kind, 'block': row.block, 'start': row.start, 'end': row.end,
-                           'idom': row.idom, 'succs': succs, 'insts': []}
+                           'idom': row.idom, 'succs': succs, 'labels': labels, 'bailout': bool(row.bailout), 'insts': []}
     for row in tp.query(f"SELECT * FROM ssa_inst WHERE graph = {graph} ORDER BY node, position"):
         nodes[row.node]['insts'].append({'defs': row.defs or '', 'op': row.op or '', 'uses': row.uses or ''})
     return nodes
@@ -62,6 +63,8 @@ def header(node, n):
         return f"n{node} start"
     if n['kind'] == 'entry':
         return f"n{node} entry of block {n['block']}"
+    if n['kind'] == 'exit':
+        return f"n{node} exit to block {n['block']}"
     return f"n{node} block {n['block']} [{n['start']}..{n['end']})"
 
 
@@ -75,7 +78,7 @@ def dump(nodes):
     lines = []
     for node, n in nodes.items():
         p = ' '.join(f"n{x}" for x in into[node])
-        s = ' '.join(f"n{x}" for x in n['succs'])
+        s = ' '.join(f"n{x}:{label}" if label else f"n{x}" for x, label in zip(n['succs'], n['labels']))
         lines.append(f"{header(node, n)} idom n{n['idom']} <- [{p}] -> [{s}]")
         for inst in n['insts']:
             eq = ' = ' if inst['defs'] else ''
@@ -138,10 +141,14 @@ def dot(nodes, before):
         else:
             new_ops = collections.Counter()
         border = ' color="#c8a400" penwidth=2' if before is not None and had is None else ''
+        if n['bailout']:
+            border = ' color="#cf222e" penwidth=2'
         lines.append(f'  n{node} [label={label(node, n, new_ops)}{border}];')
-        for succ in n['succs']:
-            style = ' style=dashed' if n['kind'] in ('start', 'entry') else ''
-            lines.append(f'  n{node} -> n{succ} [{style.strip()}];')
+        for succ, edge in zip(n['succs'], n['labels']):
+            attrs = ['style=dashed'] if n['kind'] in ('start', 'entry') else []
+            if edge:
+                attrs.append(f'label="{edge}" fontname="monospace" fontsize=9')
+            lines.append(f'  n{node} -> n{succ} [{" ".join(attrs)}];')
     lines.append('}')
     return '\n'.join(lines)
 
