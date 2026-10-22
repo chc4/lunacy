@@ -19,7 +19,7 @@ use std::pin::Pin;
 
 use crate::jit::is_guard;
 use crate::specialize::Residual;
-use crate::ssa::{Cycle, InstId, JitResidual, NodeId, Place, Rewriter, Ssa, Stage, Value, Var};
+use crate::ssa::{Cycle, Edge, InstId, JitResidual, NodeId, Place, Rewriter, Ssa, Stage, Value, Var};
 use crate::window::{Memory, Operand};
 
 /// What a pass asks the pass manager.
@@ -38,8 +38,14 @@ pub enum Ask {
     EdgeValue { from: NodeId, phi: Value },
     /// A node's predecessors: `Nodes`.
     Preds(NodeId),
+    /// A node's successors, each with its edge's label: `Succs`.
+    Succs(NodeId),
+    /// A node's instructions, in order: `Insts`.
+    Insts(NodeId),
     /// The cycle a node is in: `Cycle`.
     Cycle(NodeId),
+    /// Whether the first node dominates the second: `Dominates`.
+    Dominates(NodeId, NodeId),
     /// The next use of a value past where the walk is: `At`, or `Done` once there can be none.
     Uses(Value),
     /// The instructions, for this pass to rewrite: `Ok`, or `Taken` if another pass claimed one.
@@ -52,8 +58,9 @@ pub enum Ask {
 /// A rewrite, as the `Rewriter` makes it.
 #[derive(Clone)]
 pub enum Rewrite {
-    /// `op` using `uses`, at frame offset `offset`, at `place`, defining a value of each of `defs`.
-    Insert { place: Place, op: JitResidual, uses: Vec<Value>, defs: Vec<Var>, offset: usize },
+    /// `op` using `uses`, at frame offset `offset`, at `place`, defining a value of each of `defs`,
+    /// which replace `replaces`, one for each if any, in the uses they dominate.
+    Insert { place: Place, op: JitResidual, uses: Vec<Value>, defs: Vec<Var>, replaces: Vec<Value>, offset: usize },
     /// The instruction, `op` using `uses`, defining what it did.
     Replace { at: InstId, op: JitResidual, uses: Vec<Value> },
     /// The instruction's one definition is the value, which dominates its uses.
@@ -72,7 +79,10 @@ pub enum Answer {
     Value(Value),
     Values(Vec<Value>),
     Nodes(Vec<NodeId>),
+    Succs(Vec<Edge>),
+    Insts(Vec<InstId>),
     Cycle(Option<Cycle>),
+    Dominates(bool),
     Done,
     Ok,
     Taken,
@@ -277,6 +287,9 @@ impl<'a> Manager<'a> {
                 Ask::Upsilons(phi) => Answer::Upsilons(self.upsilons.get(phi.0 as usize).to_vec()),
                 Ask::EdgeValue { from, phi } => Answer::Value(ssa.edge_value(from, phi)),
                 Ask::Preds(node) => Answer::Nodes(ssa.preds(node).to_vec()),
+                Ask::Succs(node) => Answer::Succs(ssa.succs(node).to_vec()),
+                Ask::Dominates(a, b) => Answer::Dominates(ssa.dominates(a, b)),
+                Ask::Insts(node) => Answer::Insts(ssa.insts_of(node).collect()),
                 Ask::Cycle(node) => Answer::Cycle(self.cycles.get_or_init(|| ssa.cycles()).iter().find(|cycle| cycle.contains(node)).cloned()),
                 Ask::Uses(value) => {
                     if self.now >= self.complete[value.0 as usize] {
@@ -314,8 +327,8 @@ impl<'a> Manager<'a> {
     fn rewrite(&mut self, id: u32, rewrite: Rewrite) -> Answer {
         let ssa = self.ssa;
         let at = match &rewrite {
-            Rewrite::Insert { place, op, uses, defs, offset } => {
-                return Answer::Values(self.rewriter.insert(ssa, *place, op.clone(), uses.clone(), defs, *offset));
+            Rewrite::Insert { place, op, uses, defs, replaces, offset } => {
+                return Answer::Values(self.rewriter.insert(ssa, *place, op.clone(), uses.clone(), defs, replaces, *offset));
             }
             Rewrite::Replace { at, .. } | Rewrite::Identity { at, .. } | Rewrite::Remove(at) => *at,
         };
@@ -461,7 +474,7 @@ pub fn licm() -> Box<dyn Pass> {
                 phis.push(true);
             }
             let Answer::Ok = yield Ask::Claim(vec![at]) else { return };
-            let Answer::Values(merged) = yield Ask::Rewrite(Rewrite::Insert { place: Place::Start(header), op: JitResidual::Phi(var), uses: Vec::new(), defs: vec![var], offset: 0 }) else { return };
+            let Answer::Values(merged) = yield Ask::Rewrite(Rewrite::Insert { place: Place::Start(header), op: JitResidual::Phi(var), uses: Vec::new(), defs: vec![var], replaces: Vec::new(), offset: 0 }) else { return };
             let phi = merged[0];
             for (pred, _) in cycle.entries.clone() {
                 let mut uses = view.uses.clone();
@@ -472,15 +485,60 @@ pub fn licm() -> Box<dyn Pass> {
                     }
                 }
                 let place = Place::Edge(pred, header);
-                let Answer::Values(copy) = yield Ask::Rewrite(Rewrite::Insert { place, op: view.op.clone(), uses, defs: vec![var], offset: view.offset }) else { return };
-                yield Ask::Rewrite(Rewrite::Insert { place, op: JitResidual::Upsilon { phi }, uses: copy, defs: Vec::new(), offset: 0 });
+                let Answer::Values(copy) = yield Ask::Rewrite(Rewrite::Insert { place, op: view.op.clone(), uses, defs: vec![var], replaces: Vec::new(), offset: view.offset }) else { return };
+                yield Ask::Rewrite(Rewrite::Insert { place, op: JitResidual::Upsilon { phi }, uses: copy, defs: Vec::new(), replaces: Vec::new(), offset: 0 });
             }
             let Answer::Nodes(preds) = yield Ask::Preds(header) else { return };
             let back: Vec<NodeId> = preds.into_iter().filter(|&pred| cycle.contains(pred)).collect();
             for pred in back {
-                yield Ask::Rewrite(Rewrite::Insert { place: Place::Edge(pred, header), op: JitResidual::Upsilon { phi }, uses: vec![phi], defs: Vec::new(), offset: 0 });
+                yield Ask::Rewrite(Rewrite::Insert { place: Place::Edge(pred, header), op: JitResidual::Upsilon { phi }, uses: vec![phi], defs: Vec::new(), replaces: Vec::new(), offset: 0 });
             }
             yield Ask::Rewrite(Rewrite::Identity { at, value: phi });
+        },
+    )
+}
+
+/// A store sinks to its readers: a copy before each use of its memory that no other copy
+/// dominates, each replacing its memory where it dominates, if one of them is past its node. A
+/// copy before an exit is the exit's snapshot; on the other paths the store is only where
+/// something reads it, and gone where the slot is stored again first.
+pub fn sink_stores() -> Box<dyn Pass> {
+    Box::new(
+        #[coroutine]
+        |_: Answer| {
+            let Answer::At(store) = yield Ask::Accept(|op| matches!(op, JitResidual::Store(_))) else { return };
+            let Answer::Inst(view) = yield Ask::Inst(store) else { return };
+            let [(var, memory)] = view.defs[..] else { return };
+            // Its uses arrive in dominator-tree preorder, so a copy dominating one is before it.
+            let (mut copies, mut moves): (Vec<(InstId, NodeId)>, bool) = (Vec::new(), false);
+            while let Answer::At(used) = yield Ask::Uses(memory) {
+                let Answer::Inst(reader) = yield Ask::Inst(used) else { return };
+                let mut covered = false;
+                for k in 0..copies.len() {
+                    let node = copies[k].1;
+                    covered = node == reader.node || {
+                        let Answer::Dominates(dominates) = yield Ask::Dominates(node, reader.node) else { return };
+                        dominates
+                    };
+                    if covered {
+                        break;
+                    }
+                }
+                if !covered {
+                    // Only a copy past its node takes it off a path; one in its node is where it is.
+                    moves |= reader.node != view.node;
+                    copies.push((used, reader.node));
+                }
+            }
+            if !moves {
+                return;
+            }
+            let Answer::Ok = yield Ask::Claim(vec![store]) else { return };
+            for (at, _) in copies {
+                let place = Place::Before(at);
+                yield Ask::Rewrite(Rewrite::Insert { place, op: view.op.clone(), uses: view.uses.clone(), defs: vec![var], replaces: vec![memory], offset: view.offset });
+            }
+            yield Ask::Rewrite(Rewrite::Remove(store));
         },
     )
 }
@@ -751,6 +809,78 @@ mod tests {
         let ssa = fixpoint(build(&[block(0, &entry), block(1, &body), block(2, &other)]), &[forward_loads, licm], |ssa| ssa.verify());
         ssa.verify();
         assert_eq!(count_in(&ssa, 1, "Add2"), 0);
+    }
+
+    /// The node of `block`'s segment starting at residual `start`.
+    fn segment(ssa: &Ssa, block: usize, start: usize) -> NodeId {
+        ssa.nodes.iter().position(|n| matches!(n.kind, NodeKind::Ebb(ebb) if ebb.block == BlockId(block) && ebb.start == start)).unwrap()
+    }
+
+    #[test]
+    fn store_stored_again_sinks_into_the_exit_only() {
+        // Slot 1 is stored, then the guard, then stored again: only the side exit observes the
+        // first store.
+        let residuals = [exec(Copy::new(&[0, 1])), guard(0), thunk(), exec(Copy::new(&[2, 1])), thunk()];
+        let ssa = fixpoint(build(&[block(0, &residuals)]), &[sink_stores], |ssa| ssa.verify());
+        ssa.verify();
+        let stores = |node: NodeId| ops_of(&ssa, node).iter().filter(|op| *op == "store s1").count();
+        let (guarded, exit, after) = (segment(&ssa, 0, 0), segment(&ssa, 0, 2), segment(&ssa, 0, 3));
+        assert_eq!((stores(guarded), stores(exit), stores(after)), (0, 1, 1));
+        // The exit's store is its snapshot, before it.
+        let exit_ops = ops_of(&ssa, exit);
+        assert!(exit_ops.iter().position(|op| op == "store s1") < exit_ops.iter().position(|op| op == "thunk"));
+    }
+
+    #[test]
+    fn store_sinks_through_a_jump_to_the_guard_after() {
+        let entry = [exec(Copy::new(&[0, 1])), Residual::Jump(BlockId(1))];
+        let next = [guard(0), thunk(), exec(Copy::new(&[2, 1])), thunk()];
+        let ssa = fixpoint(build(&[block(0, &entry), block(1, &next)]), &[sink_stores], |ssa| ssa.verify());
+        ssa.verify();
+        assert!(!ops_of(&ssa, segment(&ssa, 0, 0)).contains(&"store s1".to_string()));
+        assert!(ops_of(&ssa, segment(&ssa, 1, 1)).contains(&"store s1".to_string()));
+    }
+
+    #[test]
+    fn store_sinks_onto_a_guards_fail_path_into_the_region() {
+        // The guard fails to block 1, compiled in the region: a path like any other, whose reader
+        // the store sinks to, as the hot path stores the slot again.
+        let residuals = [exec(Copy::new(&[0, 1])), guard(0), Residual::Jump(BlockId(1)), exec(Copy::new(&[2, 1])), thunk()];
+        let other = [exec(Store::new(&[1])), thunk()];
+        let ssa = fixpoint(build(&[block(0, &residuals), block(1, &other)]), &[sink_stores], |ssa| ssa.verify());
+        ssa.verify();
+        let stored = |node: NodeId| ops_of(&ssa, node).iter().filter(|op| *op == "store s1").count();
+        assert_eq!((stored(segment(&ssa, 0, 0)), stored(segment(&ssa, 0, 2)), stored(segment(&ssa, 1, 0))), (0, 0, 1));
+        let after = ops_of(&ssa, segment(&ssa, 1, 0));
+        assert!(after.iter().position(|op| op == "store s1") < after.iter().position(|op| op == "load s1"), "{after:?}");
+    }
+
+    #[test]
+    fn store_at_its_reader_stays() {
+        // Sunk to the load the hot path reads it by, the store stays there: the exits past the load
+        // are covered by its copy there, so sinking it again would only make the same copy.
+        let residuals = [exec(Copy::new(&[0, 1])), guard(0), thunk(), exec(Store::new(&[1])), guard(2), thunk(), thunk()];
+        let mut rounds = 0;
+        let ssa = fixpoint(build(&[block(0, &residuals)]), &[sink_stores], |ssa| {
+            ssa.verify();
+            rounds += 1;
+            assert!(rounds < 4, "sinking doesn't settle");
+        });
+        assert_eq!(rounds, 1);
+        let after = ops_of(&ssa, segment(&ssa, 0, 3));
+        assert!(after.iter().position(|op| op == "store s1").unwrap() + 1 == after.iter().position(|op| op == "load s1").unwrap(), "{after:?}");
+    }
+
+    #[test]
+    fn store_read_on_the_hot_path_sinks_to_its_reader() {
+        let residuals = [exec(Copy::new(&[0, 1])), guard(0), thunk(), exec(Konst::new(&[3])), exec(Store::new(&[1])), thunk()];
+        let ssa = fixpoint(build(&[block(0, &residuals)]), &[sink_stores], |ssa| ssa.verify());
+        ssa.verify();
+        let after = ops_of(&ssa, segment(&ssa, 0, 3));
+        let (store, load) = (after.iter().position(|op| op == "store s1").unwrap(), after.iter().position(|op| op == "load s1").unwrap());
+        assert_eq!(store + 1, load, "{after:?}");
+        assert!(after.iter().position(|op| op.contains("Konst")).unwrap() < store, "{after:?}");
+        assert!(!ops_of(&ssa, segment(&ssa, 0, 0)).contains(&"store s1".to_string()));
     }
 
     #[test]

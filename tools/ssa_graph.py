@@ -305,7 +305,7 @@ def main():
         last = {}
         for g in graphs(tp, pick):
             last[g.region] = (g.graph, g.line)
-        ssa = collections.defaultdict(lambda: [0, 0, 0, 0])
+        ssa = collections.defaultdict(lambda: [0, 0, 0, 0, 0])
         # What defines the memory each load reads, and what reads each store's memory.
         sources = collections.Counter()
         stored_for = collections.Counter()
@@ -313,6 +313,10 @@ def main():
             counts = ssa[line]
             counts[3] += 1
             rows = [(row.op or '', row.defs or '', row.uses or '') for row in tp.query(f"SELECT op, defs, uses FROM ssa_inst WHERE graph = {graph}")]
+            # A store in a node that leaves the region is a snapshot entry, off the hot path.
+            exits = {row.node for row in tp.query(f"SELECT node FROM ssa_node WHERE graph = {graph} AND bailout = 1")}
+            for row in tp.query(f"SELECT node FROM ssa_inst WHERE graph = {graph} AND op LIKE 'store %'"):
+                counts[4 if row.node in exits else 1] += 1
             defined_by = {d.split(':')[0]: op for op, defs, _ in rows for d in defs.split()}
             readers = collections.defaultdict(set)
             for op, _, uses in rows:
@@ -329,15 +333,13 @@ def main():
             for op, _, _ in rows:
                 if op.startswith('load '):
                     counts[0] += 1
-                elif op.startswith('store '):
-                    counts[1] += 1
                 elif op.startswith(('window(', 'emit(')):
                     counts[2] += 1
         # The window planner: each op's loads and stores, and the dirty values each flush and exit
         # stores. The moves of a jump's window into its target's aren't traced, nor the entry
         # stubs' loads.
         line_of = {r.trace: r.line for r in tp.query("SELECT trace, MIN(line) AS line FROM alloc_step GROUP BY trace")}
-        window = collections.defaultdict(lambda: [0, 0, 0, 0])
+        window = collections.defaultdict(lambda: [0, 0, 0, 0, 0])
         for trace in line_of:
             window[line_of[trace]][3] += 1
         for r in tp.query("SELECT trace, emits FROM alloc_op"):
@@ -346,19 +348,22 @@ def main():
             counts[0] += sum(1 for e in emits if re.search(r'<- \[\d+\]$', e))
             counts[1] += sum(1 for e in emits if e.startswith('['))
             counts[2] += 1
-        for view in ('alloc_flush', 'alloc_exit'):
+        for view, at in (('alloc_flush', 1), ('alloc_exit', 4)):
             for r in tp.query(f"SELECT trace, window FROM {view}"):
-                window[line_of[r.trace]][1] += (r.window or '').count('*')
-        print(f"{'line':>6}  {'ssa: regions':>12} {'loads':>7} {'stores':>7} {'ops':>6}   {'window: traces':>14} {'loads':>7} {'stores':>7} {'ops':>6}")
-        total = [[0] * 4, [0] * 4]
+                window[line_of[r.trace]][at] += (r.window or '').count('*')
+        # Stores on the hot path, and those an exit makes (its snapshot).
+        print(f"{'line':>6}  {'ssa: regions':>12} {'loads':>7} {'stores':>7} {'exit st':>7} {'ops':>6}   "
+              f"{'window: traces':>14} {'loads':>7} {'stores':>7} {'exit st':>7} {'ops':>6}")
+        row = lambda line, s, w: (f"{line:>6}  {s[3]:>12} {s[0]:>7} {s[1]:>7} {s[4]:>7} {s[2]:>6}   "
+                                  f"{w[3]:>14} {w[0]:>7} {w[1]:>7} {w[4]:>7} {w[2]:>6}")
+        total = [[0] * 5, [0] * 5]
         for line in sorted(set(ssa) | set(window)):
-            s, w = ssa.get(line, [0] * 4), window.get(line, [0] * 4)
-            for i in range(4):
+            s, w = ssa.get(line, [0] * 5), window.get(line, [0] * 5)
+            for i in range(5):
                 total[0][i] += s[i]
                 total[1][i] += w[i]
-            print(f"{line:>6}  {s[3]:>12} {s[0]:>7} {s[1]:>7} {s[2]:>6}   {w[3]:>14} {w[0]:>7} {w[1]:>7} {w[2]:>6}")
-        s, w = total
-        print(f"{'all':>6}  {s[3]:>12} {s[0]:>7} {s[1]:>7} {s[2]:>6}   {w[3]:>14} {w[0]:>7} {w[1]:>7} {w[2]:>6}")
+            print(row(line, s, w))
+        print(row('all', *total))
         print("the SSA's loads, by what defines the memory they read:")
         for source, n in sources.most_common():
             print(f"  {source:<16} {n:>7}")

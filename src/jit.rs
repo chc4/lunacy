@@ -2404,8 +2404,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         #[cfg(feature = "tracing")]
         ssa.trace(traced, "build", line);
         self.jctx.exposed.extend(ssa.exposed.iter().copied());
-        use crate::ssa_passes::{dead_defs, fixpoint, forward_loads, fusions, licm, trivial_phis};
-        fixpoint(ssa, &[trivial_phis, forward_loads, fusions, licm, dead_defs], |ssa| {
+        use crate::ssa_passes::{dead_defs, fixpoint, forward_loads, fusions, licm, sink_stores, trivial_phis};
+        fixpoint(ssa, &[trivial_phis, forward_loads, fusions, licm, sink_stores, dead_defs], |ssa| {
             #[cfg(debug_assertions)]
             ssa.verify();
             #[cfg(feature = "tracing")]

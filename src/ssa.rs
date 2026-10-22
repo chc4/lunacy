@@ -129,7 +129,17 @@ impl JitResidual {
         matches!(self, JitResidual::Residual(res) if ends_segment(res))
     }
 
-    fn is_guard(&self) -> bool {
+    /// Whether it leaves the region, observing every slot's memory: an exit, or a residual that
+    /// bails out (`bails_out`).
+    pub fn leaves(&self) -> bool {
+        match self {
+            JitResidual::Exit(_) => true,
+            JitResidual::Residual(res) => bails_out(res),
+            _ => false,
+        }
+    }
+
+    pub(crate) fn is_guard(&self) -> bool {
         matches!(self, JitResidual::Residual(res) if is_guard(res))
     }
 }
@@ -1206,7 +1216,7 @@ impl Emitter for Inserting<'_> {
     }
 
     fn emit(&mut self, op: JitResidual, uses: &[Value], defs: &[Var], offset: usize) -> Range<u32> {
-        let values = self.rewriter.insert(self.ssa, Place::Before(self.at), op, uses.to_vec(), defs, offset);
+        let values = self.rewriter.insert(self.ssa, Place::Before(self.at), op, uses.to_vec(), defs, &[], offset);
         values.first().map_or(0..0, |first| first.0..first.0 + values.len() as u32)
     }
 
@@ -1219,14 +1229,19 @@ impl Emitter for Inserting<'_> {
 
 impl Rewriter {
     /// Insert `op`, using `uses` and at frame offset `offset`, at `place`: its values, one of each
-    /// of `defs`, numbered past the graph's. Other insertions may use them.
-    pub fn insert(&mut self, ssa: &Ssa, place: Place, op: JitResidual, uses: Vec<Value>, defs: &[Var], offset: usize) -> Vec<Value> {
+    /// of `defs`, numbered past the graph's. Other insertions may use them. Each of `replaces`, one
+    /// for each of `defs` if any, is the value its definition replaces in the uses it dominates;
+    /// an insertion on an edge replaces none.
+    pub fn insert(&mut self, ssa: &Ssa, place: Place, op: JitResidual, uses: Vec<Value>, defs: &[Var], replaces: &[Value], offset: usize) -> Vec<Value> {
+        assert!(replaces.is_empty() || replaces.len() == defs.len(), "a replaced value for each definition, or none");
+        assert!(replaces.is_empty() || !matches!(place, Place::Edge(..)), "an insertion on an edge replacing a value");
         if self.base == 0 {
             self.base = ssa.values.len() as u32;
         }
         let fresh = self.base + self.fresh.len() as u32;
         self.fresh.extend(defs.iter().map(|&var| (var, op.is_phi())));
-        self.inserts.push((place, Inserted { op, uses, defs: defs.to_vec(), fresh, shadows: Vec::new(), offset }));
+        let shadows = replaces.iter().enumerate().map(|(k, &value)| (k as u32, value)).collect();
+        self.inserts.push((place, Inserted { op, uses, defs: defs.to_vec(), fresh, shadows, offset }));
         (fresh..fresh + defs.len() as u32).map(Value).collect()
     }
 
@@ -1427,7 +1442,7 @@ impl Ssa {
         let start = placed(|place| if let Place::Start(node) = place { Some(*node) } else { None }, n);
         let end = placed(|place| if let Place::End(node) = place { Some(*node) } else { None }, n);
         let edge = placed(|place| if let Place::Edge(from, _) = place { Some(*from) } else { None }, n);
-        self.check_guards(&actions, &before.0);
+        self.check_guards(rewriter, &actions, &before);
         let mut copy = Copy {
             old: self,
             rewriter,
@@ -1449,16 +1464,17 @@ impl Ssa {
         copy.finish()
     }
 
-    /// The guard rules a rebuild keeps: nothing before a guard's side exit, a guard removed or made
+    /// The guard rules a rebuild keeps: no residual before a guard's side exit, a guard removed or made
     /// another op only with its side exit, and nothing made a guard but by inserting it with its
     /// side exit. See docs/jit-ssa-rewriter.md.
-    fn check_guards(&self, actions: &[Option<&Action>], before_start: &[u32]) {
+    fn check_guards(&self, rewriter: &Rewriter, actions: &[Option<&Action>], before: &(Vec<u32>, Vec<usize>)) {
         let first_residual = |node: NodeId| self.insts_of(node).find(|&inst| matches!(self.insts[inst].op, JitResidual::Residual(_)));
         for node in 0..self.nodes.len() {
             let Some(guard) = self.insts_of(node).last().filter(|&inst| self.insts[inst].op.is_guard()) else { continue };
             let exit = self.succs(node).iter().find(|edge| edge.label == "fail").and_then(|edge| first_residual(edge.to));
             if let Some(exit) = exit {
-                assert!(before_start[exit] == before_start[exit + 1], "an insertion before a guard's side exit: {}", self.insts[exit].op);
+                let inserted = before.1[before.0[exit] as usize..before.0[exit + 1] as usize].iter().map(|&i| &rewriter.inserts[i].1.op);
+                assert!(!inserted.into_iter().any(|op| matches!(op, JitResidual::Residual(_))), "a residual inserted before a guard's side exit: {}", self.insts[exit].op);
             }
             let exit_removed = exit.is_some_and(|exit| matches!(actions[exit], Some(Action::Replace { op: JitResidual::Nop, .. })));
             if let Some(Action::Replace { op, .. }) = actions[guard]
@@ -1480,7 +1496,7 @@ impl Ssa {
 enum Item<'a> {
     Old(InstId),
     Replaced(InstId, &'a JitResidual, &'a [Value], bool),
-    Inserted(&'a Inserted),
+    Inserted(&'a Place, &'a Inserted),
 }
 
 /// A rebuild's walk: the old graph and its rewrites, the new graph, and what of the old it has
@@ -1500,8 +1516,9 @@ struct Copy<'a> {
     new_value: Vec<u32>,
     new_node: Vec<NodeId>,
     queue: VecDeque<NodeId>,
-    /// Each inserted definition: the old value it replaces, its own, and where it was inserted.
-    replaced: Vec<(Value, Value, InstId)>,
+    /// Each inserted definition replacing a value: the old value, its own, and where it is: the
+    /// old node, and the first of the node's old instructions it comes before.
+    replaced: Vec<(Value, Value, NodeId, InstId)>,
 }
 
 impl<'a> Copy<'a> {
@@ -1516,12 +1533,12 @@ impl<'a> Copy<'a> {
     fn use_at(&mut self, value: Value, at: Option<InstId>) -> Value {
         let old = self.old;
         let dominating = at.and_then(|at| {
-            self.replaced.iter().rev().find(|&&(of, _, place)| {
-                of == value && if old.node_of(place) == old.node_of(at) { place <= at } else { old.dominates(old.node_of(place), old.node_of(at)) }
+            self.replaced.iter().rev().find(|&&(of, _, node, first)| {
+                of == value && if node == old.node_of(at) { first <= at } else { old.dominates(node, old.node_of(at)) }
             })
         });
         match dominating {
-            Some(&(_, new, _)) => new,
+            Some(&(_, new, _, _)) => new,
             None => self.value(value),
         }
     }
@@ -1574,7 +1591,7 @@ impl<'a> Copy<'a> {
         match item {
             Item::Old(inst) => self.old.insts[inst].op.clone(),
             Item::Replaced(_, op, ..) => op.clone(),
-            Item::Inserted(inserted) => inserted.op.clone(),
+            Item::Inserted(_, inserted) => inserted.op.clone(),
         }
     }
 
@@ -1610,7 +1627,7 @@ impl<'a> Copy<'a> {
                 let new = self.graph.emit(op.clone(), uses, []);
                 self.graph.insts[new].offset = old.insts[inst].offset;
             }
-            Item::Inserted(inserted) => {
+            Item::Inserted(place, inserted) => {
                 // A Phi named already, by an Upsilon, has its value.
                 if let [_] = inserted.defs[..]
                     && self.new_value[inserted.fresh as usize] != u32::MAX
@@ -1626,8 +1643,15 @@ impl<'a> Copy<'a> {
                 for k in 0..inserted.defs.len() as u32 {
                     self.new_value[(inserted.fresh + k) as usize] = first + k;
                 }
+                // Where it is, for the uses it dominates: past its node's instructions if at its end.
+                let (node, from) = match *place {
+                    Place::Before(inst) => (old.node_of(inst), inst),
+                    Place::Start(node) => (node, old.insts_of(node).start),
+                    Place::End(node) => (node, usize::MAX),
+                    Place::Edge(..) => (0, 0),
+                };
                 for &(k, of) in &inserted.shadows {
-                    self.replaced.push((of, Value(first + k), at.expect("a lifted insertion before an instruction")));
+                    self.replaced.push((of, Value(first + k), node, from));
                 }
             }
         }
@@ -1641,18 +1665,18 @@ impl<'a> Copy<'a> {
         // inserted before, and whether its last is gone. An identity leaves nothing.
         let mut items: Vec<(Item<'a>, Option<InstId>)> = Vec::new();
         let mut last_removed = false;
-        for (_, inserted) in self.placed(self.start, node).filter(|(_, inserted)| inserted.op.is_phi()) {
-            items.push((Item::Inserted(inserted), None));
+        for (place, inserted) in self.placed(self.start, node).filter(|(_, inserted)| inserted.op.is_phi()) {
+            items.push((Item::Inserted(place, inserted), None));
         }
         let phis = old.insts_of(node).take_while(|&inst| old.insts[inst].op.is_phi()).count();
         for (k, inst) in old.insts_of(node).enumerate() {
             if k == phis {
-                for (_, inserted) in self.placed(self.start, node).filter(|(_, inserted)| !inserted.op.is_phi()) {
-                    items.push((Item::Inserted(inserted), Some(inst)));
+                for (place, inserted) in self.placed(self.start, node).filter(|(_, inserted)| !inserted.op.is_phi()) {
+                    items.push((Item::Inserted(place, inserted), Some(inst)));
                 }
             }
-            for (_, inserted) in self.placed(self.before, inst) {
-                items.push((Item::Inserted(inserted), Some(inst)));
+            for (place, inserted) in self.placed(self.before, inst) {
+                items.push((Item::Inserted(place, inserted), Some(inst)));
             }
             let item = match self.actions[inst] {
                 Some(Action::Replace { op: JitResidual::Nop, .. }) | Some(Action::Identity(_)) => {
@@ -1665,8 +1689,8 @@ impl<'a> Copy<'a> {
             items.push((item, Some(inst)));
         }
         if phis == old.insts_of(node).len() {
-            for (_, inserted) in self.placed(self.start, node).filter(|(_, inserted)| !inserted.op.is_phi()) {
-                items.push((Item::Inserted(inserted), None));
+            for (place, inserted) in self.placed(self.start, node).filter(|(_, inserted)| !inserted.op.is_phi()) {
+                items.push((Item::Inserted(place, inserted), None));
             }
         }
         // Past anything ending a node but a guard or its side exit, nothing runs.
@@ -1680,7 +1704,7 @@ impl<'a> Copy<'a> {
         // Where it goes on to: a rewritten jump where it says, a removed guard where it passed, else
         // where the node went.
         let rewritten_jump = match items.last() {
-            Some(&(item @ (Item::Replaced(..) | Item::Inserted(_)), at)) => match self.op(item) {
+            Some(&(item @ (Item::Replaced(..) | Item::Inserted(..)), at)) => match self.op(item) {
                 JitResidual::Residual(res) if ends_segment(&res) && !is_guard(&res) => Some((res, at)),
                 _ => None,
             },
@@ -1704,9 +1728,9 @@ impl<'a> Copy<'a> {
         // edge if it has one.
         let at_end = items.last().is_some_and(|&(item, _)| self.op(item).ends_segment()) as usize;
         let last_old = old.insts_of(node).last();
-        let mut tail: Vec<(Item<'a>, Option<InstId>)> = self.placed(self.end, node).map(|(_, inserted)| (Item::Inserted(inserted), last_old)).collect();
+        let mut tail: Vec<(Item<'a>, Option<InstId>)> = self.placed(self.end, node).map(|(place, inserted)| (Item::Inserted(place, inserted), last_old)).collect();
         if succs.len() == 1 {
-            tail.extend(self.placed(self.edge, node).map(|(_, inserted)| (Item::Inserted(inserted), last_old)));
+            tail.extend(self.placed(self.edge, node).map(|(place, inserted)| (Item::Inserted(place, inserted), last_old)));
         }
         let split = items.len() - at_end;
         items.splice(split..split, tail);
@@ -1796,9 +1820,9 @@ impl<'a> Copy<'a> {
             // Its edges, through a block on each edge with insertions of its own.
             for edge in &succs {
                 let to = self.reach(edge.to);
-                let on_edge: Vec<&'a Inserted> = match succs.len() {
+                let on_edge: Vec<&'a (Place, Inserted)> = match succs.len() {
                     1 => Vec::new(),
-                    _ => self.placed(self.edge, node).filter(|(place, _)| *place == Place::Edge(node, edge.to)).map(|(_, inserted)| inserted).collect(),
+                    _ => self.placed(self.edge, node).filter(|(place, _)| *place == Place::Edge(node, edge.to)).collect(),
                 };
                 if on_edge.is_empty() {
                     self.graph.edge(at, to, edge.label);
@@ -1808,8 +1832,8 @@ impl<'a> Copy<'a> {
                 self.graph.edge(at, block, edge.label);
                 self.graph.edge(block, to, "");
                 self.graph.begin(block);
-                for inserted in on_edge {
-                    self.emit(Item::Inserted(inserted), None);
+                for (place, inserted) in on_edge {
+                    self.emit(Item::Inserted(place, inserted), None);
                 }
                 self.graph.end();
             }
@@ -2469,7 +2493,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "an insertion before a guard's side exit")]
+    #[should_panic(expected = "a residual inserted before a guard's side exit")]
     fn insertion_before_a_side_exit_is_refused() {
         let residuals = guarded_block();
         let ssa = build(&[block(0, &residuals)]);
