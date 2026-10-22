@@ -9,10 +9,17 @@ Use Lists"). This document is the spec to check the code against, as docs/jit-ss
 
 - W1.1 A `Rewriter` accumulates rewrites against the instructions of one SSA graph, by
   instruction id. Nothing changes until a rebuild. Iterating the graph while rewriting it is safe.
-- W1.2 Insertion: a residual inserted before an instruction. Several insertions before the same
-  instruction keep the order they were made in. They all come before the instruction, and before
-  its replacement if it has one.
-- W1.3 Replacement: an instruction replaced in place by a residual, or by `Nop`.
+- W1.2 Insertion: an instruction inserted at a place: before an instruction, at a node's start (a
+  Phi among its Phis), at its end before the residual ending it, or on an edge. An edge's
+  insertions go at the end of its source if it is the source's only edge, else in a block on the
+  edge. Several insertions at one place keep the order they were made in, and come before the
+  instruction they are inserted before, and its replacement if it has one. An insertion's values
+  are numbered past the graph's, so later insertions can use them. A residual inserted before an
+  instruction may be lifted, reading what reaches it.
+- W1.3 Replacement: an instruction replaced in place by an op using given values, or by `Nop`.
+  An identity: an instruction's one definition is a given value, which dominates its uses. The
+  instruction is gone and its uses use the value, through chains of identities; a Phi's Upsilons
+  go with it.
 - W1.4 `Nop` is a `JitResidual`. An instruction replaced by `Nop` is removed by the rebuild.
 - W1.5 Phis, Upsilons and Incomings are instructions like any other: passes rewrite them as they
   rewrite residuals, and a rebuild copies them as it copies the rest.

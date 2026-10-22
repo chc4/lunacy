@@ -64,16 +64,6 @@ impl std::fmt::Display for Var {
     }
 }
 
-/// An e-class: values that are one value on every path.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
-pub struct EClass(pub u32);
-
-impl std::fmt::Display for EClass {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "e{}", self.0)
-    }
-}
-
 /// The class of each of a block's frame's slots' values in its context, if it knows one: slots of
 /// one class hold one value whenever the block is entered. None for a block that isn't a version.
 pub type Equal = std::rc::Rc<[Option<u32>]>;
@@ -103,8 +93,6 @@ pub enum JitResidual {
     Upsilon { phi: Value },
     /// A bailout along an edge leaving the region, to the block: it uses every variable.
     Exit(BlockId),
-    /// The value it uses, under another name: what a hoisted instruction leaves in its place.
-    Identity,
     /// Nothing: what a removed instruction is replaced by, which a rebuild drops.
     Nop,
     /// The value in the region's slot, as the memory it uses holds it: a vreg.
@@ -154,7 +142,6 @@ impl std::fmt::Display for JitResidual {
             JitResidual::Phi(var) => write!(f, "phi {var}"),
             JitResidual::Upsilon { phi } => write!(f, "upsilon ^{phi}"),
             JitResidual::Exit(block) => write!(f, "exit({})", block.0),
-            JitResidual::Identity => write!(f, "identity"),
             JitResidual::Nop => write!(f, "nop"),
             JitResidual::Load(slot) => write!(f, "load s{slot}"),
             JitResidual::Store(slot) => write!(f, "store s{slot}"),
@@ -625,8 +612,6 @@ pub struct Ssa {
     pub idom: Vec<NodeId>,
     /// The variables, in order: the stack slots, then the state.
     pub vars: Vec<Var>,
-    /// Each value's e-class.
-    pub classes: Vec<EClass>,
     /// The blocks other regions may enter: the entry and the loop headers.
     pub exposed: Vec<BlockId>,
 }
@@ -995,8 +980,6 @@ impl Ssa {
             let children = &child_list[child_start[node] as usize..child_start[node + 1] as usize];
             walk.extend(children.iter().rev().map(|&child| (child, false)));
         }
-        // Each value its own e-class: only rewrites merge them.
-        let classes = (0..graph.values.len() as u32).map(EClass).collect();
         drop(stage);
         Ssa {
             nodes: graph.nodes,
@@ -1007,7 +990,6 @@ impl Ssa {
             preds,
             idom,
             vars,
-            classes,
             exposed: exposed.iter().map(|&b| blocks[b].id).collect(),
         }
     }
@@ -1074,11 +1056,6 @@ impl Ssa {
         }
     }
 
-    /// A value's e-class.
-    pub fn class(&self, value: Value) -> EClass {
-        self.classes[value.0 as usize]
-    }
-
     /// Whether node `a` dominates node `b`.
     pub fn dominates(&self, a: NodeId, mut b: NodeId) -> bool {
         loop {
@@ -1101,17 +1078,6 @@ impl Ssa {
             }
         }
         upsilons
-    }
-
-    /// `value`, through the identities naming it.
-    pub fn through_identity(&self, mut value: Value) -> Value {
-        loop {
-            let inst = self.values[value.0 as usize].0;
-            match self.insts[inst].op {
-                JitResidual::Identity => value = self.uses(inst)[0],
-                _ => return value,
-            }
-        }
     }
 
     /// The Upsilon into `phi` on the edge from `pred`: in `pred`, or for a block on an edge, in it
@@ -1171,11 +1137,25 @@ impl Ssa {
                 }
             }
             let defines_state = self.defs(id).any(|(var, _)| var == Var::State);
-            if defines_state && !matches!(inst.op, JitResidual::Phi(_) | JitResidual::Incoming(_) | JitResidual::Identity) {
+            if defines_state && !matches!(inst.op, JitResidual::Phi(_) | JitResidual::Incoming(_)) {
                 assert!(self.uses(id).iter().any(|&value| self.values[value.0 as usize].1 == Var::State), "{} defines the state without using it", inst.op);
             }
         }
     }
+}
+
+/// Where an instruction is inserted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Place {
+    /// Before the instruction, after what was inserted there already.
+    Before(InstId),
+    /// At the node's start: a Phi among its Phis, anything else after them.
+    Start(NodeId),
+    /// At the node's end, before the residual ending it.
+    End(NodeId),
+    /// On the edge from the first node to the second: at the end of the first if the edge is its
+    /// only one, else in a block on the edge.
+    Edge(NodeId, NodeId),
 }
 
 /// What a `Rewriter` does to an instruction.
@@ -1184,16 +1164,16 @@ pub(crate) enum Action {
     /// The instruction, an op using the values given, defining what it did if `defines`, else
     /// nothing.
     Replace { op: JitResidual, uses: Vec<Value>, defines: bool },
-    /// Hoisted out of its cycle: see `Rewriter::hoist`.
-    Hoist,
+    /// Its one definition is the value: it is gone, and its uses use the value.
+    Identity(Value),
 }
 
-/// An instruction inserted before another: the values it uses, which may be those an insertion
-/// defines, the variables it defines, numbered from `fresh` on past the graph's own values, and
-/// for each of its definitions of a variable, the value it replaces where it dominates.
+/// An instruction inserted: the values it uses, which may be those an insertion defines, the
+/// variables it defines, numbered from `fresh` on past the graph's own values, and for each of its
+/// definitions of a variable, the value it replaces where it dominates.
 #[derive(Debug, Clone)]
 pub(crate) struct Inserted {
-    op: JitResidual,
+    pub(crate) op: JitResidual,
     uses: Vec<Value>,
     defs: Vec<Var>,
     fresh: u32,
@@ -1206,10 +1186,11 @@ pub(crate) struct Inserted {
 #[derive(Default)]
 pub struct Rewriter {
     pub(crate) actions: Vec<(InstId, Action)>,
-    pub(crate) inserts: Vec<(InstId, Inserted)>,
-    pub(crate) same: Vec<(EClass, EClass)>,
-    /// The number the next value an insertion defines gets.
-    next: u32,
+    pub(crate) inserts: Vec<(Place, Inserted)>,
+    /// The number of the graph's own values, past which insertions' values are numbered.
+    base: u32,
+    /// Each inserted value's variable, and whether a Phi defines it.
+    fresh: Vec<(Var, bool)>,
 }
 
 /// A rewriter's insertions before an instruction, as `lift` emits into them.
@@ -1225,11 +1206,8 @@ impl Emitter for Inserting<'_> {
     }
 
     fn emit(&mut self, op: JitResidual, uses: &[Value], defs: &[Var], offset: usize) -> Range<u32> {
-        let fresh = self.rewriter.next;
-        self.rewriter.next += defs.len() as u32;
-        let inserted = Inserted { op, uses: uses.to_vec(), defs: defs.to_vec(), fresh, shadows: Vec::new(), offset };
-        self.rewriter.inserts.push((self.at, inserted));
-        fresh..self.rewriter.next
+        let values = self.rewriter.insert(self.ssa, Place::Before(self.at), op, uses.to_vec(), defs, offset);
+        values.first().map_or(0..0, |first| first.0..first.0 + values.len() as u32)
     }
 
     fn define(&mut self, var: usize, value: Value) {
@@ -1240,16 +1218,26 @@ impl Emitter for Inserting<'_> {
 }
 
 impl Rewriter {
-    /// Insert residual `res` before instruction `at`, after what was inserted there already, using
-    /// what reaches `at`. A guard goes in with its side exit, by `insert_guard_before`.
-    pub fn insert_before(&mut self, ssa: &Ssa, at: InstId, res: Residual) {
-        assert!(!is_guard(&res), "a guard inserted without its side exit: {res}");
-        self.insert(ssa, at, res);
+    /// Insert `op`, using `uses` and at frame offset `offset`, at `place`: its values, one of each
+    /// of `defs`, numbered past the graph's. Other insertions may use them.
+    pub fn insert(&mut self, ssa: &Ssa, place: Place, op: JitResidual, uses: Vec<Value>, defs: &[Var], offset: usize) -> Vec<Value> {
+        if self.base == 0 {
+            self.base = ssa.values.len() as u32;
+        }
+        let fresh = self.base + self.fresh.len() as u32;
+        self.fresh.extend(defs.iter().map(|&var| (var, op.is_phi())));
+        self.inserts.push((place, Inserted { op, uses, defs: defs.to_vec(), fresh, shadows: Vec::new(), offset }));
+        (fresh..fresh + defs.len() as u32).map(Value).collect()
     }
 
-    /// Insert `res` lifted (`lift`), using what reaches `at`, and defining values numbered past the
-    /// graph's.
-    fn insert(&mut self, ssa: &Ssa, at: InstId, res: Residual) {
+    /// Insert residual `res`, lifted (`lift`), before instruction `at`, using what reaches `at`. A
+    /// guard goes in with its side exit, by `insert_guard_before`.
+    pub fn insert_before(&mut self, ssa: &Ssa, at: InstId, res: Residual) {
+        assert!(!is_guard(&res), "a guard inserted without its side exit: {res}");
+        self.insert_lifted(ssa, at, res);
+    }
+
+    fn insert_lifted(&mut self, ssa: &Ssa, at: InstId, res: Residual) {
         let mut slot_var = [None; 256];
         for (i, &var) in ssa.vars.iter().enumerate() {
             if let Var::Slot(slot) = var {
@@ -1260,7 +1248,6 @@ impl Rewriter {
         for slot in touched.reads.iter().chain(touched.writes.iter()) {
             assert!(slot_var[slot].is_some(), "{res} names slot {slot}, which isn't a variable");
         }
-        self.next = self.next.max(ssa.values.len() as u32);
         let offset = ssa.insts[at].offset;
         let mut inserting = Inserting { ssa, at, rewriter: self };
         if let Some((op, uses)) = lift(&mut inserting, &res, offset, &slot_var, &ssa.vars, &mut Lift::default()) {
@@ -1271,8 +1258,8 @@ impl Rewriter {
     /// Insert `guard` and its side exit `exit` before instruction `at`.
     pub fn insert_guard_before(&mut self, ssa: &Ssa, at: InstId, guard: Residual, exit: Residual) {
         assert!(is_guard(&guard), "not a guard: {guard}");
-        self.insert(ssa, at, guard);
-        self.insert(ssa, at, exit);
+        self.insert_lifted(ssa, at, guard);
+        self.insert_lifted(ssa, at, exit);
     }
 
     /// Replace instruction `at` with residual `res`, one without a window form, using what reaches
@@ -1291,6 +1278,12 @@ impl Rewriter {
         self.actions.push((at, Action::Replace { op, uses, defines: true }));
     }
 
+    /// Instruction `at`'s one definition is `value`, which must dominate its uses: `at` is gone, and
+    /// what used its definition uses `value`. A Phi's Upsilons go with it.
+    pub fn identity(&mut self, at: InstId, value: Value) {
+        self.actions.push((at, Action::Identity(value)));
+    }
+
     pub fn remove(&mut self, at: InstId) {
         self.actions.push((at, Action::Replace { op: JitResidual::Nop, uses: Vec::new(), defines: false }));
     }
@@ -1301,21 +1294,9 @@ impl Rewriter {
         self.remove(exit);
     }
 
-    /// Hoist instruction `at`, invariant in its cycle, which has a header, out of the cycle: a copy
-    /// of it on each edge entering the cycle, the copies merged by a new Phi of the header, which
-    /// the cycle's own edges into the header store again, and `at` that Phi's identity.
-    pub fn hoist(&mut self, at: InstId) {
-        self.actions.push((at, Action::Hoist));
-    }
-
-    /// The two e-classes are one value on every path.
-    pub fn same(&mut self, a: EClass, b: EClass) {
-        self.same.push((a, b));
-    }
-
     /// Whether it holds no rewrite.
     pub fn is_empty(&self) -> bool {
-        self.actions.is_empty() && self.inserts.is_empty() && self.same.is_empty()
+        self.actions.is_empty() && self.inserts.is_empty()
     }
 }
 
@@ -1423,6 +1404,12 @@ impl Ssa {
         self.nodes.iter().position(|n| matches!(n.kind, NodeKind::Ebb(ebb) if ebb.block == block && ebb.start == 0))
     }
 
+    /// The value the Upsilon into `phi` on the edge from `pred` stores.
+    pub fn edge_value(&self, pred: NodeId, phi: Value) -> Value {
+        let upsilon = self.upsilon_from(pred, phi).unwrap_or_else(|| panic!("no Upsilon into {phi} on the edge from node {pred}"));
+        self.uses(upsilon)[0]
+    }
+
     /// The graph `rewriter`'s rewrites make of this one: a walk from the start copying each node
     /// it reaches into a new graph, in the order it reaches them, rewriting their instructions as
     /// it goes. A node the walk doesn't reach is gone, and so is code past a jump rewritten into a
@@ -1432,28 +1419,26 @@ impl Ssa {
         for (at, action) in &rewriter.actions {
             actions[*at] = Some(action);
         }
-        let (before_start, before_list) = grouped(self.insts.len(), rewriter.inserts.iter().enumerate().map(|(i, &(at, _))| (at, i)));
-        self.check_guards(&actions, &before_start);
-        let cycles = if rewriter.actions.iter().any(|(_, action)| matches!(action, Action::Hoist)) { self.cycles() } else { Vec::new() };
-        let hoisted = rewriter
-            .actions
-            .iter()
-            .filter(|(_, action)| matches!(action, Action::Hoist))
-            .map(|&(at, _)| {
-                let cycle = cycles.iter().position(|cycle| cycle.contains(self.node_of(at))).expect("a hoisted instruction's cycle");
-                Hoisted { at, cycle, header: cycles[cycle].header.expect("a hoisted instruction's cycle's header"), phi: None }
-            })
-            .collect();
+        let n = self.nodes.len();
+        let placed = |place: fn(&Place) -> Option<usize>, keys: usize| {
+            grouped(keys, rewriter.inserts.iter().enumerate().filter_map(|(i, (at, _))| place(at).map(|key| (key, i))))
+        };
+        let before = placed(|place| if let Place::Before(at) = place { Some(*at) } else { None }, self.insts.len());
+        let start = placed(|place| if let Place::Start(node) = place { Some(*node) } else { None }, n);
+        let end = placed(|place| if let Place::End(node) = place { Some(*node) } else { None }, n);
+        let edge = placed(|place| if let Place::Edge(from, _) = place { Some(*from) } else { None }, n);
+        self.check_guards(&actions, &before.0);
         let mut copy = Copy {
             old: self,
             rewriter,
             actions,
-            before: (before_start, before_list),
-            cycles,
-            hoisted,
+            before: &before,
+            start: &start,
+            end: &end,
+            edge: &edge,
             graph: Builder::default(),
-            new_value: vec![u32::MAX; self.values.len().max(rewriter.next as usize)],
-            new_node: vec![usize::MAX; self.nodes.len()],
+            new_value: vec![u32::MAX; self.values.len() + rewriter.fresh.len()],
+            new_node: vec![usize::MAX; n],
             queue: VecDeque::new(),
             replaced: Vec::new(),
         };
@@ -1476,11 +1461,10 @@ impl Ssa {
                 assert!(before_start[exit] == before_start[exit + 1], "an insertion before a guard's side exit: {}", self.insts[exit].op);
             }
             let exit_removed = exit.is_some_and(|exit| matches!(actions[exit], Some(Action::Replace { op: JitResidual::Nop, .. })));
-            match actions[guard] {
-                Some(Action::Replace { op, .. }) if !op.is_guard() => {
-                    assert!(exit_removed, "{} replaced by {op}, its side exit kept", self.insts[guard].op)
-                }
-                _ => {}
+            if let Some(Action::Replace { op, .. }) = actions[guard]
+                && !op.is_guard()
+            {
+                assert!(exit_removed, "{} replaced by {op}, its side exit kept", self.insts[guard].op)
             }
         }
         for (inst, action) in actions.iter().enumerate() {
@@ -1491,20 +1475,11 @@ impl Ssa {
     }
 }
 
-/// A hoisted instruction of a rebuild: its cycle, and its new Phi at the cycle's header.
-struct Hoisted {
-    at: InstId,
-    cycle: usize,
-    header: NodeId,
-    phi: Option<Value>,
-}
-
 /// An instruction of a node being copied, as the rewrites leave it.
 #[derive(Clone, Copy)]
 enum Item<'a> {
     Old(InstId),
     Replaced(InstId, &'a JitResidual, &'a [Value], bool),
-    Hoisted(usize),
     Inserted(&'a Inserted),
 }
 
@@ -1514,12 +1489,14 @@ struct Copy<'a> {
     old: &'a Ssa,
     rewriter: &'a Rewriter,
     actions: Vec<Option<&'a Action>>,
-    /// The insertions before each old instruction, grouped.
-    before: (Vec<u32>, Vec<usize>),
-    cycles: Vec<Cycle>,
-    hoisted: Vec<Hoisted>,
+    /// The insertions at each place, grouped: before each old instruction, at each old node's start
+    /// and end, and on each edge from each old node.
+    before: &'a (Vec<u32>, Vec<usize>),
+    start: &'a (Vec<u32>, Vec<usize>),
+    end: &'a (Vec<u32>, Vec<usize>),
+    edge: &'a (Vec<u32>, Vec<usize>),
     graph: Builder,
-    /// Each old value's new one, and each old node's.
+    /// Each old or inserted value's new one, and each old node's.
     new_value: Vec<u32>,
     new_node: Vec<NodeId>,
     queue: VecDeque<NodeId>,
@@ -1528,12 +1505,20 @@ struct Copy<'a> {
 }
 
 impl<'a> Copy<'a> {
-    /// The new value an old instruction at `at` uses for old value `value`: the latest insertion
-    /// replacing it whose place dominates `at`, else its copy.
-    fn use_at(&mut self, value: Value, at: InstId) -> Value {
+    /// The insertions grouped at `key`.
+    fn placed(&self, group: &'a (Vec<u32>, Vec<usize>), key: usize) -> impl Iterator<Item = &'a (Place, Inserted)> + 'a {
+        let inserts = &self.rewriter.inserts;
+        group.1[group.0[key] as usize..group.0[key + 1] as usize].iter().map(move |&i| &inserts[i])
+    }
+
+    /// The new value an instruction at old instruction `at`, if any, uses for `value`: the latest
+    /// insertion replacing it whose place dominates `at`, else its copy.
+    fn use_at(&mut self, value: Value, at: Option<InstId>) -> Value {
         let old = self.old;
-        let dominating = self.replaced.iter().rev().find(|&&(of, _, place)| {
-            of == value && if old.node_of(place) == old.node_of(at) { place <= at } else { old.dominates(old.node_of(place), old.node_of(at)) }
+        let dominating = at.and_then(|at| {
+            self.replaced.iter().rev().find(|&&(of, _, place)| {
+                of == value && if old.node_of(place) == old.node_of(at) { place <= at } else { old.dominates(old.node_of(place), old.node_of(at)) }
+            })
         });
         match dominating {
             Some(&(_, new, _)) => new,
@@ -1550,176 +1535,150 @@ impl<'a> Copy<'a> {
         self.new_node[node]
     }
 
-    /// An old value's new one. A Phi's is made when first named, as an Upsilon can name it before
-    /// the walk reaches its node.
-    fn value(&mut self, value: Value) -> Value {
-        assert!(value.0 < self.old.values.len() as u32 || self.new_value[value.0 as usize] != u32::MAX, "{value}, inserted, used before its insertion");
+    /// The instruction defining an old value, if it is gone into an identity: the value it is.
+    fn identity_of(&self, value: Value) -> Option<Value> {
+        let def = self.old.values.get(value.0 as usize)?.0;
+        match self.actions[def] {
+            Some(Action::Identity(of)) => Some(*of),
+            _ => None,
+        }
+    }
+
+    /// Whether the Phi defining an old value is gone: into an identity, or removed.
+    fn phi_gone(&self, phi: Value) -> bool {
+        let def = self.old.values[phi.0 as usize].0;
+        matches!(self.actions[def], Some(Action::Identity(_) | Action::Replace { op: JitResidual::Nop, .. }))
+    }
+
+    /// An old or inserted value's new one, through the identities it is. A Phi's is made when first
+    /// named, as an Upsilon can name it before the walk reaches its node.
+    fn value(&mut self, mut value: Value) -> Value {
+        let mut steps = 0;
+        while let Some(of) = self.identity_of(value) {
+            value = of;
+            steps += 1;
+            assert!(steps <= self.old.insts.len(), "a cycle of identities through {value}");
+        }
         if self.new_value[value.0 as usize] == u32::MAX {
-            let (inst, var) = self.old.values[value.0 as usize];
-            assert!(self.old.insts[inst].op.is_phi(), "{value} used before the walk reached its definition");
+            let (var, phi) = match self.old.values.get(value.0 as usize) {
+                Some(&(inst, var)) => (var, self.old.insts[inst].op.is_phi()),
+                None => self.rewriter.fresh[value.0 as usize - self.old.values.len()],
+            };
+            assert!(phi, "{value} used before the walk reached its definition");
             self.new_value[value.0 as usize] = self.graph.value(var).0;
         }
         Value(self.new_value[value.0 as usize])
-    }
-
-    /// A hoisted instruction's new Phi.
-    fn hoisted_phi(&mut self, h: usize) -> Value {
-        if self.hoisted[h].phi.is_none() {
-            let var = self.old.values[self.old.insts[self.hoisted[h].at].defs.start as usize].1;
-            self.hoisted[h].phi = Some(self.graph.value(var));
-        }
-        self.hoisted[h].phi.unwrap()
     }
 
     fn op(&self, item: Item<'a>) -> JitResidual {
         match item {
             Item::Old(inst) => self.old.insts[inst].op.clone(),
             Item::Replaced(_, op, ..) => op.clone(),
-            Item::Hoisted(_) => JitResidual::Identity,
             Item::Inserted(inserted) => inserted.op.clone(),
         }
     }
 
     /// Emit an item into the node being emitted, its old definitions' new values its own. `at` is
-    /// the old instruction it is at or inserted before.
-    fn emit(&mut self, item: Item<'a>, at: InstId) {
-        let (op, uses, old_inst, offset): (JitResidual, Vec<Value>, Option<InstId>, usize) = match item {
-            Item::Old(inst) => {
-                let op = self.old.insts[inst].op.clone();
-                if op.is_phi() {
-                    let value = self.value(Value(self.old.insts[inst].defs.start));
-                    self.graph.emit_defining(op, value);
+    /// the old instruction it is at or inserted before, if any.
+    fn emit(&mut self, item: Item<'a>, at: Option<InstId>) {
+        let old = self.old;
+        let upsilon = |copy: &mut Self, op: JitResidual| match op {
+            JitResidual::Upsilon { phi } => JitResidual::Upsilon { phi: copy.value(phi) },
+            op => op,
+        };
+        match item {
+            Item::Old(inst) if old.insts[inst].op.is_phi() => {
+                let value = self.value(Value(old.insts[inst].defs.start));
+                self.graph.emit_defining(old.insts[inst].op.clone(), value);
+            }
+            Item::Old(inst) | Item::Replaced(inst, _, _, true) => {
+                let (op, uses) = match item {
+                    Item::Replaced(_, op, uses, _) => (op.clone(), uses),
+                    _ => (old.insts[inst].op.clone(), old.uses(inst)),
+                };
+                let uses: Vec<Value> = uses.iter().map(|&value| self.use_at(value, at)).collect();
+                let op = upsilon(self, op);
+                let new = self.graph.emit(op, uses, old.defs(inst).map(|(var, _)| var));
+                self.graph.insts[new].offset = old.insts[inst].offset;
+                for (old_value, new_value) in old.insts[inst].defs.clone().zip(self.graph.insts[new].defs.clone()) {
+                    assert_eq!(self.new_value[old_value as usize], u32::MAX, "v{old_value} defined twice");
+                    self.new_value[old_value as usize] = new_value;
+                }
+            }
+            Item::Replaced(inst, op, uses, false) => {
+                let uses: Vec<Value> = uses.iter().map(|&value| self.use_at(value, at)).collect();
+                let new = self.graph.emit(op.clone(), uses, []);
+                self.graph.insts[new].offset = old.insts[inst].offset;
+            }
+            Item::Inserted(inserted) => {
+                // A Phi named already, by an Upsilon, has its value.
+                if let [_] = inserted.defs[..]
+                    && self.new_value[inserted.fresh as usize] != u32::MAX
+                {
+                    self.graph.emit_defining(inserted.op.clone(), Value(self.new_value[inserted.fresh as usize]));
                     return;
                 }
-                let uses = self.old.uses(inst).to_vec();
-                (op, uses, Some(inst), self.old.insts[inst].offset)
-            }
-            Item::Replaced(_, op, uses, false) => {
-                let uses: Vec<Value> = uses.iter().map(|&value| self.use_at(value, at)).collect();
-                let inst = self.graph.emit(op.clone(), uses, []);
-                self.graph.insts[inst].offset = self.old.insts[at].offset;
-                return;
-            }
-            // An identity isn't copied: what it defines is what it uses.
-            Item::Hoisted(h) => {
-                let (phi, at) = (self.hoisted_phi(h), self.hoisted[h].at);
-                self.alias(at, phi);
-                return;
-            }
-            Item::Replaced(inst, JitResidual::Identity, uses, true) => {
-                let source = self.use_at(uses[0], at);
-                self.alias(inst, source);
-                return;
-            }
-            Item::Replaced(inst, op, uses, true) => (op.clone(), uses.to_vec(), Some(inst), self.old.insts[inst].offset),
-            Item::Inserted(inserted) => {
                 let uses: Vec<Value> = inserted.uses.iter().map(|&value| self.use_at(value, at)).collect();
-                let inst = self.graph.emit(inserted.op.clone(), uses, inserted.defs.iter().copied());
-                self.graph.insts[inst].offset = inserted.offset;
-                let first = self.graph.insts[inst].defs.start;
+                let op = upsilon(self, inserted.op.clone());
+                let new = self.graph.emit(op, uses, inserted.defs.iter().copied());
+                self.graph.insts[new].offset = inserted.offset;
+                let first = self.graph.insts[new].defs.start;
                 for k in 0..inserted.defs.len() as u32 {
                     self.new_value[(inserted.fresh + k) as usize] = first + k;
                 }
                 for &(k, of) in &inserted.shadows {
-                    self.replaced.push((of, Value(first + k), at));
+                    self.replaced.push((of, Value(first + k), at.expect("a lifted insertion before an instruction")));
                 }
-                return;
             }
-        };
-        let uses: Vec<Value> = uses.iter().map(|&value| self.use_at(value, at)).collect();
-        let op = match op {
-            JitResidual::Upsilon { phi } => JitResidual::Upsilon { phi: self.value(phi) },
-            op => op,
-        };
-        let old_inst = old_inst.unwrap();
-        let old = self.old;
-        let inst = self.graph.emit(op, uses, old.defs(old_inst).map(|(var, _)| var));
-        self.graph.insts[inst].offset = offset;
-        self.map_defs(old_inst, inst);
-    }
-
-    /// The old instruction's one definition is `value`.
-    fn alias(&mut self, old_inst: InstId, value: Value) {
-        let defs = self.old.insts[old_inst].defs.clone();
-        assert_eq!(defs.len(), 1, "an identity of one value");
-        self.new_value[defs.start as usize] = value.0;
-    }
-
-    /// The old instruction's definitions are the new one's.
-    fn map_defs(&mut self, old_inst: InstId, inst: InstId) {
-        for (old, new) in self.old.insts[old_inst].defs.clone().zip(self.graph.insts[inst].defs.clone()) {
-            assert_eq!(self.new_value[old as usize], u32::MAX, "v{old} defined twice");
-            self.new_value[old as usize] = new;
         }
-    }
-
-    /// A copy of hoisted instruction `h` on the edge from old node `pred` into its cycle's header,
-    /// reading what that edge gives the header's Phis: its value.
-    fn copy_hoisted(&mut self, h: usize, pred: NodeId) -> Value {
-        let (at, header) = (self.hoisted[h].at, self.hoisted[h].header);
-        let old = self.old;
-        let uses: Vec<Value> = old
-            .uses(at)
-            .iter()
-            .map(|&value| {
-                let source = old.through_identity(value);
-                let def = old.values[source.0 as usize].0;
-                if old.insts[def].op.is_phi() && old.node_of(def) == header {
-                    let upsilon = old.upsilon_from(pred, source).expect("an Upsilon into a header's Phi on each edge into it");
-                    self.value(old.uses(upsilon)[0])
-                } else {
-                    self.value(value)
-                }
-            })
-            .collect();
-        let inst = self.graph.emit(old.insts[at].op.clone(), uses, old.defs(at).map(|(var, _)| var));
-        self.graph.insts[inst].offset = old.insts[at].offset;
-        Value(self.graph.insts[inst].defs.start)
     }
 
     /// Copy old node `node` into its new one, and nodes after it if it is split.
     fn node(&mut self, node: NodeId) {
         let old = self.old;
         let n = &old.nodes[node];
-        // Its instructions as the rewrites leave them, and whether its last is gone.
-        let mut items: Vec<(Item<'a>, InstId)> = Vec::new();
+        // Its instructions as the rewrites leave them, each with the old instruction it is at or
+        // inserted before, and whether its last is gone. An identity leaves nothing.
+        let mut items: Vec<(Item<'a>, Option<InstId>)> = Vec::new();
         let mut last_removed = false;
-        for inst in old.insts_of(node) {
-            let (start, list) = &self.before;
-            items.extend(list[start[inst] as usize..start[inst + 1] as usize].iter().map(|&i| (Item::Inserted(&self.rewriter.inserts[i].1), inst)));
+        for (_, inserted) in self.placed(self.start, node).filter(|(_, inserted)| inserted.op.is_phi()) {
+            items.push((Item::Inserted(inserted), None));
+        }
+        let phis = old.insts_of(node).take_while(|&inst| old.insts[inst].op.is_phi()).count();
+        for (k, inst) in old.insts_of(node).enumerate() {
+            if k == phis {
+                for (_, inserted) in self.placed(self.start, node).filter(|(_, inserted)| !inserted.op.is_phi()) {
+                    items.push((Item::Inserted(inserted), Some(inst)));
+                }
+            }
+            for (_, inserted) in self.placed(self.before, inst) {
+                items.push((Item::Inserted(inserted), Some(inst)));
+            }
             let item = match self.actions[inst] {
-                Some(Action::Replace { op: JitResidual::Nop, .. }) => {
+                Some(Action::Replace { op: JitResidual::Nop, .. }) | Some(Action::Identity(_)) => {
                     last_removed |= inst + 1 == n.insts.end as usize;
                     continue;
                 }
-                None => Item::Old(inst),
                 Some(Action::Replace { op, uses, defines }) => Item::Replaced(inst, op, uses, *defines),
-                Some(Action::Hoist) => Item::Hoisted(self.hoisted.iter().position(|h| h.at == inst).unwrap()),
+                None => Item::Old(inst),
             };
-            items.push((item, inst));
+            items.push((item, Some(inst)));
         }
-        // Pieces: an instruction ending its node that isn't its last ends a piece. A guard's side
-        // exit is a piece of its own, and what follows is another; past anything else ending a
-        // node, nothing runs.
-        let mut pieces: Vec<Range<usize>> = Vec::new();
-        let (mut from, mut i) = (0, 0);
-        while i < items.len() {
-            if self.op(items[i].0).ends_segment() && i + 1 < items.len() {
-                if self.op(items[i].0).is_guard() {
-                    pieces.push(from..i + 1);
-                    pieces.push(i + 1..i + 2);
-                    from = i + 2;
-                    i += 2;
-                    continue;
-                }
-                items.truncate(i + 1);
-                break;
+        if phis == old.insts_of(node).len() {
+            for (_, inserted) in self.placed(self.start, node).filter(|(_, inserted)| !inserted.op.is_phi()) {
+                items.push((Item::Inserted(inserted), None));
             }
-            i += 1;
         }
-        pieces.push(from..items.len());
-        // Where the last piece goes on to: a rewritten jump where it says, a removed guard where it
-        // passed, else where the node went.
+        // Past anything ending a node but a guard or its side exit, nothing runs.
+        let ends = (0..items.len().saturating_sub(1)).find(|&i| {
+            let op = self.op(items[i].0);
+            op.ends_segment() && !op.is_guard() && !(i > 0 && self.op(items[i - 1].0).is_guard())
+        });
+        if let Some(i) = ends {
+            items.truncate(i + 1);
+        }
+        // Where it goes on to: a rewritten jump where it says, a removed guard where it passed, else
+        // where the node went.
         let rewritten_jump = match items.last() {
             Some(&(item @ (Item::Replaced(..) | Item::Inserted(_)), at)) => match self.op(item) {
                 JitResidual::Residual(res) if ends_segment(&res) && !is_guard(&res) => Some((res, at)),
@@ -1737,12 +1696,41 @@ impl<'a> Copy<'a> {
             }
             None => old.succs(node).to_vec(),
         };
-        let goes_to = |to: NodeId| succs.iter().any(|edge| edge.to == to);
+        for (place, _) in self.placed(self.edge, node) {
+            let Place::Edge(_, to) = place else { unreachable!() };
+            assert!(succs.iter().any(|edge| edge.to == *to), "an insertion on an edge from node {node} to node {to}, which isn't one");
+        }
+        // What goes at its end, before the residual ending it: its end's insertions, and those on its
+        // edge if it has one.
+        let at_end = items.last().is_some_and(|&(item, _)| self.op(item).ends_segment()) as usize;
+        let last_old = old.insts_of(node).last();
+        let mut tail: Vec<(Item<'a>, Option<InstId>)> = self.placed(self.end, node).map(|(_, inserted)| (Item::Inserted(inserted), last_old)).collect();
+        if succs.len() == 1 {
+            tail.extend(self.placed(self.edge, node).map(|(_, inserted)| (Item::Inserted(inserted), last_old)));
+        }
+        let split = items.len() - at_end;
+        items.splice(split..split, tail);
         // Whether it still goes on to `to`, directly or through a block on the edge, whose Phis'
         // Upsilons are in it.
         let reaches = |to: NodeId| {
             succs.iter().any(|edge| edge.to == to || matches!(old.nodes[edge.to].kind, NodeKind::Edge { .. }) && old.succs(edge.to)[0].to == to)
         };
+
+        // Pieces: a guard that isn't the last instruction ends a piece, its side exit is a piece of
+        // its own, and what follows is another.
+        let mut pieces: Vec<Range<usize>> = Vec::new();
+        let (mut from, mut i) = (0, 0);
+        while i + 1 < items.len() {
+            if self.op(items[i].0).is_guard() {
+                pieces.push(from..i + 1);
+                pieces.push(i + 1..i + 2);
+                from = i + 2;
+                i += 2;
+                continue;
+            }
+            i += 1;
+        }
+        pieces.push(from..items.len());
 
         // Each piece's new node: the first the old node's, the rest made here.
         let mut piece_nodes = vec![self.new_node[node]];
@@ -1753,15 +1741,6 @@ impl<'a> Copy<'a> {
             let last = p + 1 == pieces.len();
             let at = piece_nodes[p];
             self.graph.begin(at);
-            if p == 0 {
-                // A header's new Phis.
-                for h in 0..self.hoisted.len() {
-                    if self.hoisted[h].header == node {
-                        let (var, phi) = (old.values[old.insts[self.hoisted[h].at].defs.start as usize].1, self.hoisted_phi(h));
-                        self.graph.emit_defining(JitResidual::Phi(var), phi);
-                    }
-                }
-            }
             let mut control = None;
             for &(item, place) in &items[piece.clone()] {
                 let op = self.op(item);
@@ -1769,9 +1748,9 @@ impl<'a> Copy<'a> {
                     control = Some((item, place));
                     break;
                 }
-                // An Upsilon only into a node this one still goes on to.
-                if let JitResidual::Upsilon { phi } = op
-                    && !reaches(old.node_of(old.values[phi.0 as usize].0))
+                // An old Upsilon only into a Phi still there, of a node this one still goes on to.
+                if let (Item::Old(_), JitResidual::Upsilon { phi }) = (item, &op)
+                    && (self.phi_gone(*phi) || !reaches(old.node_of(old.values[phi.0 as usize].0)))
                 {
                     continue;
                 }
@@ -1793,33 +1772,19 @@ impl<'a> Copy<'a> {
                 }
                 continue;
             }
-            // Hoisted instructions on the edges this node enters their cycles by, and their Phis
-            // stored again by the cycles' own edges.
-            let mut on_edges = Vec::new();
-            for h in 0..self.hoisted.len() {
-                if !goes_to(self.hoisted[h].header) {
-                    continue;
-                }
-                let phi = self.hoisted_phi(h);
-                if self.cycles[self.hoisted[h].cycle].contains(node) {
-                    self.graph.emit(JitResidual::Upsilon { phi }, [phi], []);
-                } else if succs.len() == 1 {
-                    let copy = self.copy_hoisted(h, node);
-                    self.graph.emit(JitResidual::Upsilon { phi }, [copy], []);
-                } else {
-                    on_edges.push(h);
-                }
-            }
             // A rewritten jump stores into the Phis of each node it newly goes to what reaches it.
-            if let Some((_, place)) = rewritten_jump {
+            if let Some((_, Some(place))) = rewritten_jump {
                 for edge in &succs {
                     if old.succs(node).iter().any(|old_edge| old_edge.to == edge.to) {
                         continue;
                     }
                     for phi in old.insts_of(edge.to).take_while(|&inst| old.insts[inst].op.is_phi()) {
                         let JitResidual::Phi(var) = old.insts[phi].op else { unreachable!() };
+                        if self.phi_gone(Value(old.insts[phi].defs.start)) {
+                            continue;
+                        }
                         let reaching = old.value_before(place, var);
-                        let (phi, value) = (self.value(Value(old.insts[phi].defs.start)), self.use_at(reaching, place));
+                        let (phi, value) = (self.value(Value(old.insts[phi].defs.start)), self.use_at(reaching, Some(place)));
                         self.graph.emit(JitResidual::Upsilon { phi }, [value], []);
                     }
                 }
@@ -1828,10 +1793,14 @@ impl<'a> Copy<'a> {
                 self.emit(control, place);
             }
             self.graph.end();
+            // Its edges, through a block on each edge with insertions of its own.
             for edge in &succs {
                 let to = self.reach(edge.to);
-                let here: Vec<usize> = on_edges.iter().copied().filter(|&h| self.hoisted[h].header == edge.to).collect();
-                if here.is_empty() {
+                let on_edge: Vec<&'a Inserted> = match succs.len() {
+                    1 => Vec::new(),
+                    _ => self.placed(self.edge, node).filter(|(place, _)| *place == Place::Edge(node, edge.to)).map(|(_, inserted)| inserted).collect(),
+                };
+                if on_edge.is_empty() {
                     self.graph.edge(at, to, edge.label);
                     continue;
                 }
@@ -1839,18 +1808,15 @@ impl<'a> Copy<'a> {
                 self.graph.edge(at, block, edge.label);
                 self.graph.edge(block, to, "");
                 self.graph.begin(block);
-                for h in here {
-                    let phi = self.hoisted_phi(h);
-                    let copy = self.copy_hoisted(h, node);
-                    self.graph.emit(JitResidual::Upsilon { phi }, [copy], []);
+                for inserted in on_edge {
+                    self.emit(Item::Inserted(inserted), None);
                 }
                 self.graph.end();
             }
         }
     }
 
-    /// The new graph: its edges laid out, its dominators found, its values' e-classes their old
-    /// values', merged as the rewrites say, and its segments numbered again.
+    /// The new graph: its edges laid out, its dominators found, and its segments numbered again.
     fn finish(mut self) -> Ssa {
         let old = self.old;
         let (edges, preds) = self.graph.lay_out();
@@ -1866,43 +1832,6 @@ impl<'a> Copy<'a> {
         let idom = dominators(n, |node| edges[nodes[node].succs.start as usize..nodes[node].succs.end as usize].iter().map(|edge| edge.to), |node| {
             &preds[nodes[node].preds.start as usize..nodes[node].preds.end as usize]
         });
-        // E-classes over the old ones and, past them, one for each new value no old one is.
-        let old_classes = old.classes.iter().map(|class| class.0 as usize + 1).max().unwrap_or(0);
-        // Each new value's old one, and old values one new value is: an identity's and its source's.
-        let mut origin = vec![u32::MAX; self.graph.values.len()];
-        let mut aliases = Vec::new();
-        for (old_value, &new) in self.new_value.iter().enumerate().take(old.values.len()) {
-            if new != u32::MAX {
-                match origin[new as usize] {
-                    u32::MAX => origin[new as usize] = old_value as u32,
-                    other => aliases.push((other, old_value)),
-                }
-            }
-        }
-        let class_of = |value: usize| match origin[value] {
-            u32::MAX => Value((old_classes + value) as u32),
-            from => Value(old.classes[from as usize].0),
-        };
-        let mut classes = UnionFind::default();
-        for &(a, b) in &self.rewriter.same {
-            classes.union(Value(a.0), Value(b.0));
-        }
-        for &(a, b) in &aliases {
-            classes.union(Value(old.classes[a as usize].0), Value(old.classes[b].0));
-        }
-        for h in &self.hoisted {
-            if let Some(phi) = h.phi {
-                classes.union(class_of(phi.0 as usize), Value(old.classes[old.insts[h.at].defs.start as usize].0));
-            }
-        }
-        let mut number: HashMap<u32, EClass, FxBuildHasher> = HashMap::default();
-        let classes: Vec<EClass> = (0..self.graph.values.len())
-            .map(|value| {
-                let root = classes.find(class_of(value));
-                let next = EClass(number.len() as u32);
-                *number.entry(root).or_insert(next)
-            })
-            .collect();
         let mut ssa = Ssa {
             nodes: self.graph.nodes,
             insts: self.graph.insts,
@@ -1912,7 +1841,6 @@ impl<'a> Copy<'a> {
             preds,
             idom,
             vars: old.vars.clone(),
-            classes,
             exposed: old.exposed.clone(),
         };
         ssa.renumber_segments();
@@ -2031,7 +1959,7 @@ impl Ssa {
                 ("bailout", (bailout as u64).into()),
             ]);
             for (position, inst) in self.insts_of(node).enumerate() {
-                let defs = list(&mut self.defs(inst).map(|(var, value)| format!("{value}={}:{var}", self.class(value))));
+                let defs = list(&mut self.defs(inst).map(|(var, value)| format!("{value}:{var}")));
                 let uses = list(&mut self.uses(inst).iter().map(|value| value.to_string()));
                 let op = self.insts[inst].op.to_string();
                 instant("ssa", "inst", &[
@@ -2044,33 +1972,6 @@ impl Ssa {
                 ]);
             }
         }
-    }
-}
-
-/// A union-find over a graph's values, which grows as values are defined.
-#[derive(Default)]
-struct UnionFind {
-    parent: Vec<u32>,
-}
-
-impl UnionFind {
-    fn find(&mut self, value: Value) -> u32 {
-        let mut at = value.0;
-        while (at as usize) < self.parent.len() && self.parent[at as usize] != at {
-            let up = self.parent[at as usize];
-            self.parent[at as usize] = self.parent.get(up as usize).copied().unwrap_or(up);
-            at = up;
-        }
-        at
-    }
-
-    fn union(&mut self, a: Value, b: Value) {
-        let len = a.0.max(b.0) as usize + 1;
-        while self.parent.len() < len {
-            self.parent.push(self.parent.len() as u32);
-        }
-        let (a, b) = (self.find(a), self.find(b));
-        self.parent[a.max(b) as usize] = a.min(b);
     }
 }
 
@@ -2166,7 +2067,7 @@ impl std::fmt::Display for Ssa {
             let succs = self.succs(node).iter().map(|edge| if edge.label.is_empty() { format!("n{}", edge.to) } else { format!("n{}:{}", edge.to, edge.label) });
             writeln!(f, " idom n{} <- [{preds}] -> [{}]", self.idom[node], succs.collect::<Vec<_>>().join(" "))?;
             for inst in self.insts_of(node) {
-                let defs = self.defs(inst).map(|(var, value)| format!("{value}={}:{var}", self.class(value))).collect::<Vec<_>>().join(" ");
+                let defs = self.defs(inst).map(|(var, value)| format!("{value}:{var}")).collect::<Vec<_>>().join(" ");
                 let uses = self.uses(inst).iter().map(|value| value.to_string()).collect::<Vec<_>>().join(" ");
                 writeln!(f, "    {defs}{}{} ({uses})", if defs.is_empty() { "" } else { " = " }, self.insts[inst].op)?;
             }
@@ -2617,35 +2518,5 @@ mod tests {
         let store = ssa.insts_of(node).find(|&i| matches!(ssa.insts[i].op, JitResidual::Store(1))).unwrap();
         let load = ssa.values[ssa.uses(store)[0].0 as usize].0;
         assert_eq!(ssa.uses(load), &[phi(&ssa, node, Var::Slot(0))]);
-        // Memory and the values in it are apart: neither slot's memory is the vreg's e-class.
-        let moved = ssa.def(store, Var::Slot(1)).unwrap();
-        assert_ne!(ssa.class(moved), ssa.class(ssa.uses(store)[0]));
-        assert_ne!(ssa.class(moved), ssa.class(phi(&ssa, node, Var::Slot(0))));
     }
-
-    /// A diamond: block 0 branches to 1 and 2, which each load slot 1 and copy it to slot 2, and
-    /// meet at 3.
-    fn diamond(check: impl Fn(&Ssa)) {
-        let entry = [guard(0), Residual::Jump(BlockId(1)), Residual::Jump(BlockId(2))];
-        let left = [exec(Load::new(&[1])), exec(Copy::new(&[1, 2])), Residual::Jump(BlockId(3))];
-        let right = [exec(Load::new(&[1])), exec(Copy::new(&[1, 2])), Residual::Jump(BlockId(3))];
-        let meet = [exec(Store::new(&[1])), exec(Store::new(&[2])), thunk()];
-        let ssa = build(&[block(0, &entry), block(1, &left), block(2, &right), block(3, &meet)]);
-        ssa.verify();
-        check(&ssa);
-    }
-
-    #[test]
-    fn merge_keeps_its_phi_apart_from_its_arguments() {
-        diamond(|ssa| {
-            let (left, right) = (defined(ssa, residual(ssa, segment(ssa, 1, 0), 0), Var::Slot(1)), defined(ssa, residual(ssa, segment(ssa, 2, 0), 0), Var::Slot(1)));
-            let merged = phi(ssa, segment(ssa, 3, 0), Var::Slot(1));
-            assert_ne!(ssa.class(left), ssa.class(right));
-            assert_ne!(ssa.class(merged), ssa.class(left));
-            assert_ne!(ssa.class(merged), ssa.class(right));
-            // The copies' Phi stays apart too.
-            assert_ne!(ssa.class(merged), ssa.class(phi(ssa, segment(ssa, 3, 0), Var::Slot(2))));
-        });
-    }
-
 }

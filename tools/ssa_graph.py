@@ -6,22 +6,19 @@ which the `ssa/node` and `ssa/inst` events after it fill (`ssa_rebuild`,
 pass that rewrote it, are its rewrites in order.
 
     tools/ssa_graph.py list [--line L]                each graph: its region, pass, function and size
-    tools/ssa_graph.py dump GRAPH [--group] [--values]  a graph as text
-    tools/ssa_graph.py dot GRAPH [--values]           a graph in graphviz's language
-    tools/ssa_graph.py html REGION [-o FILE] [--values]  a page stepping through a region's graphs,
+    tools/ssa_graph.py dump GRAPH [--group]           a graph as text
+    tools/ssa_graph.py dot GRAPH                      a graph in graphviz's language
+    tools/ssa_graph.py html REGION [-o FILE]          a page stepping through a region's graphs,
                                                       each laid out by graphviz
-    tools/ssa_graph.py unions GRAPH                   the Phis and Incomings of one node sharing an
-                                                      e-class: what its block's context unioned
     tools/ssa_graph.py stats [--pass PASS]            every graph of a pass's instructions and their
                                                       uses and definitions, by kind
     tools/ssa_graph.py phases [--top N]               how long building each region's SSA and each
                                                       cleanup round took, from the `ssa/construction`
                                                       spans, less the time spent tracing graphs
 
-Values are named by their e-class, each definition as
-`e12:s3`; `--values` names them by SSA value instead, each definition as
-`v40=e12:s3`. `--group` puts each run of Phis, Incomings or Upsilons on one line
-and counts long lists of uses, as the page does.
+Each definition is named by its SSA value and its variable, as `v40:s3` (`r` a
+vreg). `--group` puts each run of Phis, Incomings or Upsilons on one line and
+counts long lists of uses, as the page does.
 
 On the page, an instruction whose operation the node's graph before it lacked
 is highlighted: values are renumbered by each pass, so only operations compare.
@@ -51,29 +48,25 @@ def graphs(tp, where=''):
 
 
 def load(tp, graph):
-    """A graph's nodes, in order, each with its instructions in order, and each value's e-class.
-    An instruction's definitions are (value, e-class, variable) and its uses values; an Upsilon
-    also names the Phi it stores into."""
-    nodes, classes = {}, {}
+    """A graph's nodes, in order, each with its instructions in order. An instruction's
+    definitions are (value, variable) and its uses values; an Upsilon also names the Phi it stores
+    into."""
+    nodes = {}
     for row in tp.query(f"SELECT * FROM ssa_node WHERE graph = {graph} ORDER BY node"):
         succs = [int(s) for s in (row.succs or '').split()]
         labels = ['' if label == '-' else label for label in (row.labels or '').split()]
         nodes[row.node] = {'kind': row.kind, 'block': row.block, 'start': row.start, 'end': row.end,
                            'idom': row.idom, 'succs': succs, 'labels': labels, 'bailout': bool(row.bailout), 'insts': []}
     for row in tp.query(f"SELECT * FROM ssa_inst WHERE graph = {graph} ORDER BY node, position"):
-        defs = [re.fullmatch(r'(v\d+)=(e\d+):(\S+)', d).groups() for d in (row.defs or '').split()]
-        classes.update((value, eclass) for value, eclass, _ in defs)
+        defs = [re.fullmatch(r'(v\d+):(\S+)', d).groups() for d in (row.defs or '').split()]
         op = row.op or ''
         phi = re.fullmatch(r'upsilon \^(v\d+)', op)
         nodes[row.node]['insts'].append({'defs': defs, 'op': op, 'uses': (row.uses or '').split(), 'phi': phi and phi.group(1)})
-    return nodes, classes
+    return nodes
 
 
-def namer(classes, values):
-    """How values are named: by e-class, or with `values` by SSA value."""
-    name = (lambda value: value) if values else (lambda value: classes.get(value, value))
-    defined = (lambda d: f"{d[0]}={d[1]}:{d[2]}") if values else (lambda d: f"{d[1]}:{d[2]}")
-    return name, defined
+# How values are named: a use by its value, a definition by its value and variable.
+NAMING = (lambda value: value), (lambda d: f"{d[0]}:{d[1]}")
 
 
 def preds(nodes):
@@ -149,19 +142,6 @@ def dump(nodes, naming, group):
         for kind, *line in lines(n, naming, group):
             text.append(f"    {line[0]}" if kind is None else f"    {kind} {'  '.join(line[0])}")
     return '\n'.join(text)
-
-
-def unions(nodes, classes):
-    """Each node's Phis and Incomings sharing an e-class, as (node, e-class, variables)."""
-    found = []
-    for node, n in nodes.items():
-        shared = collections.defaultdict(list)
-        for inst in n['insts']:
-            if pseudo(inst['op']) in ('phi', 'incoming'):
-                value, eclass, var = inst['defs'][0]
-                shared[eclass].append(var)
-        found.extend((node, eclass, variables) for eclass, variables in shared.items() if len(variables) > 1)
-    return found
 
 
 def label(node, n, naming, new_ops):
@@ -269,19 +249,16 @@ show(0);
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--trace', default='working/lunacy.fxt')
-    named = argparse.ArgumentParser(add_help=False)
-    named.add_argument('--values', action='store_true', help='name values by SSA value, not e-class')
     sub = parser.add_subparsers(dest='command', required=True)
     listing = sub.add_parser('list')
     listing.add_argument('--line', type=int)
-    dumping = sub.add_parser('dump', parents=[named])
+    dumping = sub.add_parser('dump')
     dumping.add_argument('graph', type=int)
     dumping.add_argument('--group', action='store_true', help='one line per run of Phis, Incomings or Upsilons')
-    sub.add_parser('dot', parents=[named]).add_argument('graph', type=int)
-    page = sub.add_parser('html', parents=[named])
+    sub.add_parser('dot').add_argument('graph', type=int)
+    page = sub.add_parser('html')
     page.add_argument('region', type=int)
     page.add_argument('-o', '--output')
-    sub.add_parser('unions').add_argument('graph', type=int)
     sub.add_parser('stats').add_argument('--pass', dest='pass_', default='build')
     sub.add_parser('phases').add_argument('--top', type=int, default=10)
     args = parser.parse_args()
@@ -292,11 +269,9 @@ def main():
         for g in graphs(tp, where):
             print(f"{g.graph:>6} {g.region:>6} {getattr(g, 'pass'):<10} {g.line:>5} {g.entry:>6} {g.nodes:>6} {g.insts:>6}")
     elif args.command == 'dump':
-        nodes, classes = load(tp, args.graph)
-        print(dump(nodes, namer(classes, args.values), args.group))
+        print(dump(load(tp, args.graph), NAMING, args.group))
     elif args.command == 'dot':
-        nodes, classes = load(tp, args.graph)
-        print(dot(nodes, namer(classes, args.values), None))
+        print(dot(load(tp, args.graph), NAMING, None))
     elif args.command == 'stats':
         # Every graph of the pass: its instructions and their uses, by kind.
         rows = tp.query(f"SELECT i.op, i.uses, i.defs FROM ssa_inst i JOIN ssa_rebuild r USING (graph) WHERE r.pass = '{args.pass_}'")
@@ -353,19 +328,12 @@ def main():
         print(f"slowest regions: construction, cleanup rounds traced")
         for spent, region, rounds in sorted(regions, reverse=True)[:args.top]:
             print(f"  region {region:<5} {ms(spent)}  {rounds}")
-    elif args.command == 'unions':
-        nodes, classes = load(tp, args.graph)
-        found = unions(nodes, classes)
-        for node, eclass, variables in found:
-            print(f"n{node} {eclass}: {' '.join(variables)}")
-        if not found:
-            print("no Phis or Incomings of one node share an e-class")
     else:
         steps, before = [], None
         for g in graphs(tp, f"WHERE region = {args.region}"):
-            nodes, classes = load(tp, g.graph)
+            nodes = load(tp, g.graph)
             steps.append({'graph': g.graph, 'pass': getattr(g, 'pass'), 'line': g.line, 'entry': g.entry,
-                          'nodes': g.nodes, 'insts': g.insts, 'svg': svg(dot(nodes, namer(classes, args.values), before))})
+                          'nodes': g.nodes, 'insts': g.insts, 'svg': svg(dot(nodes, NAMING, before))})
             before = nodes
         if not steps:
             sys.exit(f"no graphs of region {args.region}")
