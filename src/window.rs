@@ -277,6 +277,33 @@ impl<T> Twin for T {
     }
 }
 
+/// A window op fused with the op producing one of its operands: one op doing what both did, for
+/// the region's SSA to put in the op's place. An op fuses where an impl for its type says, the
+/// default never, so what an op can fuse with is said where it is declared.
+pub trait Fuse {
+    /// This op, its `operand`th operand produced by `producer`, as one op, if it has one.
+    fn fuse(&self, operand: usize, producer: &dyn Window) -> Option<Fused>;
+}
+
+impl<T> Fuse for T {
+    default fn fuse(&self, _operand: usize, _producer: &dyn Window) -> Option<Fused> {
+        None
+    }
+}
+
+/// A fused op, and where each of its operands is: one of the fused op's own, or one of its
+/// producer's.
+pub struct Fused {
+    pub op: Rc<dyn Window>,
+    pub operands: SmallVec<[Operand; WINDOW]>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Operand {
+    Own(usize),
+    Producer(usize),
+}
+
 /// A copy&patch window op, as stored in `Residual::ExecWindow`.
 pub trait Window: std::fmt::Debug {
     fn name(&self) -> &'static str;
@@ -349,6 +376,12 @@ pub trait Window: std::fmt::Debug {
     fn twin(&self) -> Option<Rc<dyn Window>> {
         None
     }
+    /// It, its `operand`th operand produced by `producer`, as one op, if it has one. See `Fuse`.
+    fn fuse(&self, _operand: usize, _producer: &dyn Window) -> Option<Fused> {
+        None
+    }
+    /// It, as `Any`, for a `Fuse` impl to know its producer by type.
+    fn as_any(&self) -> &dyn std::any::Any;
     /// Run the body on the window `w` at `skip`, with the captures from `self`.
     unsafe fn run<'src, 'intern>(
         &self,
@@ -943,6 +976,8 @@ macro_rules! windowed {
             fn arity(&self) -> usize { Self::ARITY }
             fn doubles(&self) -> u8 { 0 $(| $crate::window::windowed!(@bit $if, $ii))* $(| $crate::window::windowed!(@bit $of, $oi))* }
             fn twin(&self) -> Option<std::rc::Rc<dyn $crate::window::Window>> { <Self as $crate::window::Twin>::twin(self) }
+            fn fuse(&self, operand: usize, producer: &dyn $crate::window::Window) -> Option<$crate::window::Fused> { <Self as $crate::window::Fuse>::fuse(self, operand, producer) }
+            fn as_any(&self) -> &dyn std::any::Any { self }
             fn stencil(&self, skip: usize) -> usize {
                 assert!(skip + Self::ARITY <= $crate::window::WINDOW, "{} at {skip} overruns the window", stringify!($name));
                 Self::__stencil_at(skip)
@@ -2396,6 +2431,44 @@ mod tests {
             want[skip] = values[skip + 1] + values[skip + 2];
             assert_eq!(out.map(|v| v.as_number()), want.map(Some), "Add at {skip}");
         }
+    }
+
+    /// A bit op of a loaded constant, fused with the load, computes what it did: its copy and its
+    /// fused op's copy leave the same result, for each argument in each encoding.
+    fn fused_bit_op<const OP: u8, const INT: bool>(image: &Image) {
+        use crate::library::BitBinary;
+        let flush = Flush::new(&whole_window());
+        let boxed = |n: i32| if INT { LBoxed::from_int(n) } else { LBoxed::from_double(n as f64) };
+        let run = |op: &dyn Window, w: Regs<'static, 'static>, result: usize| {
+            let exec = unsafe { assemble(image, &[(op, 0), (&flush, 0)], &[0xc3]) }.unwrap();
+            let mut out = [LBoxed::NIL; WINDOW];
+            unsafe { enter(&exec, core::ptr::null_mut(), out.as_mut_ptr(), w, [0.0; WINDOW]) };
+            out[result].bits()
+        };
+        for x in [0, 1, -1, 37, 0x1234_5678, i32::MIN, i32::MAX] {
+            for k in [0, 1, 5, 31, 32, -3, 0x0f0f_0f0f] {
+                let binary = BitBinary::<OP, INT, INT>::new(&[0, 1, 2]);
+                let load = crate::generators::LoadK::new(boxed(k).bits(), &[1]);
+                let fused = Fuse::fuse(&binary, 1, &load).expect("a bit op fuses with a loaded constant");
+                assert_eq!(fused.op.operands(), &[0, 2]);
+                let mut w = [LBoxed::NIL; WINDOW];
+                (w[0], w[1]) = (boxed(x), boxed(k));
+                let mut once = [LBoxed::NIL; WINDOW];
+                once[0] = boxed(x);
+                let want = run(&binary, w, 2);
+                assert_ne!(want, LBoxed::NIL.bits(), "op {OP} wrote its result");
+                assert_eq!(run(&*fused.op, once, 1), want, "op {OP} of {x} and {k}, integers {INT}");
+            }
+        }
+    }
+
+    #[test]
+    fn fused_bit_ops_compute_what_they_did() {
+        let image = Image::load().unwrap();
+        macro_rules! ops {
+            ($($op:literal)*) => { $( fused_bit_op::<$op, true>(&image); fused_bit_op::<$op, false>(&image); )* };
+        }
+        ops!(0 1 2 3 4 5 6 7);
     }
 
     #[test]

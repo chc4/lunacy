@@ -1316,6 +1316,7 @@ mod tests {
         fn operands(&self) -> &[usize] { self.0.operands() }
         fn accesses(&self) -> &'static [Access] { self.0.accesses() }
         fn memory(&self) -> crate::window::Memory { self.0.memory() }
+        fn as_any(&self) -> &dyn std::any::Any { self.0.as_any() }
         fn captures(&self) -> crate::window::Captures { self.0.captures() }
         fn arity(&self) -> usize { self.0.arity() }
         fn stencil(&self, skip: usize) -> usize { self.0.stencil(skip) }

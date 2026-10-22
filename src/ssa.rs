@@ -132,6 +132,9 @@ pub struct Inst {
     pub op: JitResidual,
     pub uses: Vec<Value>,
     pub defs: Vec<(Var, Value)>,
+    /// A residual's frame's offset in the region's frame, which its slots are named from: its
+    /// operand `s` is the region's slot `offset + s`.
+    pub offset: usize,
 }
 
 /// The residuals `start..end` of a block, which run in order once the first does.
@@ -420,6 +423,7 @@ impl Ssa {
         }).collect();
         let mut segment_at: Vec<BTreeMap<usize, NodeId>> = vec![BTreeMap::new(); blocks.len()];
         let mut touches: Vec<Vec<Touch>> = Vec::with_capacity(blocks.len());
+        let mut offsets: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
         for (b, block) in blocks.iter().enumerate() {
             let residuals = block.residuals;
             let mut starts = BTreeSet::from([0]);
@@ -439,11 +443,14 @@ impl Ssa {
                 nodes.push(Node { kind: NodeKind::Ebb(Ebb { block: block.id, start, end }), insts: Vec::new(), succs: Vec::new(), labels: Vec::new(), preds: Vec::new() });
             }
             let mut offset = block.offset;
+            let mut at = Vec::with_capacity(residuals.len());
             touches.push(residuals.iter().map(|res| {
-                let at = offset;
+                at.push(offset);
+                let touched = touch(res, offset);
                 offset = offset_past(res, offset);
-                touch(res, at)
+                touched
             }).collect());
+            offsets.push(at);
         }
 
         // The edges.
@@ -653,6 +660,7 @@ impl Ssa {
                         upsilons_at = ssa.nodes[node].insts.len();
                     }
                     let inst = ssa.inst(JitResidual::Residual(res.clone()), uses, defs);
+                    ssa.insts[inst].offset = offsets[index[&block]][start + i];
                     ssa.nodes[node].insts.push(inst);
                     // A move renames.
                     if let Residual::ExecWindow(w) = res && w.name() == "Move" {
@@ -686,6 +694,21 @@ impl Ssa {
         ssa
     }
 
+    /// The value an instruction uses for the slot its residual's operand `slot` names.
+    pub fn operand_use(&self, inst: InstId, slot: usize) -> Option<Value> {
+        let inst = &self.insts[inst];
+        let var = Var::Slot(slot.wrapping_add(inst.offset));
+        inst.uses.iter().copied().find(|&value| self.values[value.0 as usize].1 == var)
+    }
+
+    /// Make instruction `at` `op`, using `uses`, in place: its definitions stay as they are. A
+    /// `Nop` uses nothing. See `crate::ssa_passes`.
+    pub fn become_op(&mut self, at: InstId, op: JitResidual, uses: Vec<Value>) {
+        let inst = &mut self.insts[at];
+        inst.uses = if matches!(op, JitResidual::Nop) { Vec::new() } else { uses };
+        inst.op = op;
+    }
+
     /// A value's e-class.
     pub fn class(&self, value: Value) -> EClass {
         self.classes[value.0 as usize]
@@ -717,7 +740,7 @@ impl Ssa {
             self.values.push((id, self.vars[var]));
             (self.vars[var], Value(self.values.len() as u32 - 1))
         }).collect();
-        self.insts.push(Inst { op, uses, defs });
+        self.insts.push(Inst { op, uses, defs, offset: 0 });
         id
     }
 

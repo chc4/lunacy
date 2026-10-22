@@ -9,10 +9,11 @@
 //! definition dominates its uses, so a pass waiting on them is then told `Done`: past that, it can
 //! reason about all of them, or none.
 //!
-//! Rewrites are held until the walk ends. A rewrite of residuals goes to a `Rewriter`, the first
-//! claim on an instruction winning; a merge of e-classes is applied to the graph. `fixpoint` runs
-//! passes until a round changes nothing, rebuilding after residual rewrites, which derive the
-//! graph anew.
+//! Rewrites are held until the walk ends, the first claim on an instruction winning. A merge of
+//! e-classes, a fusion and a removal are made to the graph in place: a fused op's uses are the SSA
+//! values it reads, wherever their slots are by then, which lowering the graph out of SSA will
+//! have to keep. An insertion or a replacement of residuals goes to a `Rewriter`, and is a rebuild,
+//! which derives the graph anew. `fixpoint` runs passes until a round changes nothing.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ops::{Coroutine, CoroutineState};
@@ -22,8 +23,8 @@ use rustc_hash::FxBuildHasher;
 
 use crate::jit::is_guard;
 use crate::specialize::Residual;
-use crate::ssa::{EClass, InstId, JitResidual, NodeId, Rewriter, Ssa, Var};
-use crate::window::Memory;
+use crate::ssa::{EClass, InstId, JitResidual, NodeId, Rewriter, Ssa, Value, Var};
+use crate::window::{Memory, Operand};
 
 /// What a pass asks the pass manager.
 #[derive(Clone)]
@@ -50,6 +51,9 @@ pub enum Rewrite {
     InsertBefore(InstId, Residual),
     Replace(InstId, JitResidual),
     Remove(InstId),
+    /// The window op at the instruction, its `operand`th operand produced by the window op at
+    /// `producer`, as one op, if it fuses with it (`Window::fuse`): `Ok`, or `Refused`.
+    Fuse { at: InstId, operand: usize, producer: InstId },
 }
 
 #[derive(Clone)]
@@ -65,14 +69,17 @@ pub enum Answer {
     Done,
     Ok,
     Taken,
+    Refused,
 }
 
-/// An instruction: what it does, and the e-classes it defines, each of a variable, and uses.
+/// An instruction: what it does, and the e-classes it defines, each of a variable, and uses; for a
+/// window op, also the e-class of each operand it reads.
 #[derive(Clone)]
 pub struct InstView {
     pub op: JitResidual,
     pub defs: Vec<(Var, EClass)>,
     pub uses: Vec<EClass>,
+    pub operands: Vec<Option<EClass>>,
 }
 
 /// A pass, boxed. A copy of it is made for each instruction it accepts.
@@ -91,6 +98,8 @@ impl<C: Coroutine<Answer, Yield = Ask, Return = ()> + Clone + Unpin + 'static> P
 pub struct Rewrites {
     pub rewriter: Rewriter,
     pub same: Vec<(EClass, EClass)>,
+    /// Instructions to become another op in place, using the values given: a fusion, or a `Nop`.
+    pub become_op: Vec<(InstId, JitResidual, Vec<Value>)>,
 }
 
 /// Run `passes` over `ssa` in one walk, and what they rewrote.
@@ -105,11 +114,15 @@ pub fn fixpoint(mut ssa: Ssa, passes: &[fn() -> Box<dyn Pass>], mut changed: imp
     loop {
         let rewrites = run(&ssa, passes.iter().map(|pass| pass()).collect());
         let merged = ssa.merge_classes(&rewrites.same);
+        let became = !rewrites.become_op.is_empty();
+        for (at, op, uses) in rewrites.become_op {
+            ssa.become_op(at, op, uses);
+        }
         let rewritten = !rewrites.rewriter.is_empty();
         if rewritten {
             ssa = ssa.rebuild(&rewrites.rewriter);
         }
-        if !merged && !rewritten {
+        if !merged && !became && !rewritten {
             return ssa;
         }
         changed(&ssa);
@@ -241,12 +254,23 @@ impl<'a> Manager<'a> {
         }
     }
 
-    fn view(&self, inst: InstId) -> InstView {
-        let inst = &self.ssa.insts[inst];
+    fn view(&self, at: InstId) -> InstView {
+        let ssa = self.ssa;
+        let inst = &ssa.insts[at];
+        let operands = match &inst.op {
+            JitResidual::Residual(Residual::ExecWindow(w)) => w
+                .operands()
+                .iter()
+                .zip(w.accesses())
+                .map(|(&slot, access)| access.reads().then(|| ssa.operand_use(at, slot)).flatten().map(|value| ssa.class(value)))
+                .collect(),
+            _ => Vec::new(),
+        };
         InstView {
             op: inst.op.clone(),
-            defs: inst.defs.iter().map(|&(var, value)| (var, self.ssa.class(value))).collect(),
-            uses: inst.uses.iter().map(|&value| self.ssa.class(value)).collect(),
+            defs: inst.defs.iter().map(|&(var, value)| (var, ssa.class(value))).collect(),
+            uses: inst.uses.iter().map(|&value| ssa.class(value)).collect(),
+            operands,
         }
     }
 
@@ -256,19 +280,48 @@ impl<'a> Manager<'a> {
                 self.rewrites.same.push((*a, *b));
                 return Answer::Ok;
             }
-            Rewrite::InsertBefore(at, _) | Rewrite::Replace(at, _) | Rewrite::Remove(at) => *at,
+            Rewrite::InsertBefore(at, _) | Rewrite::Replace(at, _) | Rewrite::Remove(at) | Rewrite::Fuse { at, .. } => *at,
         };
-        if !self.claimed.insert(at) {
+        if self.claimed.contains(&at) {
             return Answer::Taken;
         }
         let rewriter = &mut self.rewrites.rewriter;
         match rewrite {
             Rewrite::InsertBefore(at, res) => rewriter.insert_before(at, res),
             Rewrite::Replace(at, op) => rewriter.replace(at, op),
-            Rewrite::Remove(at) => rewriter.remove(at),
+            Rewrite::Remove(at) => self.rewrites.become_op.push((at, JitResidual::Nop, Vec::new())),
+            Rewrite::Fuse { at, operand, producer } => match self.fuse(at, operand, producer) {
+                Some(fused) => self.rewrites.become_op.push(fused),
+                None => return Answer::Refused,
+            },
             Rewrite::Same(..) => unreachable!(),
         }
+        self.claimed.insert(at);
         Answer::Ok
+    }
+
+    /// The window op at `at` fused with the one at `producer` producing its `operand`th operand,
+    /// using what each of its operands reads: the value at `at`, or the value at `producer`.
+    fn fuse(&self, at: InstId, operand: usize, producer: InstId) -> Option<(InstId, JitResidual, Vec<Value>)> {
+        let ssa = self.ssa;
+        let window = |inst: InstId| match &ssa.insts[inst].op {
+            JitResidual::Residual(Residual::ExecWindow(w)) => Some(w.clone()),
+            _ => None,
+        };
+        let (consumer, made) = (window(at)?, window(producer)?);
+        let fused = consumer.fuse(operand, &*made)?;
+        let mut uses = Vec::new();
+        for (i, (source, access)) in fused.operands.iter().zip(fused.op.accesses()).enumerate() {
+            if !access.reads() {
+                continue;
+            }
+            let value = match *source {
+                Operand::Own(own) => ssa.operand_use(at, consumer.operands()[own]),
+                Operand::Producer(of) => ssa.operand_use(producer, made.operands()[of]),
+            };
+            uses.push(value.unwrap_or_else(|| panic!("fused {}'s operand {i} reads no value", fused.op.name())));
+        }
+        Some((at, JitResidual::Residual(Residual::ExecWindow(fused.op)), uses))
     }
 }
 
@@ -296,6 +349,26 @@ fn pure(op: &JitResidual) -> bool {
         JitResidual::Residual(Residual::Emit(e)) => !e.selects(),
         _ => false,
     }
+}
+
+/// A pure window op fuses with the op producing one of its operands, if they fuse
+/// (`Window::fuse`): the producer, if it has no other use, is then a dead definition.
+pub fn fusions() -> Box<dyn Pass> {
+    Box::new(
+        #[coroutine]
+        |_: Answer| {
+            let Answer::At(at) = yield Ask::Accept(|op| pure(op) && matches!(op, JitResidual::Residual(Residual::ExecWindow(_)))) else { return };
+            let Answer::Inst(view) = yield Ask::Inst(at) else { return };
+            for (operand, class) in view.operands.into_iter().enumerate() {
+                let Some(class) = class else { continue };
+                let Answer::Defs(defs) = yield Ask::Defs(class) else { return };
+                let [producer] = defs[..] else { continue };
+                if let Answer::Ok = yield Ask::Rewrite(Rewrite::Fuse { at, operand, producer }) {
+                    return;
+                }
+            }
+        },
+    )
 }
 
 /// A pure residual whose one output's e-class is never used is removed.
@@ -416,6 +489,38 @@ mod tests {
         let ops: Vec<String> = ssa.insts.iter().filter(|inst| matches!(inst.op, JitResidual::Residual(_))).map(|inst| inst.op.to_string()).collect();
         assert_eq!(ops.iter().filter(|op| op.contains("Konst")).count(), 1);
         assert_eq!(ops.len(), 3);
+    }
+
+    #[test]
+    fn loaded_constant_fuses_into_its_bit_op() {
+        use crate::library::{BitBinary, BitBinaryK};
+        const LSHIFT: u8 = 3;
+        let k = crate::generators::LoadK::new(LBoxed::from_int(8).bits(), &[2]);
+        let residuals = [exec(k), exec(BitBinary::<LSHIFT, true, true>::new(&[1, 2, 3])), exec(Store::new(&[3])), exec(Konst::new(&[2])), thunk()];
+        let built = Ssa::build(&[block(0, &residuals)]);
+        let shifted = built.insts.iter().position(|inst| inst.op.to_string().contains("BitBinary")).unwrap();
+        let x = built.operand_use(shifted, 1).unwrap();
+        let ssa = fixpoint(built, &[fusions, dead_defs], |_| {});
+        ssa.verify();
+        let fused = &ssa.insts[shifted];
+        let JitResidual::Residual(Residual::ExecWindow(w)) = &fused.op else { panic!("a window op") };
+        let fused_op = w.as_any().downcast_ref::<BitBinaryK<LSHIFT, true>>().expect("BitBinaryK");
+        assert_eq!(fused_op.y, 8);
+        assert_eq!(fused.uses, vec![x]);
+        // The constant, used by nothing else, is gone.
+        assert!(ssa.insts.iter().all(|inst| !inst.op.to_string().contains("LoadK")));
+    }
+
+    #[test]
+    fn constant_an_exit_needs_stays_after_fusing() {
+        use crate::library::BitBinary;
+        const LSHIFT: u8 = 3;
+        let k = crate::generators::LoadK::new(LBoxed::from_int(8).bits(), &[2]);
+        let residuals = [exec(k), exec(BitBinary::<LSHIFT, true, true>::new(&[1, 2, 3])), thunk()];
+        let ssa = fixpoint(Ssa::build(&[block(0, &residuals)]), &[fusions, dead_defs], |_| {});
+        ssa.verify();
+        assert!(ssa.insts.iter().any(|inst| inst.op.to_string().contains("BitBinaryK")));
+        assert!(ssa.insts.iter().any(|inst| inst.op.to_string().contains("LoadK")));
     }
 
     #[test]

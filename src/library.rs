@@ -577,6 +577,33 @@ crate::window::windowed!(BitUnary, [], [OP: u8, X: bool], |owner, state, base, t
 crate::window::windowed!(BitBinary, [], [OP: u8, X: bool, Y: bool], |owner, state, base, tag| (x, y, out r) {
     *r = LBoxed::from_int_tagged(bit2::<OP>(bit_arg::<X>(x, tag), bit_arg::<Y>(y, tag)), tag);
 });
+// `BitBinary` of a number and a constant, `y`: a `BitBinary` of a loaded constant fuses into it.
+crate::window::windowed!(BitBinaryK, [y: i32], [OP: u8, X: bool], |owner, state, base, tag| (x, out r) {
+    *r = LBoxed::from_int_tagged(bit2::<OP>(bit_arg::<X>(x, tag), y), tag);
+});
+
+impl<const OP: u8, const X: bool, const Y: bool> crate::window::Fuse for BitBinary<OP, X, Y> {
+    fn fuse(&self, operand: usize, producer: &dyn crate::window::Window) -> Option<crate::window::Fused> {
+        use crate::window::Operand::Own;
+        if operand != 1 {
+            return None;
+        }
+        let load = producer.as_any().downcast_ref::<crate::generators::LoadK>()?;
+        // SAFETY: a `LoadK`'s bits are a constant's boxed value, which lives as long as its
+        // prototype.
+        let k = unsafe { LBoxed::from_bits(load.bits) };
+        // The constant as the op reads its second argument: in the integer encoding if `Y`.
+        let y = match (Y, k.unbox()) {
+            (true, LValue::Integer(i)) => i,
+            (false, LValue::Integer(i)) => to_bit(i as f64),
+            (false, LValue::Double(n)) => to_bit(n.0),
+            _ => return None,
+        };
+        let [x, _, r] = self.operands[..] else { unreachable!("BitBinary's operands") };
+        Some(crate::window::Fused { op: std::rc::Rc::new(BitBinaryK::<OP, X>::new(y, &[x, r])), operands: smallvec::smallvec![Own(0), Own(2)] })
+    }
+}
+
 // A folding bit op of three and of four numbers, all in the integer encoding if `INTS`.
 crate::window::windowed!(BitTernary, [], [OP: u8, INTS: bool], |owner, state, base, tag| (x, y, z, out r) {
     *r = LBoxed::from_int_tagged(bit2::<OP>(bit2::<OP>(bit_arg::<INTS>(x, tag), bit_arg::<INTS>(y, tag)), bit_arg::<INTS>(z, tag)), tag);
