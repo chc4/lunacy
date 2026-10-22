@@ -202,8 +202,9 @@ impl Packed {
     }
 }
 
-/// The window: the value each register holds, the slots naming each value, and which of those
-/// slots are dirty. See Note [Window allocation].
+/// What the window registers hold at a point in the code. The allocator keeps it to emit only the
+/// loads, stores and moves that change it, and a block is entered with the one its jumps bring
+/// about. See Note [Window allocation].
 #[derive(Debug, Clone, Default)]
 pub struct Cache {
     /// The value each register holds, by an id local to this window.
@@ -212,7 +213,7 @@ pub struct Cache {
     /// registers holding a value. See Note [Unboxed doubles].
     unboxed: u8,
     /// The value each named slot has. Several slots may name one value.
-    names: SmallVec<[(usize, u32); WINDOW]>,
+    names: std::collections::BTreeMap<usize, u32>,
     /// Named slots whose stack home is stale.
     dirty: SmallVec<[usize; WINDOW]>,
     /// The id of the next value.
@@ -267,11 +268,11 @@ impl Cache {
             let (Some(slot), Some(value)) = (regs[reg], entry.regs[reg]) else { continue };
             for other in 0..equal.len() {
                 if same(equal, slot, other) && entry.value(other).is_none() {
-                    entry.names.push((other, value));
+                    entry.names.insert(other, value);
                 }
             }
         }
-        entry.dirty = entry.names.iter().map(|&(slot, _)| slot).filter(|&slot| from.dirty.contains(&slot) || dirty.contains(slot)).collect();
+        entry.dirty = entry.names.keys().copied().filter(|&slot| from.dirty.contains(&slot) || dirty.contains(slot)).collect();
         entry
     }
 
@@ -292,12 +293,12 @@ impl Cache {
 
     /// The value `slot` names, if a register holds it.
     fn value(&self, slot: usize) -> Option<u32> {
-        self.names.iter().find(|&&(s, _)| s == slot).map(|&(_, value)| value)
+        self.names.get(&slot).copied()
     }
 
     /// The slots naming `value`.
     fn named(&self, value: u32) -> impl Iterator<Item = usize> + '_ {
-        self.names.iter().filter(move |&&(_, v)| v == value).map(|&(slot, _)| slot)
+        self.names.iter().filter(move |&(_, &v)| v == value).map(|(&slot, _)| slot)
     }
 
     /// Whether `reg` holds the value `slot` names.
@@ -355,7 +356,7 @@ impl Cache {
             Some(value) => value,
             None => {
                 let value = self.fresh();
-                self.names.push((slot, value));
+                self.names.insert(slot, value);
                 value
             },
         }));
@@ -370,9 +371,8 @@ impl Cache {
 
     /// `reg` holds a new value for `slot`, which becomes dirty. The old value keeps its other names.
     fn write(&mut self, reg: usize, slot: usize, unboxed: bool) {
-        self.names.retain(|name| name.0 != slot);
         let value = self.fresh();
-        self.names.push((slot, value));
+        self.names.insert(slot, value);
         self.regs[reg] = Some(value);
         self.unboxed = (self.unboxed & !(1 << reg)) | (u8::from(unboxed) << reg);
         if !self.dirty.contains(&slot) {
@@ -384,9 +384,9 @@ impl Cache {
     /// Drop the names of values no register holds, and empty registers whose value has no name.
     fn prune(&mut self) {
         let regs = self.regs;
-        self.names.retain(|name| regs.contains(&Some(name.1)));
+        self.names.retain(|_, value| regs.contains(&Some(*value)));
         for reg in 0..WINDOW {
-            if self.regs[reg].is_some_and(|value| !self.names.iter().any(|&(_, v)| v == value)) {
+            if self.regs[reg].is_some_and(|value| !self.names.values().any(|&v| v == value)) {
                 self.regs[reg] = None;
                 self.unboxed &= !(1 << reg);
             }
@@ -395,7 +395,7 @@ impl Cache {
 
     /// Each named slot, with the first register holding its value.
     fn slots(&self) -> impl Iterator<Item = (usize, usize)> + '_ {
-        self.names.iter().filter_map(|&(slot, value)| self.regs.iter().position(|&v| v == Some(value)).map(|reg| (reg, slot)))
+        self.names.iter().filter_map(|(&slot, &value)| self.regs.iter().position(|&v| v == Some(value)).map(|reg| (reg, slot)))
     }
 
     /// Each value held, with the first register holding it and the slots naming it.
@@ -573,7 +573,7 @@ impl WindowAlloc {
         }
         parallel_move(&mut moves, &mut emits);
         emits.extend(copies.into_iter().map(|(dst, src)| Emit::Move { dst, src }));
-        let named: SmallVec<[usize; WINDOW]> = after.names.iter().map(|&(slot, _)| slot).collect();
+        let named: SmallVec<[usize; WINDOW]> = after.names.keys().copied().collect();
         after.dirty.retain(|slot| named.contains(slot));
         self.cache = after;
         emits
@@ -600,8 +600,7 @@ impl WindowAlloc {
             self.cache.dirty.retain(|slot| *slot != src);
         }
         if src != dst {
-            self.cache.names.retain(|name| name.0 != dst);
-            self.cache.names.push((dst, value));
+            self.cache.names.insert(dst, value);
             if !self.cache.dirty.contains(&dst) {
                 self.cache.dirty.push(dst);
             }
@@ -619,7 +618,7 @@ impl WindowAlloc {
 
     /// Drop `slots` from the window without storing them: their values are dead.
     pub fn forget(&mut self, slots: &Slots) {
-        self.cache.names.retain(|name| !slots.contains(name.0));
+        self.cache.names.retain(|&slot, _| !slots.contains(slot));
         self.cache.dirty.retain(|slot| !slots.contains(*slot));
         self.cache.prune();
     }
@@ -695,7 +694,7 @@ impl WindowAlloc {
                 after.dirty.retain(|s| s != slot);
             }
         }
-        let named: SmallVec<[usize; WINDOW]> = after.names.iter().map(|&(slot, _)| slot).collect();
+        let named: SmallVec<[usize; WINDOW]> = after.names.keys().copied().collect();
         for slot in &after.dirty {
             assert!(named.contains(slot), "dirty slot {slot} dropped without a store");
         }

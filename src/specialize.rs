@@ -3472,7 +3472,7 @@ impl Context {
 
     /// Whether a trip falsifies something it knows. See Note [Watched tables].
     fn trips(&self) -> bool {
-        // A call site keeps its context as it was made, which may be unsettled.
+        // Settled, so the facts of classes nothing reaches any more don't count.
         let mut values = self.values.clone();
         values.settle();
         values.all_facts().any(|fact| !fact.survives_trip())
