@@ -69,6 +69,8 @@ pub enum JitResidual {
     Phi(Var),
     /// Stores the value it uses into the shadow variable of `phi`, which it doesn't use.
     Upsilon { phi: Value },
+    /// Nothing: an instruction a `Rewriter` removes becomes one, and a rebuild drops it.
+    Nop,
 }
 
 impl JitResidual {
@@ -102,6 +104,7 @@ impl std::fmt::Display for JitResidual {
             JitResidual::Incoming(var) => write!(f, "incoming {var}"),
             JitResidual::Phi(var) => write!(f, "phi {var}"),
             JitResidual::Upsilon { phi } => write!(f, "upsilon ^{phi}"),
+            JitResidual::Nop => write!(f, "nop"),
         }
     }
 }
@@ -300,6 +303,16 @@ pub struct Ssa {
     pub idom: Vec<NodeId>,
     /// The variables, in order: the stack slots, then the state.
     pub vars: Vec<Var>,
+    /// The region's blocks, the entry first, which a rebuild walks.
+    pub blocks: Vec<BlockInfo>,
+}
+
+/// A block of a region, as a rebuild needs it: its pc, and its frame offset where it is entered.
+#[derive(Debug, Clone, Copy)]
+pub struct BlockInfo {
+    pub id: BlockId,
+    pub pc: usize,
+    pub offset: usize,
 }
 
 const START: NodeId = 0;
@@ -465,7 +478,15 @@ impl Ssa {
             }
         }
 
-        let mut ssa = Ssa { nodes, insts: Vec::new(), values: Vec::new(), exposed: exposed.iter().map(|&b| blocks[b].id).collect(), idom, vars };
+        let mut ssa = Ssa {
+            nodes,
+            insts: Vec::new(),
+            values: Vec::new(),
+            exposed: exposed.iter().map(|&b| blocks[b].id).collect(),
+            idom,
+            vars,
+            blocks: blocks.iter().map(|block| BlockInfo { id: block.id, pc: block.pc, offset: block.offset }).collect(),
+        };
         let mut phi_values: Vec<HashMap<usize, Value, FxBuildHasher>> = vec![HashMap::default(); ssa.nodes.len()];
         for node in 0..ssa.nodes.len() {
             for &var in &phis[node] {
@@ -626,6 +647,111 @@ impl Ssa {
                 assert!(upsilons.contains_key(&inst.defs[0].1), "{} stored into by no Upsilon", inst.defs[0].1);
             }
         }
+    }
+}
+
+/// Rewrites of a graph's residuals, held until a rebuild applies them all in one forward walk.
+/// See docs/jit-ssa-rewriter.md.
+#[derive(Default)]
+pub struct Rewriter {
+    /// The residuals inserted before each instruction, in the order they were inserted.
+    before: HashMap<InstId, Vec<Residual>, FxBuildHasher>,
+    replaced: HashMap<InstId, JitResidual, FxBuildHasher>,
+}
+
+impl Rewriter {
+    /// Insert `res` before instruction `at`, after what was inserted there already. A guard goes
+    /// in with its side exit, by `insert_guard_before`.
+    pub fn insert_before(&mut self, at: InstId, res: Residual) {
+        assert!(!is_guard(&res), "a guard inserted without its side exit: {res}");
+        self.before.entry(at).or_default().push(res);
+    }
+
+    /// Insert `guard` and its side exit `exit` before instruction `at`.
+    pub fn insert_guard_before(&mut self, at: InstId, guard: Residual, exit: Residual) {
+        assert!(is_guard(&guard), "not a guard: {guard}");
+        self.before.entry(at).or_default().extend([guard, exit]);
+    }
+
+    /// Replace instruction `at` with `op`: a residual, or `Nop` to remove it.
+    pub fn replace(&mut self, at: InstId, op: JitResidual) {
+        assert!(matches!(op, JitResidual::Residual(_) | JitResidual::Nop), "a residual or a Nop, not {op}");
+        self.replaced.insert(at, op);
+    }
+
+    pub fn remove(&mut self, at: InstId) {
+        self.replace(at, JitResidual::Nop);
+    }
+
+    /// Remove the guard `at` and its side exit, `exit`.
+    pub fn remove_guard(&mut self, at: InstId, exit: InstId) {
+        self.remove(at);
+        self.remove(exit);
+    }
+}
+
+impl Ssa {
+    /// The graph `rewriter`'s rewrites make of this one: the region's blocks rewritten in one walk
+    /// forward from its entry, then built again. A block the walk doesn't reach is dropped. See
+    /// docs/jit-ssa-rewriter.md.
+    pub fn rebuild(&self, rewriter: &Rewriter) -> Ssa {
+        // Each block's residual instructions, in order.
+        let mut of_block: HashMap<BlockId, Vec<InstId>, FxBuildHasher> = HashMap::default();
+        for n in &self.nodes {
+            if let NodeKind::Ebb(Ebb { block, .. }) = n.kind {
+                let insts = of_block.entry(block).or_default();
+                insts.extend(n.insts.iter().copied().filter(|&inst| matches!(self.insts[inst].op, JitResidual::Residual(_))));
+            }
+        }
+        for at in rewriter.before.keys().chain(rewriter.replaced.keys()) {
+            assert!(matches!(self.insts[*at].op, JitResidual::Residual(_)), "a rewrite of {}, not a residual", self.insts[*at].op);
+        }
+        let info: HashMap<BlockId, BlockInfo, FxBuildHasher> = self.blocks.iter().map(|block| (block.id, *block)).collect();
+        let entry = self.blocks[0];
+        let mut rewritten: Vec<(BlockInfo, Vec<Residual>)> = Vec::new();
+        let mut seen: HashSet<BlockId, FxBuildHasher> = HashSet::default();
+        seen.insert(entry.id);
+        let mut work = std::collections::VecDeque::from([entry]);
+        while let Some(block) = work.pop_front() {
+            let insts = &of_block[&block.id];
+            let mut residuals = Vec::with_capacity(insts.len());
+            for (i, &inst) in insts.iter().enumerate() {
+                let JitResidual::Residual(old) = &self.insts[inst].op else { unreachable!() };
+                let side_exit = i > 0 && insts.get(i - 1).is_some_and(|&prev| matches!(&self.insts[prev].op, JitResidual::Residual(res) if is_guard(res)));
+                assert!(!side_exit || !rewriter.before.contains_key(&inst), "an insertion before a guard's side exit: {old}");
+                residuals.extend(rewriter.before.get(&inst).into_iter().flatten().cloned());
+                match rewriter.replaced.get(&inst) {
+                    None => residuals.push(old.clone()),
+                    Some(JitResidual::Residual(new)) => {
+                        assert!(is_guard(old) || !is_guard(new), "{old} replaced by a guard, {new}: insert the guard with its side exit");
+                        if is_guard(old) && !is_guard(new) {
+                            assert!(matches!(insts.get(i + 1).and_then(|exit| rewriter.replaced.get(exit)), Some(JitResidual::Nop)), "{old} replaced by {new}, its side exit kept");
+                        }
+                        residuals.push(new.clone());
+                    }
+                    Some(_) => {
+                        if is_guard(old) {
+                            assert!(matches!(insts.get(i + 1).and_then(|exit| rewriter.replaced.get(exit)), Some(JitResidual::Nop)), "{old} removed, its side exit kept");
+                        }
+                    }
+                }
+            }
+            residuals.truncate(runs_to(&residuals));
+            let last = residuals.last().unwrap_or_else(|| panic!("block {} rewritten to nothing", block.id.0));
+            assert!(!is_guard(last), "block {} ends in a guard", block.id.0);
+            let mut offset = block.offset;
+            for res in &residuals {
+                offset = offset_past(res, offset);
+                for target in jump_targets(res) {
+                    if let Some(&target) = info.get(&target) && seen.insert(target.id) {
+                        work.push_back(BlockInfo { offset, ..target });
+                    }
+                }
+            }
+            rewritten.push((block, residuals));
+        }
+        let blocks: Vec<RegionBlock> = rewritten.iter().map(|(block, residuals)| RegionBlock { id: block.id, pc: block.pc, residuals, offset: block.offset }).collect();
+        Ssa::build(&blocks)
     }
 }
 
@@ -924,5 +1050,168 @@ mod tests {
         assert_eq!(jump.uses.len(), ssa.vars.len());
         assert_eq!(reach(true, false, false), Reach::Inside);
         assert_eq!(reach(false, false, false), Reach::Leaves);
+    }
+
+    /// A block's residual instructions, in order.
+    fn insts_of(ssa: &Ssa, block: usize) -> Vec<InstId> {
+        let in_block = |n: &&Node| matches!(n.kind, NodeKind::Ebb(ebb) if ebb.block == BlockId(block));
+        ssa.nodes.iter().filter(in_block).flat_map(|n| n.insts.iter().copied()).filter(|&i| matches!(ssa.insts[i].op, JitResidual::Residual(_))).collect()
+    }
+
+    /// A block's segments, by their residuals.
+    fn segments(ssa: &Ssa, block: usize) -> Vec<(usize, usize)> {
+        ssa.nodes.iter().filter_map(|n| match n.kind {
+            NodeKind::Ebb(ebb) if ebb.block == BlockId(block) => Some((ebb.start, ebb.end)),
+            _ => None,
+        }).collect()
+    }
+
+    fn ops(ssa: &Ssa, block: usize) -> Vec<String> {
+        insts_of(ssa, block).iter().map(|&i| ssa.insts[i].op.to_string()).collect()
+    }
+
+    fn blocks_of(ssa: &Ssa) -> Vec<usize> {
+        ssa.blocks.iter().map(|block| block.id.0).collect()
+    }
+
+    fn guarded_block() -> [Residual; 5] {
+        [exec(Move::new(&[0, 1])), guard(1), thunk(), exec(Move::new(&[1, 2])), thunk()]
+    }
+
+    #[test]
+    fn insertion_lengthens_its_segment_and_moves_later_ones() {
+        let residuals = guarded_block();
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        assert_eq!(segments(&ssa, 0), vec![(0, 2), (2, 3), (3, 5)]);
+        let mut rewriter = Rewriter::default();
+        rewriter.insert_before(insts_of(&ssa, 0)[0], exec(Move::new(&[0, 3])));
+        let rebuilt = ssa.rebuild(&rewriter);
+        rebuilt.verify();
+        assert_eq!(segments(&rebuilt, 0), vec![(0, 3), (3, 4), (4, 6)]);
+        // The guard's side exit sees what the insertion defined.
+        let insts = insts_of(&rebuilt, 0);
+        let moved = defined(&rebuilt.insts[insts[0]], Var::Slot(3));
+        assert_eq!(used(&rebuilt, &rebuilt.insts[insts[3]], Var::Slot(3)), moved);
+    }
+
+    #[test]
+    fn inserted_guard_adds_segments() {
+        let residuals = guarded_block();
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let mut rewriter = Rewriter::default();
+        rewriter.insert_guard_before(insts_of(&ssa, 0)[3], guard(2), thunk());
+        let rebuilt = ssa.rebuild(&rewriter);
+        rebuilt.verify();
+        assert_eq!(segments(&rebuilt, 0), vec![(0, 2), (2, 3), (3, 4), (4, 5), (5, 7)]);
+        // The move past the new guard doesn't dominate its side exit.
+        let (exit, after) = (segment(&rebuilt, 0, 4), segment(&rebuilt, 0, 5));
+        assert!(!rebuilt.dominates(after, exit));
+    }
+
+    #[test]
+    fn nop_removes_an_instruction() {
+        let residuals = guarded_block();
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let mut rewriter = Rewriter::default();
+        rewriter.remove(insts_of(&ssa, 0)[3]);
+        let rebuilt = ssa.rebuild(&rewriter);
+        rebuilt.verify();
+        assert_eq!(segments(&rebuilt, 0), vec![(0, 2), (2, 3), (3, 4)]);
+        assert!(rebuilt.insts.iter().all(|inst| !matches!(inst.op, JitResidual::Nop)));
+        assert!(!rebuilt.vars.contains(&Var::Slot(2)));
+    }
+
+    #[test]
+    fn removed_guard_drops_the_block_it_exited_to() {
+        let entry = [guard(0), Residual::Jump(BlockId(1)), Residual::Jump(BlockId(2))];
+        let (exited, passed) = ([thunk()], [thunk()]);
+        let ssa = Ssa::build(&[block(0, &entry), block(1, &exited), block(2, &passed)]);
+        assert_eq!(blocks_of(&ssa), vec![0, 1, 2]);
+        let insts = insts_of(&ssa, 0);
+        let mut rewriter = Rewriter::default();
+        rewriter.remove_guard(insts[0], insts[1]);
+        let rebuilt = ssa.rebuild(&rewriter);
+        rebuilt.verify();
+        assert_eq!(blocks_of(&rebuilt), vec![0, 2]);
+        assert!(segments(&rebuilt, 1).is_empty());
+        assert_eq!(segments(&rebuilt, 0), vec![(0, 1)]);
+    }
+
+    #[test]
+    fn redirected_jump_drops_the_block_it_reached() {
+        let entry = [Residual::Jump(BlockId(1))];
+        let middle = [exec(Move::new(&[0, 1])), Residual::Jump(BlockId(2))];
+        let last = [thunk()];
+        let ssa = Ssa::build(&[block(0, &entry), block(1, &middle), block(2, &last)]);
+        let mut rewriter = Rewriter::default();
+        rewriter.replace(insts_of(&ssa, 0)[0], JitResidual::Residual(Residual::Jump(BlockId(2))));
+        let rebuilt = ssa.rebuild(&rewriter);
+        rebuilt.verify();
+        assert_eq!(blocks_of(&rebuilt), vec![0, 2]);
+        assert!(!rebuilt.vars.contains(&Var::Slot(1)));
+    }
+
+    #[test]
+    fn code_past_a_rewritten_jump_is_dropped() {
+        let residuals = [exec(Move::new(&[0, 1])), guard(1), Residual::Jump(BlockId(1)), exec(Move::new(&[1, 2])), thunk()];
+        let others = [thunk()];
+        let ssa = Ssa::build(&[block(0, &residuals), block(1, &others)]);
+        let mut rewriter = Rewriter::default();
+        rewriter.replace(insts_of(&ssa, 0)[0], JitResidual::Residual(Residual::Jump(BlockId(1))));
+        let rebuilt = ssa.rebuild(&rewriter);
+        rebuilt.verify();
+        assert_eq!(ops(&rebuilt, 0), vec!["jump(1)".to_string()]);
+        assert_eq!(blocks_of(&rebuilt), vec![0, 1]);
+    }
+
+    #[test]
+    fn insertions_before_one_instruction_keep_their_order() {
+        let residuals = [exec(Move::new(&[0, 1])), thunk()];
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let at = insts_of(&ssa, 0)[0];
+        let mut rewriter = Rewriter::default();
+        rewriter.insert_before(at, exec(Move::new(&[0, 5])));
+        rewriter.insert_before(at, exec(Move::new(&[5, 6])));
+        let rebuilt = ssa.rebuild(&rewriter);
+        rebuilt.verify();
+        let insts = insts_of(&rebuilt, 0);
+        assert_eq!(used(&rebuilt, &rebuilt.insts[insts[1]], Var::Slot(5)), defined(&rebuilt.insts[insts[0]], Var::Slot(5)));
+        assert_eq!(segments(&rebuilt, 0), vec![(0, 4)]);
+    }
+
+    #[test]
+    #[should_panic(expected = "an insertion before a guard's side exit")]
+    fn insertion_before_a_side_exit_is_refused() {
+        let residuals = guarded_block();
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let mut rewriter = Rewriter::default();
+        rewriter.insert_before(insts_of(&ssa, 0)[2], exec(Move::new(&[0, 3])));
+        ssa.rebuild(&rewriter);
+    }
+
+    #[test]
+    #[should_panic(expected = "its side exit kept")]
+    fn guard_removed_without_its_side_exit_is_refused() {
+        let residuals = guarded_block();
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let mut rewriter = Rewriter::default();
+        rewriter.remove(insts_of(&ssa, 0)[1]);
+        ssa.rebuild(&rewriter);
+    }
+
+    #[test]
+    #[should_panic(expected = "insert the guard with its side exit")]
+    fn residual_replaced_by_a_guard_is_refused() {
+        let residuals = guarded_block();
+        let ssa = Ssa::build(&[block(0, &residuals)]);
+        let mut rewriter = Rewriter::default();
+        rewriter.replace(insts_of(&ssa, 0)[0], JitResidual::Residual(guard(0)));
+        ssa.rebuild(&rewriter);
+    }
+
+    #[test]
+    #[should_panic(expected = "without its side exit")]
+    fn guard_inserted_alone_is_refused() {
+        Rewriter::default().insert_before(0, guard(0));
     }
 }
