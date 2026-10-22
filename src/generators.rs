@@ -2248,6 +2248,11 @@ pub fn emit_getupval(a: usize, b: usize) -> impl Coroutine<ResumeArg, Yield = Yi
             *dest = state.upvalue_of(owner, &clos, index);
         });
         let ResumeArg::Reach(reach) = (yield YieldOp::Reach(crate::classes::Root::Upvalue(b as u8))) else { unreachable!("a reach") };
+        // A load through the upvalue fills its cell. See Note [Upvalue cells].
+        let fills = match reach {
+            Reach::Upvalue { cell: Some(cell), .. } => Some(cell),
+            _ => None,
+        };
         match reach {
             Reach::Slot(slot) if slot == a as isize => {},
             Reach::Slot(slot) if slot >= 0 => {
@@ -2273,6 +2278,9 @@ pub fn emit_getupval(a: usize, b: usize) -> impl Coroutine<ResumeArg, Yield = Yi
             Reach::Unknown => unreachable!("an upvalue the code can't read"),
         }
         arg = yield YieldOp::LoadUpvalue(a, b);
+        if let Some(cell) = fills {
+            yield YieldOp::CellHolds(cell, a);
+        }
         return arg;
     }
 }
@@ -2341,6 +2349,9 @@ pub fn emit_setupval(a: usize, b: usize) -> impl Coroutine<ResumeArg, Yield = Yi
         arg = yield YieldOp::ExecWindow(Rc::new(SetUpval::new(b, cell, &[a])));
         yield YieldOp::Effect(Effect::SetUpvalue(b));
         yield YieldOp::UpvalueHolds(b, a);
+        if cell != NO_CELL {
+            yield YieldOp::CellHolds(cell, a);
+        }
         arg
     }
 }

@@ -77,6 +77,8 @@ pub enum Root {
     Arg(u8),
     /// A slot of a frame the frame is inlined into, by how many slots below its base it is.
     Outer(u16),
+    /// An upvalue cell of JIT code's activation, by its index. See Note [Upvalue cells].
+    Cell(u8),
 }
 
 /// The field a class's value has, which another class's value is.
@@ -367,9 +369,11 @@ impl<F: ClassFact> Classes<F> {
         self.unsettled = Unsettled(true);
     }
 
-    /// Forget each closure's upvalue field that is neither open nor sealed.
+    /// Forget each closure's upvalue field that is neither open nor sealed, and every upvalue
+    /// cell: an upvalue may be open onto a slot written.
     fn forget_cells(&mut self) {
         self.fields.retain(|&(_, label, target)| !matches!(label, Label::Upvalue(_)) || matches!(target, Target::Open(_) | Target::Sealed(_)));
+        self.roots.retain(|&(root, _)| !matches!(root, Root::Cell(_)));
     }
 
     /// The last field `loc` is reached by, if it holds a class, is a sealed cell.

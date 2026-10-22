@@ -321,6 +321,8 @@ pub enum YieldOp {
     LoadGlobal(usize, usize), // STACK[idx] was just loaded with global CONSTANT[k]. See Note [Field facts]
     LoadUpvalue(usize, usize), // Infrom the executor that STACK[idx]'s type is the same as an UPVALUE[b].
                                // See Note [Fragile information]
+    CellHolds(usize, usize), // The upvalue cell CELL now holds what STACK[idx] does. See Note
+                             // [Upvalue cells]
     Reach(Root), // Resumed with Reach, the most direct way to read what ROOT holds. See Note
                  // [Reaching values]
     UpvalueCell(usize), // Resumed with UPVALUE[idx]'s cell, and whether it holds the value, as
@@ -1415,10 +1417,9 @@ pub enum Residual {
     /// continuations].
     Arrived { a: u16, c: u16, returned: u16 },
     LuaGuard { idx: usize, ptr: *const () },
-    /// The frame of an inlined call of R(A) with B, of a callee whose `max_stack` is `stack`: the
-    /// callee's upvalue cells its entry knows hold their values (Note [Upvalue cells]), and whose
-    /// returns continue compiling `continuation`. See Note [Inlined calls].
-    Inline { a: u16, b: u16, stack: u8, cells: u32, continuation: *const Continuation },
+    /// The frame of an inlined call of R(A) with B, of a callee whose `max_stack` is `stack`, and
+    /// whose returns continue compiling `continuation`. See Note [Inlined calls].
+    Inline { a: u16, b: u16, stack: u8, continuation: *const Continuation },
     /// A sealed inlined call of R(A)'s frame, made, made the frame of a call of its callee's
     /// version `entry`, which returns to the residual after it: each witness `(from, to)` of the
     /// inlined code's region moved to `to` of the call's. See Note [Sealed inlined calls].
@@ -1704,12 +1705,11 @@ pub struct InlineFrame {
     pub passed: SmallVec<[(u16, u16); 2]>,
     /// How much of the frame code past here has made. See Note [Inlined frames].
     pub made: Made,
-    /// The call's B, the callee's parameters and frame size, its cells, and its returns'
-    /// continuation: what makes the frame.
+    /// The call's B, the callee's parameters and frame size, and its returns' continuation: what
+    /// makes the frame.
     pub b: u16,
     pub params: u8,
     pub stack: u8,
-    pub cells: u32,
     pub continuation: *const Continuation,
 }
 
@@ -1730,7 +1730,7 @@ impl InlineFrame {
 
     /// The residual making the rest of the frame, its base moved to it already.
     fn push(&self) -> Residual {
-        Residual::Inline { a: self.a, b: self.stack as u16 + 1, stack: self.stack, cells: self.cells, continuation: self.continuation }
+        Residual::Inline { a: self.a, b: self.stack as u16 + 1, stack: self.stack, continuation: self.continuation }
     }
 
     /// The slots `Enter` moves the base on by to it.
@@ -3248,7 +3248,7 @@ impl Effects {
     fn apply(self, owner: &mut Owner, ctx: &mut Context, captured: &[usize]) {
         // See Note [Upvalue paths].
         if self.0 & Self::CELL.0 != 0 {
-            ctx.values.retain_roots(|root| !matches!(root, Root::Upvalue(_)));
+            ctx.values.retain_roots(|root| !matches!(root, Root::Upvalue(_) | Root::Cell(_)));
             ctx.values.retain_fields(|label, target| !matches!(label, Label::Upvalue(_)) || matches!(target, Target::Open(_)));
         }
         if self.0 & Self::OPAQUE_BIT != 0 {
@@ -3379,13 +3379,17 @@ impl Context {
         // See Note [Upvalue paths].
         if let Effect::SetUpvalue(j) = effect && self.values.sealed(Root::Upvalue(j as u8)) {
             self.values.write(Root::Upvalue(j as u8));
+            if let Some(cell) = self.upvalue_cell(j) {
+                self.values.write(Root::Cell(cell as u8));
+            }
             self.values.retain_fields(|label, target| !matches!(label, Label::Upvalue(_)) || matches!(target, Target::Open(_)));
             self.inlined(Effects::CELL);
             return;
         }
-        // A set of an upvalue may be of a caller's slot. See Note [Inlined calls].
+        // A set of an upvalue may be of a caller's slot, or of another upvalue's. See Notes
+        // [Inlined calls] and [Upvalue cells].
         if matches!(effect, Effect::SetUpvalue(_) | Effect::AnyUpvalue) {
-            self.values.retain_roots(|root| !matches!(root, Root::Outer(_)));
+            self.values.retain_roots(|root| !matches!(root, Root::Outer(_) | Root::Cell(_)));
         }
         match effect {
             Effect::Write(slot) => self.values.write(Root::Slot(slot as u16)),
@@ -3471,7 +3475,7 @@ impl Context {
     fn holds(&self, slot: usize) -> Option<u8> {
         self.values.members(Loc::root(Root::Slot(slot as u16))).into_iter().find_map(|root| match root {
             Root::Upvalue(j) => Some(j),
-            Root::Slot(_) | Root::Global(_) | Root::Arg(_) | Root::Outer(_) => None,
+            Root::Slot(_) | Root::Global(_) | Root::Arg(_) | Root::Outer(_) | Root::Cell(_) => None,
         })
     }
 
@@ -3659,10 +3663,10 @@ impl Context {
         (upvalue < UPVALUE_CELLS).then(|| self.depth() * UPVALUE_CELLS + upvalue)
     }
 
-    /// Whether something is known of the running function's upvalue `upvalue`'s value, so that its
-    /// cell holds it. See Note [Upvalue cells].
+    /// Whether the running function's upvalue `upvalue`'s cell holds its value. See Note [Upvalue
+    /// cells].
     fn cell_filled(&self, upvalue: usize) -> bool {
-        self.values.has(Root::Upvalue(upvalue as u8))
+        self.upvalue_cell(upvalue).is_some_and(|cell| self.values.same(Loc::root(Root::Upvalue(upvalue as u8)), Loc::root(Root::Cell(cell as u8))))
     }
 
     /// The cells holding their upvalue's value where this is the context: its own frame's its
@@ -6673,7 +6677,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         }).collect();
         let frame = InlineFrame {
             call, proto, a: a as u16, effects: Effects::NONE, passed, made: Made::Base,
-            b: b as u16, params: unsafe { (*callee).param_count }, stack: unsafe { (*callee).max_stack }, cells: 0, continuation: std::ptr::null(),
+            b: b as u16, params: unsafe { (*callee).param_count }, stack: unsafe { (*callee).max_stack }, continuation: std::ptr::null(),
         };
         inline_entry(calling, unsafe { &*callee }, a, b, frame)
     }
@@ -6885,23 +6889,19 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let caller = self.proto;
         self.set_current(callee as LProto<'_, '_>);
         self.versions.entry(self.proto).or_insert_with(|| HashMap::default());
-        // Its frame's cells its entry's facts are about: the JIT fills them as the frame is
-        // entered. See Note [Upvalue cells].
-        let own = (1u32 << UPVALUE_CELLS) - 1;
-        let cells = entry.filled_cells() & own << (entry.depth() * UPVALUE_CELLS);
         // Its code from the call's block, its frame entered, and made already if it was passed a
         // variable number of arguments. See Note [Inlined frames].
         let shift = self.new_block(self.blocks[block.0].pc);
         let mut entry = entry;
         let frame = entry.inline.last_mut().expect("an inlined call's frame");
-        (frame.cells, frame.continuation) = (cells, pointer);
+        frame.continuation = pointer;
         #[cfg(feature = "tracing")]
         crate::tracing::instant("spec", "frame_entered", &[("site", frame.site().as_str().into())]);
         if frame.b == 0 {
             frame.made = Made::Yes;
             #[cfg(feature = "tracing")]
             crate::tracing::instant("spec", "frame_made", &[("site", frame.site().as_str().into())]);
-            self.blocks[shift.0].instructions.push(Residual::Inline { a: frame.a, b: 0, stack: frame.stack, cells: frame.cells, continuation: frame.continuation });
+            self.blocks[shift.0].instructions.push(Residual::Inline { a: frame.a, b: 0, stack: frame.stack, continuation: frame.continuation });
         } else {
             self.blocks[shift.0].instructions.push(Residual::Enter(frame.by() as u16));
             for slot in frame.b as usize - 1..frame.stack as usize {
@@ -8081,6 +8081,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     if let Some(ctype) = ctx.value_type(slot) {
                         ctx.values.learn(at, Known::Type(ctype));
                     }
+                },
+                CoroutineState::Yielded(YieldOp::CellHolds(cell, slot)) => {
+                    Rc::make_mut(&mut ctx).values.assign(Root::Cell(cell as u8), Loc::root(Root::Slot(slot as u16)));
                 },
                 CoroutineState::Yielded(YieldOp::Effect(effect)) => {
                     Rc::make_mut(&mut ctx).effect(effect);

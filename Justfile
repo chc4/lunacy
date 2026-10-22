@@ -213,15 +213,16 @@ golden-gas seed='':
 
 # The golden tests with an effect applied at a random yield of the specializer's, a new seed each
 # time, which a failure prints to rerun it with (`just golden-conservative <seed>`): code that
-# forgets what it knows must give the same output. See Note [Conservative information].
-golden-conservative seed='':
+# forgets what it knows must give the same output. With `profile` release, its JIT code runs from
+# copied stencils, as only an optimized build's does. See Note [Conservative information].
+golden-conservative seed='' profile='dev':
     #!/usr/bin/env bash
     set -euo pipefail
     seed="{{seed}}"
     [ -n "$seed" ] || seed=$RANDOM$RANDOM
     echo "seed $seed"
     status=0
-    LUNACY_GOLDEN_EFFECT_SEED=$seed {{SHARED}} cargo test --features "gc_sanitize conservative_information" --test golden_tests test_golden -- --nocapture > working/golden-conservative.log 2>&1 || status=$?
+    LUNACY_GOLDEN_EFFECT_SEED=$seed {{SHARED}} cargo test --profile {{profile}} --features "gc_sanitize conservative_information" --test golden_tests test_golden -- --nocapture > working/golden-conservative.log 2>&1 || status=$?
     grep -E "panicked|ran past|test result|mismatch" -B1 working/golden-conservative.log | grep -v "^--" | tail -n 20
     exit $status
 

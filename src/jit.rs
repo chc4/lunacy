@@ -745,18 +745,19 @@ impl Stencils {
 // instead, below its frame pointer: one per upvalue of each of its frames, its own and each inlined
 // call's, by its inlined depth and index (the first `UPVALUE_CELLS` of each frame's).
 //
-// A cell holds its upvalue's value wherever the context has a fact about the upvalue (`Upvalue`,
-// `Holds`, or a kind of the array it holds): such a fact dies with whatever may change the
-// upvalue, and every path into a version carries its facts. So a cell is filled where such a fact
-// can come from: a load of the upvalue stores what it loads into its cell, a store into the
-// upvalue stores the value into its cell too, and where a fact comes from no load in the
-// activation, the JIT fills cells from the upvalues: where JIT code is entered, those of the facts
-// of the block it enters, and every cell of each frame it is inlined into (an inlined callee's facts
-// about its callers' upvalues, which its arguments held, become theirs as it returns, though the
-// loads that filled them ran before the code was entered); and where an inlined call's frame is
-// entered, those of its entry's facts, which a caller's facts about the callee's closure's upvalues
-// become. A load where the context has a fact about the upvalue reads its cell. Interpreted, every
-// load reads the upvalue. Debug builds check each cell a load reads.
+// A cell is a place the context knows (`Root::Cell`). It holds its upvalue's value where the
+// context has it in the upvalue's class, and a load reads it there. A load through the upvalue
+// and a store into the upvalue put the value in its cell too. Whatever may change an upvalue
+// without its cell forgets the cell: a write to a slot an upvalue may be open onto, a store into
+// another upvalue, a call.
+//
+// An inlined call's frame starts with its cells empty. Until a load or store fills one, a load of
+// an upvalue open onto a caller's slot reads that slot, which the window may hold.
+//
+// Where JIT code is entered, the JIT fills from the upvalues the cells the entry's context has,
+// and every cell of each frame it is inlined into. A caller relies on its own cells after an
+// inlined call returns, though the loads that filled them may have run before the code was
+// entered. Interpreted, every load reads the upvalue. Debug builds check each cell a load reads.
 
 /// What a window op does with an upvalue's cell, besides its body. See Note [Upvalue cells].
 enum CellOp {
@@ -3677,7 +3678,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; jmp =>exits[depth.get()]
                     );
                 },
-                Residual::Inline { a, b, stack, cells, continuation } => {
+                Residual::Inline { a, b, stack, continuation } => {
                     // The callee's frame, moved to by `ShiftFrameFilled`, which keeps no register
                     // but `state`'s and nils the frame; what the frame's entry would hold kept as
                     // `RunState::adopt_inlined` lays it out, the code after the call above the
@@ -3706,7 +3707,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; add r13, (*a as i32 + 1) * 8
                         ; mov QWORD [rsp], r13
                     );
-                    emit_fill_cells(ops, *cells, depth.get() + 1);
                     depth.set(depth.get() + 1);
                     offset.set(offset_past(res, offset.get()));
                     pool.deepest = pool.deepest.max(depth.get());
@@ -4183,7 +4183,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 }
             }; break; }
             if shifted.is_some() {
-                let &Residual::Inline { a, b, stack, cells, .. } = call else { unreachable!() };
+                let &Residual::Inline { a, b, stack, .. } = call else { unreachable!() };
                 // The window op keeps r13, the caller's base pointer, and the stack, which the
                 // callee's frame is within, stays where it is.
                 jit_note!(self.jctx, ops, "        enter the callee's frame");
@@ -4192,7 +4192,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ; add r13, (a as i32 + 1) * 8
                     ; mov QWORD [rsp], r13
                 );
-                emit_fill_cells(ops, cells, depth.get() + 1);
                 // Past its arguments, its frame's slots hold nil, the caller's dead temporaries
                 // before.
                 alloc.forget(&inline_kills(call, offset.get()));
