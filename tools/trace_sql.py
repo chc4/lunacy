@@ -127,6 +127,18 @@ The specializer's are also views, one column per argument:
   inline_return(ts, line, callee, after, block, context)
       the code after an inlined call, of the function at `line` at pc `after`,
       for a return in the inlined callee's code: its block and context.
+  ssa_rebuild(ts, graph, region, pass, line, entry, nodes, insts)
+      each SSA graph of a region a pass left (`build` makes the first): the
+      graph's number, the region's, the function's line and the region's entry
+      block. A region's graphs follow each other in its passes' order.
+  ssa_node(ts, graph, node, kind, block, start, end, idom, succs)
+      each node of a graph: the `start`, a virtual `entry` of an exposed block,
+      or an `ebb`, the residuals `start..end` of `block`; its immediate dominator
+      and its successors (space separated).
+  ssa_inst(ts, graph, node, position, defs, op, uses)
+      each instruction of a node, at `position` in it: the values it defines, each
+      `value:variable`, what it does, and the values it uses. `tools/ssa_graph.py`
+      shows them.
 
     tools/trace_sql.py [--trace working/lunacy.fxt] QUERY
 (in the devshell, whose `trace_processor_shell` it runs; `just trace-sql`)
@@ -163,6 +175,9 @@ VIEWS = {
     'jit_compile': ['block_id', 'source', 'line'],
     'jit_tier_up': ['block', 'entered_from', 'recent', 'exited', 'forced'],
     'jit_region': ['root', 'reached', 'selected', 'root_weight', 'under_1', 'under_10', 'under_25', 'under_50', 'under_100'],
+    'ssa_rebuild': ['graph', 'region', 'pass', 'line', 'entry', 'nodes', 'insts'],
+    'ssa_node': ['graph', 'node', 'kind', 'block', 'start', 'end', 'idom', 'succs'],
+    'ssa_inst': ['graph', 'node', 'position', 'defs', 'op', 'uses'],
 }
 EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 'block_summary': ('spec', 'block_summary'),
           'alloc_step': ('alloc', 'step'), 'alloc_start': ('alloc', 'start'), 'alloc_op': ('alloc', 'op'),
@@ -177,7 +192,8 @@ EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 
           'destination': ('spec', 'destination'),
           'spec_subblock': ('spec', 'subblock'),
           'jit_bailout': ('jit', 'bailout'), 'jit_compile': ('jit', 'compile'),
-          'jit_region': ('jit', 'region'), 'jit_tier_up': ('jit', 'tier_up')}
+          'jit_region': ('jit', 'region'), 'jit_tier_up': ('jit', 'tier_up'),
+          'ssa_rebuild': ('ssa', 'rebuild'), 'ssa_node': ('ssa', 'node'), 'ssa_inst': ('ssa', 'inst')}
 
 
 def connect(trace):

@@ -629,6 +629,64 @@ impl Ssa {
     }
 }
 
+/// How many graphs have been traced, which numbers the next.
+#[cfg(feature = "tracing")]
+static TRACED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+impl Ssa {
+    /// Trace the graph as `pass` left it, for the region `region` of the function at `line`: a
+    /// `rebuild` event, then each node and instruction. A region's graphs, one per pass, follow
+    /// each other in the trace (`tools/ssa_graph.py`).
+    #[cfg(feature = "tracing")]
+    pub fn trace(&self, region: u64, pass: &str, line: usize) {
+        use crate::tracing::instant;
+        let graph = TRACED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let entry = self.exposed[0].0;
+        instant("ssa", "rebuild", &[
+            ("graph", graph.into()),
+            ("region", region.into()),
+            ("pass", pass.into()),
+            ("line", line.into()),
+            ("entry", entry.into()),
+            ("nodes", self.nodes.len().into()),
+            ("insts", self.insts.len().into()),
+        ]);
+        let list = |values: &mut dyn Iterator<Item = String>| values.collect::<Vec<_>>().join(" ");
+        for (node, n) in self.nodes.iter().enumerate() {
+            let (kind, block, start, end) = match n.kind {
+                NodeKind::Start => ("start", 0, 0, 0),
+                NodeKind::Entry(block) => ("entry", block.0, 0, 0),
+                NodeKind::Ebb(Ebb { block, start, end }) => ("ebb", block.0, start, end),
+            };
+            let succs = list(&mut n.succs.iter().map(|succ| succ.to_string()));
+            instant("ssa", "node", &[
+                ("graph", graph.into()),
+                ("node", node.into()),
+                ("kind", kind.into()),
+                ("block", block.into()),
+                ("start", start.into()),
+                ("end", end.into()),
+                ("idom", self.idom[node].into()),
+                ("succs", succs.as_str().into()),
+            ]);
+            for (index, &inst) in n.insts.iter().enumerate() {
+                let inst = &self.insts[inst];
+                let defs = list(&mut inst.defs.iter().map(|(var, value)| format!("{value}:{var}")));
+                let uses = list(&mut inst.uses.iter().map(|value| value.to_string()));
+                let op = inst.op.to_string();
+                instant("ssa", "inst", &[
+                    ("graph", graph.into()),
+                    ("node", node.into()),
+                    ("position", index.into()),
+                    ("defs", defs.as_str().into()),
+                    ("op", op.as_str().into()),
+                    ("uses", uses.as_str().into()),
+                ]);
+            }
+        }
+    }
+}
+
 /// Each node's immediate dominator, by Cooper, Harvey and Kennedy's iterative algorithm ("A Simple,
 /// Fast Dominance Algorithm"). Every node is reachable from the start.
 fn dominators(nodes: &[Node]) -> Vec<NodeId> {

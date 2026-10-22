@@ -1268,6 +1268,9 @@ pub struct JitContext {
     /// The blocks a region exposes, which other regions enter rather than copy. See Note [Region
     /// SSA].
     exposed: std::collections::HashSet<BlockId, FxBuildHasher>,
+    /// How many regions' SSA has been traced, which numbers the next.
+    #[cfg(feature = "tracing")]
+    ssa_regions: u64,
     /// The line of the function a region being compiled is of, for its
     /// planning's trace events.
     #[cfg(feature = "tracing")]
@@ -1679,6 +1682,8 @@ impl JitContext {
             region_frames: Vec::new(),
             region_headers: Default::default(),
             exposed: Default::default(),
+            #[cfg(feature = "tracing")]
+            ssa_regions: 0,
             #[cfg(feature = "tracing")]
             traced_line: 0,
             region_base: 0,
@@ -2382,6 +2387,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         #[cfg(debug_assertions)]
         ssa.verify();
         debug!("SSA of the region entered at block {}:\n{ssa}", entry.0);
+        #[cfg(feature = "tracing")]
+        {
+            self.jctx.ssa_regions += 1;
+            ssa.trace(self.jctx.ssa_regions, "build", unsafe { (*self.proto).line_defined } as usize);
+        }
         self.jctx.exposed.extend(ssa.exposed);
     }
 

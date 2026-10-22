@@ -143,6 +143,12 @@ show-trace:
 trace-sql query:
     python3 tools/trace_sql.py "{{query}}"
 
+# The JIT regions' SSA graphs in `trace`'s working/lunacy.fxt (tools/ssa_graph.py):
+# `list`, `dump GRAPH`, or `html REGION`, a page stepping through a region's
+# graphs, one per pass, in working/ssa-REGION.html.
+ssa-graph +args:
+    python3 tools/ssa_graph.py {{args}}
+
 # Each of `runs` (`benchmark:times`) traced, and its versions (`point_versions`):
 # by function, its points with the most, and the inlined copies of points with the
 # most (`site_versions`), in working/versions-<benchmark>.txt.
