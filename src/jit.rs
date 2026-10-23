@@ -784,6 +784,21 @@ fn cell_slot(cell: usize) -> usize {
     2 + cell
 }
 
+/// The spill slots of an activation, for SSA values (see Note [Window allocation]): an even
+/// number, so its frame stays as aligned as its cells leave it. Every activation has them, as code
+/// lowered from SSA runs in the frame of whatever region's code jumped to it.
+const SPILLS: usize = 16;
+const _: () = assert!(SPILLS % 2 == 0);
+
+/// The words an activation reserves below its saved `rbx`: its upvalue cells, then its spill slots.
+const FRAME_WORDS: usize = crate::specialize::CELLS + SPILLS;
+
+/// The displacement from the frame pointer of spill slot `spill`, past the upvalue cells.
+fn spill_disp(spill: u16) -> i32 {
+    assert!((spill as usize) < SPILLS, "spill slot {spill} past the frame's {SPILLS}");
+    cell_disp(crate::specialize::CELLS + spill as usize)
+}
+
 /// The displacement from the frame pointer of upvalue cell `cell`.
 fn cell_disp(cell: usize) -> i32 {
     -((cell_slot(cell) * 8) as i32)
@@ -913,6 +928,26 @@ fn emit_window_move(ops: &mut Assembler, emit: Emit, offset: usize) {
             ; vmovq r10, Rx(xmm(r))
             ; sub r10, r14
             ; mov QWORD [r13 + home(slot)], r10
+        ),
+        Emit::Reload { reg: r, spill, unboxed: false } => dynasm!(ops
+            ; .arch x64
+            ; mov Rq(reg(r)), QWORD [rbp + spill_disp(spill)]
+        ),
+        Emit::Reload { reg: r, spill, unboxed: true } => dynasm!(ops
+            ; .arch x64
+            ; mov r10, QWORD [rbp + spill_disp(spill)]
+            ; add r10, r14
+            ; vmovq Rx(xmm(r)), r10
+        ),
+        Emit::Spill { spill, reg: r, unboxed: false } => dynasm!(ops
+            ; .arch x64
+            ; mov QWORD [rbp + spill_disp(spill)], Rq(reg(r))
+        ),
+        Emit::Spill { spill, reg: r, unboxed: true } => dynasm!(ops
+            ; .arch x64
+            ; vmovq r10, Rx(xmm(r))
+            ; sub r10, r14
+            ; mov QWORD [rbp + spill_disp(spill)], r10
         ),
         Emit::Move { dst, src } => match (dst.unboxed, src.unboxed) {
             (false, false) => dynasm!(ops
@@ -1471,7 +1506,10 @@ pub(crate) fn leaving(alloc: &WindowAlloc, stores: &[(usize, usize)]) -> (SmallV
     for &(key, slot) in stores {
         match alloc.register_of(key) {
             Some(reg) => emits.push(Emit::Store { slot, reg, unboxed: alloc.cache().loc(reg).unboxed }),
-            None => emits.extend([Emit::Load { reg: SCRATCH, slot: key, unboxed: false }, Emit::Store { slot, reg: SCRATCH, unboxed: false }]),
+            None => {
+                let spill = alloc.cache().spill_slot(key).unwrap_or_else(|| panic!("SSA value {key} in neither a register nor a spill slot"));
+                emits.extend([Emit::Reload { reg: SCRATCH, spill, unboxed: false }, Emit::Store { slot, reg: SCRATCH, unboxed: false }]);
+            }
         }
         stored.insert(slot);
     }
@@ -1509,6 +1547,8 @@ pub struct BlockPlan {
     /// Per residual, for a window op with a stencil, its `SKIP` and the placement
     /// planned before it.
     placed: Vec<Option<(u8, Packed)>>,
+    /// What is live into it.
+    live: Keys,
 }
 
 type Plans = HashMap<BlockId, BlockPlan, FxBuildHasher>;
@@ -1696,7 +1736,7 @@ impl BlockPlan {
     /// compiled.
     fn entry_window(&self, from: &Cache) -> Cache {
         let none = Cache::default();
-        Cache::entry(self.entry.unpack(), self.unboxed, if self.rises { &none } else { from }, &self.dirty)
+        Cache::entry(self.entry.unpack(), self.unboxed, if self.rises { &none } else { from }, &self.dirty, &self.live)
     }
 }
 
@@ -2048,7 +2088,7 @@ impl JitContext {
             ; mov rcx, QWORD ((-4i32 as u64) << 32) as i64
             ; or rax, rcx
             ; pop r13
-            ; add rsp, (crate::specialize::CELLS * 8) as i32
+            ; add rsp, (FRAME_WORDS * 8) as i32
             ; pop rbx
             ; pop rbp
             ; ret
@@ -2169,7 +2209,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             ; mov rbp, rsp
             ; push rbx
             // The upvalue cells. See Note [Upvalue cells].
-            ; sub rsp, (crate::specialize::CELLS * 8) as i32
+            ; sub rsp, (FRAME_WORDS * 8) as i32
             // The initial base_ptr, where the code after an inlined call takes it back from: the
             // base of the innermost frame made, `offset` slots below the base it's entered with
             // in inlined calls whose frames aren't made. See Note [Inlined frames].
@@ -2419,7 +2459,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             ; =>pool.exits[0]
             ; ->exit_jit:
             ; pop r13
-            ; add rsp, (crate::specialize::CELLS * 8) as i32
+            ; add rsp, (FRAME_WORDS * 8) as i32
             ; pop rbx
             ; pop rbp
             ; ret
@@ -2852,9 +2892,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             .map(|block| block.iter().map(|w| w.as_ref().map_or_else(SmallVec::new, |w| usable_skips(stencils, &**w))).collect())
             .collect();
         let slots_of = |placement: &Placement| {
-            let mut slots = Slots::default();
-            placement.iter().flatten().for_each(|&slot| slots.insert(slot));
-            slots
+            let mut keys = Keys::default();
+            placement.iter().flatten().for_each(|&key| keys.insert(key));
+            keys
         };
         // Each edge's weight between the region's blocks, how often it ran recently, and each
         // block's, the edges into it; the entry's at least what compiled it. See Note [Edge counts].
@@ -2871,6 +2911,16 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             }
         }
         weights[0] = weights[0].max(HOT_EDGE as u64);
+        // A lowered block's code, which isn't its block's residuals.
+        for unit in units.iter().filter(|unit| !unit.located.is_empty()) {
+            window_dump!(self.jctx, "unit {} at offset {}:", unit.id.0, unit.offset);
+            for (off, res) in unit.residuals.iter().enumerate() {
+                let kills = unit.kills.get(off).filter(|kills| !kills.is_empty()).map_or_else(String::new, |kills| format!(" (kills {:?})", kills.iter().collect::<Vec<_>>()));
+                let located = unit.located[off].map_or_else(String::new, |Location(block, at)| format!(" @{}:{at}", block.0));
+                let leaves = unit.exits.iter().filter(|(at, ..)| *at == off).map(|(_, to, stores)| format!(" leaves to {:?} storing {stores:?}", to.map(|to| to.0))).collect::<String>();
+                window_dump!(self.jctx, "  {off:3} {res}{located}{kills}{leaves}");
+            }
+        }
         window_dump!(self.jctx, "weights {}", ids.iter().enumerate().map(|(b, id)| format!("{}={} [{}]", id.0, weights[b],
             edge_weights[b].iter().map(|&(to, weight)| format!("->{}:{weight}", ids[to].0)).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(", "));
         let region = Region::new(
@@ -2925,7 +2975,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                         // edge's exit, which stores the window. See Note [Region
                                         // selection].
                                         None => {
-                                            let mut reads: Keys = self.jctx.blocks.get(&target).map_or_else(Slots::default, |block| slots_of(block.window.regs())).into();
+                                            let mut reads = self.jctx.blocks.get(&target).map_or_else(Keys::default, |block| slots_of(block.window.regs()));
                                             reads.union(&unit.leaving_reads(off, Some(target)));
                                             Event::Exit(reads)
                                         }
@@ -3005,17 +3055,17 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         from: Option<usize>,
     ) -> (Vec<(BlockId, BlockPlan)>, Vec<(BlockId, BlockId, Cache)>) {
         let slots_of = |placement: &Placement| {
-            let mut slots = Slots::default();
-            placement.iter().flatten().for_each(|&slot| slots.insert(slot));
-            slots
+            let mut keys = Keys::default();
+            placement.iter().flatten().for_each(|&key| keys.insert(key));
+            keys
         };
         // What a block the trace leaves into reads first: its entry window's
         // slots, or those live into it; none for a side exit that never ran.
         let reads = |from: BlockId, target: BlockId, hot: bool| -> Keys {
             match (index.get(&target), self.jctx.blocks.get(&target)) {
-                (None, Some(done)) => slots_of(done.window.regs()).into(),
+                (None, Some(done)) => slots_of(done.window.regs()),
                 _ if !hot && !cfg!(feature = "immediate_jit") && self.jctx.edges.recent(from, target) == 0 => Keys::default(),
-                (Some(&at), _) => plans.get(&target).map_or_else(|| live_in[at].clone(), |plan| slots_of(&plan.entry.unpack()).into()),
+                (Some(&at), _) => plans.get(&target).map_or_else(|| live_in[at].clone(), |plan| slots_of(&plan.entry.unpack())),
                 // A cold edge's exit stores the window. See Note [Region selection].
                 (None, None) => Keys::default(),
             }
@@ -3042,10 +3092,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // Whether the edge into the block enters more frequent code.
             let rise = loops.entered(if pos == 0 { from } else { Some(trace[pos - 1]) }, b);
             starts.push(steps.len());
-            steps.push(Step::Start(rise.map(|(mut reads, writes)| {
-                reads.intersect(&live_in[b]);
-                Rise { reads: reads.into(), writes: writes.into() }
-            })));
+            steps.push(Step::Start(
+                rise.map(|(mut reads, writes)| {
+                    reads.intersect(&live_in[b]);
+                    Rise { reads: reads.into(), writes: writes.into() }
+                }),
+                live_in[b].clone(),
+            ));
             let mut of = vec![None; residuals.len()];
             let mut offset = unit.offset;
             let mut dies = None;
@@ -3146,8 +3199,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             .enumerate()
             .map(|(pos, &b)| {
                 let start = starts[pos];
-                let rises = !plan.trivial && matches!(steps[start], Step::Start(Some(_)));
-                (ids[b], BlockPlan { entry: Packed::pack(&plan.windows[start]), unboxed: plan.unboxed[start], dirty: plan.dirty[start].clone(), rises, placed: placed(&step_of[pos]) })
+                let rises = !plan.trivial && matches!(steps[start], Step::Start(Some(_), _));
+                (ids[b], BlockPlan { entry: Packed::pack(&plan.windows[start]), unboxed: plan.unboxed[start], dirty: plan.dirty[start].clone(), rises, placed: placed(&step_of[pos]), live: live_in[b].clone() })
             })
             .collect();
         (planned, exits)
@@ -3402,10 +3455,17 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             // Counted as the load it is, into r10.
                             let counted = window_count!(self.jctx, ops, [()]);
                             window_dump!(self.jctx, "      tests r10 <- [{idx}]{counted}");
-                            dynasm!(ops
-                                ; .arch x64
-                                ; mov r10, QWORD [r13 + home(*idx + offset.get(), offset.get())]
-                            );
+                            let key = *idx + offset.get();
+                            match alloc.cache().spill_slot(key) {
+                                Some(spill) => dynasm!(ops
+                                    ; .arch x64
+                                    ; mov r10, QWORD [rbp + spill_disp(spill)]
+                                ),
+                                None => dynasm!(ops
+                                    ; .arch x64
+                                    ; mov r10, QWORD [r13 + home(key, offset.get())]
+                                ),
+                            }
                             10 // r10
                         }
                     };
@@ -3683,7 +3743,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     dynasm!(ops
                         ; .arch x64
                         ; pop r13
-                        ; add rsp, (crate::specialize::CELLS * 8) as i32
+                        ; add rsp, (FRAME_WORDS * 8) as i32
                         ; pop rbx
                         ; pop rbp
                         // The callee's base: vals.stack_ptr + base * sizeof(LBoxed)

@@ -27,10 +27,10 @@ use crate::window_alloc::Values;
 // window holding slots alone. Another block's is a copy of it for this region, which only the
 // region's own jumps go to.
 //
-// A region is lowered only if its SSA has no block on an edge, which its code would need a stub
-// for, no vreg Phi, which its edges would need a parallel move for, and no vreg live past a
-// residual that flushes the window, where code it runs could reuse the vreg's home and the
-// collector would not see it.
+// A region is lowered only if its SSA has no block on an edge, and no code in a virtual entry,
+// which its code would need stubs for, no vreg Phi, which its edges would need a parallel move
+// for, and no vreg live past a residual that flushes the window, where the collector would not
+// see it and a call could run code reusing its spill slot.
 
 /// Each value's position among the vregs, which their keys and liveness are by.
 struct Vregs {
@@ -148,13 +148,25 @@ fn guarding(res: &Residual, key: usize, offset: usize) -> Residual {
 }
 
 /// Why `ssa` can't be lowered, if it can't.
-fn unlowerable(ssa: &Ssa, vregs: &Vregs, liveness: &Liveness) -> Option<&'static str> {
+fn unlowerable(ssa: &Ssa, vregs: &Vregs, liveness: &Liveness, stencils: &mut Stencils) -> Option<&'static str> {
+    // A load or a store is a `Move`, which needs one too.
+    if ssa.insts.iter().any(|inst| matches!(inst.op, JitResidual::Load(_) | JitResidual::Store(_))) {
+        let moved: Rc<dyn crate::window::Window> = Rc::new(crate::generators::Move::new(&[0, 1]));
+        let moved = stencils.effective(&moved);
+        if usable_skips(stencils, &*moved).is_empty() {
+            return Some("a load or store with no stencil for its move");
+        }
+    }
     let mut live = vec![0; liveness.words];
     for (node, n) in ssa.nodes.iter().enumerate() {
         match n.kind {
             NodeKind::Edge { .. } => return Some("a block on an edge"),
             NodeKind::Exit(_) if ssa.insts_of(node).any(|inst| !matches!(ssa.insts[inst].op, JitResidual::Store(_) | JitResidual::Exit { .. })) => {
                 return Some("code on an edge leaving the region");
+            }
+            // Code entering from outside the region would need a stub of its own.
+            NodeKind::Entry(_) if ssa.insts_of(node).any(|inst| !matches!(ssa.insts[inst].op, JitResidual::Incoming(_) | JitResidual::Phi(_) | JitResidual::Upsilon { .. } | JitResidual::Nop)) => {
+                return Some("code in a virtual entry");
             }
             _ => {}
         }
@@ -167,6 +179,16 @@ fn unlowerable(ssa: &Ssa, vregs: &Vregs, liveness: &Liveness) -> Option<&'static
             if op.residual().is_some_and(|res| !keeps_window(res)) && live.iter().any(|&word| word != 0) {
                 return Some("a vreg live past a flush");
             }
+            // One with no stencil runs on the frame's memory.
+            let names_vreg = ssa.uses(inst).iter().copied().chain(ssa.defs(inst).map(|(_, value)| value)).any(|value| vregs.get(value).is_some());
+            if let Some(Residual::ExecWindow(w) | Residual::GuardDynamic(w)) = op.residual()
+                && names_vreg
+            {
+                let w = stencils.effective(w);
+                if usable_skips(stencils, &*w).is_empty() {
+                    return Some("a vreg operand of a window op with no stencil");
+                }
+            }
             step(ssa, vregs, inst, &mut live);
         }
     }
@@ -176,10 +198,10 @@ fn unlowerable(ssa: &Ssa, vregs: &Vregs, liveness: &Liveness) -> Option<&'static
 impl<'src, 'intern> Specializer<'src, 'intern> {
     /// The region's blocks, `blocks` with their frames' offsets, as SSA lowers them, if it can.
     /// See Note [SSA lowering].
-    pub(super) fn lower(&self, blocks: &[(BlockId, usize)], ssa: &Ssa) -> Result<Lowered, &'static str> {
+    pub(super) fn lower(&mut self, blocks: &[(BlockId, usize)], ssa: &Ssa) -> Result<Lowered, &'static str> {
         let vregs = Vregs::new(ssa);
         let liveness = Liveness::new(ssa, &vregs);
-        if let Some(why) = unlowerable(ssa, &vregs, &liveness) {
+        if let Some(why) = unlowerable(ssa, &vregs, &liveness, &mut self.jctx.stencils) {
             return Err(why);
         }
         let mut units: Vec<Unit> = blocks
@@ -218,6 +240,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             unit.kills.push(std::mem::take(pending));
         };
         let key = |value: Value| vregs.key(ssa, value);
+        // Each unit's frame offset where its code is, which a value's key is named from there:
+        // an instruction a pass moved keeps the offset it had.
+        let mut running: Vec<usize> = blocks.iter().map(|&(_, offset)| offset).collect();
         for (u, _, node) in segments {
             let unit = &mut units[u];
             first[node] = unit.residuals.len();
@@ -253,7 +278,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             let mut held: Vec<(usize, usize, usize)> = Vec::new();
             let mut held_kills = Keys::default();
             for (inst, killed) in ssa.insts_of(node).zip(&kills) {
-                let offset = ssa.insts[inst].offset;
+                let offset = running[u];
+                debug_assert!(
+                    !matches!(ssa.insts[inst].op, JitResidual::Residual(_) | JitResidual::Bailing { .. }) || ssa.insts[inst].offset == offset,
+                    "a residual's frame offset where its unit has another"
+                );
                 match &ssa.insts[inst].op {
                     JitResidual::Store(slot) => {
                         held.push((key(ssa.uses(inst)[0]), *slot, offset));
@@ -262,7 +291,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     }
                     JitResidual::Exit { at, .. } => {
                         unit.exits.push((unit.residuals.len(), None, held.drain(..).map(|(key, slot, _)| (key, slot)).collect()));
-                        push(unit, &mut pending, self.blocks[at.0.0].instructions[at.1].clone(), Some(*at));
+                        let res = self.blocks[at.0.0].instructions[at.1].clone();
+                        running[u] = offset_past(&res, offset);
+                        push(unit, &mut pending, res, Some(*at));
                         pending.union(&held_kills);
                         pending.union(killed);
                         held_kills = Keys::default();
@@ -281,7 +312,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         let (_, value) = ssa.defs(inst).next().expect("a load's vreg");
                         push(unit, &mut pending, moved(*slot, key(value), offset), None);
                     }
-                    JitResidual::Bailing { res, at } => push(unit, &mut pending, res.clone(), Some(*at)),
+                    JitResidual::Bailing { res, at } => {
+                        running[u] = offset_past(res, offset);
+                        push(unit, &mut pending, res.clone(), Some(*at));
+                    }
                     JitResidual::Residual(res) => {
                         // An operand it updates in place is its output's key, its input moved there.
                         let operands = |accesses: &[Access], unit: &mut Unit, pending: &mut Keys| -> Vec<usize> {
@@ -307,10 +341,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             Residual::ExecWindow(w) if w.memory() != crate::window::Memory::Frame => {
                                 let keys = operands(w.accesses(), unit, &mut pending);
                                 Residual::ExecWindow(w.with_operands(&keys))
-                            }
-                            Residual::GuardDynamic(w) if w.memory() != crate::window::Memory::Frame => {
-                                let keys = operands(w.accesses(), unit, &mut pending);
-                                Residual::GuardDynamic(w.with_operands(&keys))
                             }
                             Residual::Emit(e) => {
                                 let keys = operands(e.accesses(), unit, &mut pending);
@@ -339,6 +369,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             let pass = ssa.succs(node).iter().find(|edge| edge.label == "pass").expect("a guard's pass edge");
                             passing.push((u, at, pass.to));
                         }
+                        running[u] = offset_past(&res, offset);
                         push(unit, &mut pending, res, None);
                     }
                     JitResidual::Store(_) | JitResidual::Exit { .. } => unreachable!(),

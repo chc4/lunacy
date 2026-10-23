@@ -203,6 +203,21 @@ GOLDEN_FEATURES := ""
 golden-release +names:
     LUNACY_GOLDEN={{replace(names, " ", ",")}} {{SHARED}} cargo test --release --features "{{GOLDEN_FEATURES}}" --test golden_tests test_golden
 
+# Each golden test run on its own as `golden-release` runs them, for a failure that aborts the
+# whole suite without naming its test (a panic in JIT code can't unwind): the tests that fail,
+# in working/golden-each.txt, each one's output in working/golden-each/<name>.log.
+golden-each:
+    #!/usr/bin/env bash
+    set -uo pipefail
+    mkdir -p working/golden-each
+    : > working/golden-each.txt
+    for test in lua_tests/*.lua; do
+        name=$(basename "$test" .lua)
+        LUNACY_GOLDEN=$name {{SHARED}} cargo test --release --features "{{GOLDEN_FEATURES}}" --test golden_tests test_golden > "working/golden-each/$name.log" 2>&1 || echo "$name" >> working/golden-each.txt
+    done
+    echo "$(wc -l < working/golden-each.txt) failed:"
+    cat working/golden-each.txt
+
 # The golden tests, each with random gas (`LUNACY_GOLDEN_GAS_SEED`, from `seed`, else
 # a random one, printed): JIT code stopped anywhere must leave a test's output as it
 # was, so a run failing is a JIT miscompile or an exit that loses state. Rerun with its
