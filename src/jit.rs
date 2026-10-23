@@ -1447,6 +1447,168 @@ pub struct BlockPlan {
 
 type Plans = HashMap<BlockId, BlockPlan, FxBuildHasher>;
 
+/// A jump's code, as `Site::jump` gives it for code laid out elsewhere: its moves, where it goes,
+/// its count, and the window it goes with.
+pub(crate) type Deferred = (SmallVec<[Emit; 16]>, JumpTo, Option<i64>, Cache);
+
+/// A residual as its code sees where it is. Its location, `id` and `off`, is where the interpreter
+/// takes over from its code. Its own label is bound before it unless it is in a run of window
+/// residuals, after the first. `pass` labels the residual two on: a guard's pass edge, a call's
+/// way past its `Arrive`. Then the residual after it, whether it is the last, its planned
+/// placement if its code was planned, the slot from which its frame's slots die before it, if
+/// they do, and how many window residuals run from it.
+pub struct Here {
+    pub res: Residual,
+    pub id: BlockId,
+    pub off: usize,
+    pub label: DynamicLabel,
+    pub in_run: bool,
+    pass: Option<DynamicLabel>,
+    pub next: Option<Residual>,
+    pub last: bool,
+    pub placed: Option<Option<(u8, Packed)>>,
+    pub dies: Option<usize>,
+    pub run: usize,
+}
+
+impl Here {
+    /// The label of the residual two on.
+    pub fn pass(&self) -> DynamicLabel {
+        self.pass.expect("a residual two on, a guard's pass edge")
+    }
+}
+
+/// Where the code `jit_code` emits for residuals goes, which it asks for each residual and how its
+/// jumps go. The template JIT's is a block's residuals in order (`BlockSite`).
+pub(crate) trait Site {
+    /// The block the code is entered at.
+    fn block(&self) -> BlockId;
+    /// The window the code is entered with.
+    fn entry(&self, jctx: &JitContext) -> Cache;
+    /// The next residual, or none once there are no more.
+    fn next(&mut self, ops: &mut Assembler) -> Option<Here>;
+    /// Jump to `target`, or fall through to it if `skip`, transferring the window to the one it
+    /// is entered with, from the code at `depth` and `offset`. With `defer`, its moves and where
+    /// it goes, for code laid out elsewhere, in place of emitting it.
+    fn jump(&mut self, jctx: &mut JitContext, ops: &mut Assembler, alloc: &WindowAlloc, target: &BlockId, skip: bool, defer: bool, depth: usize, offset: usize) -> Option<Deferred>;
+    /// Whether `target`'s code is laid out right after this code, so a jump to it can fall
+    /// through.
+    fn falls_into(&self, jctx: &JitContext, target: &BlockId) -> bool;
+}
+
+/// A block's residuals, as the template JIT lays them out: each labelled, a block it jumps to
+/// compiled after it if it has no code yet.
+struct BlockSite<'p> {
+    id: BlockId,
+    residuals: Vec<Residual>,
+    /// Those that run (`runs_to`).
+    end: usize,
+    labels: Vec<DynamicLabel>,
+    plans: &'p Plans,
+    /// The next residual's offset.
+    at: usize,
+    /// The residual at which the frame's slots from a slot die, and that slot.
+    dies: Option<(usize, usize)>,
+}
+
+impl<'p> BlockSite<'p> {
+    fn new(id: BlockId, residuals: &[Residual], plans: &'p Plans, ops: &mut Assembler) -> Self {
+        let labels = residuals.iter().map(|_| ops.new_dynamic_label()).collect();
+        BlockSite { id, residuals: residuals.to_vec(), end: runs_to(residuals), labels, plans, at: 0, dies: None }
+    }
+}
+
+impl Site for BlockSite<'_> {
+    fn block(&self) -> BlockId {
+        self.id
+    }
+
+    fn entry(&self, jctx: &JitContext) -> Cache {
+        jctx.blocks[&self.id].window.clone()
+    }
+
+    fn next(&mut self, _ops: &mut Assembler) -> Option<Here> {
+        let off = self.at;
+        if off >= self.end {
+            return None;
+        }
+        self.at += 1;
+        let window = |r: &Residual| matches!(r, Residual::ExecWindow(_) | Residual::GuardDynamic(_) | Residual::Emit(_));
+        let dies = self.dies.filter(|&(at, _)| at == off).map(|(_, end)| end);
+        self.dies = results_end(&self.residuals, off).or(self.dies);
+        let res = &self.residuals[off];
+        Some(Here {
+            in_run: window(res) && off.checked_sub(1).is_some_and(|prev| window(&self.residuals[prev])),
+            label: self.labels[off],
+            pass: self.labels.get(off + 2).copied(),
+            next: self.residuals.get(off + 1).cloned(),
+            last: off == self.end - 1,
+            placed: self.plans.get(&self.id).map(|plan| plan.placed[off]),
+            dies,
+            run: self.residuals[off..].iter().take_while(|r| window(r)).count().max(1),
+            res: res.clone(),
+            id: self.id,
+            off,
+        })
+    }
+
+    fn jump(&mut self, jctx: &mut JitContext, ops: &mut Assembler, alloc: &WindowAlloc, target: &BlockId, skip: bool, defer: bool, depth: usize, offset: usize) -> Option<Deferred> {
+        if let Some(target_block) = jctx.blocks.get(target) {
+            debug_assert_eq!((target_block.depth, target_block.offset), (depth, offset), "a jump to a block at another depth");
+            // We already JIT compiled the block, and can jump to it directly.
+            let transfer = alloc.transfer(&target_block.window);
+            let (counted, count) = if defer { window_deferred!(jctx, transfer) } else { (window_count!(jctx, ops, transfer), None) };
+            window_dump!(jctx, "      to block {} (compiled, entered with {}): {}{counted}", target.0, target_block.window, emits_line(&transfer));
+            if defer {
+                return Some((transfer, JumpTo::Code(target_block.ptr.0 as usize), count, target_block.window.clone()));
+            }
+            for emit in transfer {
+                emit_window_move(ops, emit, offset);
+            }
+            if !skip {
+                dynasm!(ops
+                    ; jmp extern target_block.ptr.0 as usize
+                );
+            }
+        } else {
+            // The block could already be pending from another block in this assembler
+            // set. Use it if it already exists, otherwise create a new label for our
+            // relocation.
+            let cold = jctx.region_set.as_ref().is_some_and(|set| !set.contains(target));
+            let pending = jctx.pending.entry(*target).or_insert_with(|| Pending {
+                cold,
+                depth: depth,
+                offset: offset,
+                label: ops.new_dynamic_label(),
+                window: match self.plans.get(target) {
+                    Some(plan) => plan.entry_window(alloc.cache()),
+                    // Streaming: entered with the window of the first jump to it.
+                    None => alloc.cache().clone(),
+                },
+            });
+            let transfer = alloc.transfer(&pending.window);
+            let (counted, count) = if defer { window_deferred!(jctx, transfer) } else { (window_count!(jctx, ops, transfer), None) };
+            window_dump!(jctx, "      to block {} (entered with {}): {}{counted}", target.0, pending.window, emits_line(&transfer));
+            if defer {
+                return Some((transfer, JumpTo::Label(pending.label), count, pending.window.clone()));
+            }
+            for emit in transfer {
+                emit_window_move(ops, emit, offset);
+            }
+            if !skip {
+                dynasm!(ops
+                    ; jmp =>pending.label
+                );
+            }
+        }
+        None
+    }
+
+    fn falls_into(&self, jctx: &JitContext, target: &BlockId) -> bool {
+        jctx.blocks.get(target).is_none()
+    }
+}
+
 impl BlockPlan {
     /// Its entry window, when `from` is the window of the first jump into it
     /// compiled.
@@ -2832,6 +2994,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     /// JIT compile one block, returning the JIT code offset and optionally the next block to
     /// compile.
     pub fn jit_block(&mut self, id: BlockId, depth: usize, offset: usize, ops: &mut Assembler, pool: &mut Pool, owner: &mut Owner, plans: &Plans) -> (AssemblyOffset, Option<BlockId>) {
+        let mut site = BlockSite::new(id, &self.blocks[id.0].instructions, plans, ops);
+        self.jit_code(&mut site, depth, offset, ops, pool, owner)
+    }
+
+    /// The code for the residuals `site` gives, in its frame at `depth` and `offset`: where it
+    /// starts, and the block it suggests compiling next. See `Site`.
+    pub(crate) fn jit_code(&mut self, site: &mut impl Site, depth: usize, offset: usize, ops: &mut Assembler, pool: &mut Pool, owner: &mut Owner) -> (AssemblyOffset, Option<BlockId>) {
+        let id = site.block();
         // How many inlined calls deep the code being emitted is, its frame's offset
         // (`offset_past`), and each depth's exit. See Note [Inlined calls].
         let depth = core::cell::Cell::new(depth);
@@ -2853,8 +3023,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let entry = ops.offset();
         let x = self.jctx.memory.get_mut().as_ptr();
         let block = &self.blocks[id.0];
-        let insts: Vec<_> = block.instructions.iter().map(|_| ops.new_dynamic_label()).collect();
-        let mut alloc = WindowAlloc::entering(self.jctx.blocks[&id].window.clone());
+        let mut alloc = WindowAlloc::entering(site.entry(&self.jctx));
         window_dump!(self.jctx, "block {} hotness {} pc {} entered with {}", id.0, block.jit_info.hotness.get(), block.pc, alloc.cache());
         jit_note!(self.jctx, ops, "block {} (pc {}, function {}, hotness {}{}) entered with {}", id.0, block.pc, self.jctx.functions.get(&id).map_or("?", String::as_str), block.jit_info.hotness.get(),
             if block.promoted.is_empty() { String::new() } else {
@@ -2873,64 +3042,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             );
         }
 
-        // Jump to `target`, or fall through to it if `skip`, transferring the
-        // window to the one it is entered with: its planned entry window, dirty where the
-        // first jump to it compiled delivers it dirty.
-        // With `defer`, its moves and target, for code laid out elsewhere, in
-        // place of emitting it.
-        let mut emit_jump = |ops: &mut Assembler, alloc: &WindowAlloc, target: &BlockId, skip: bool, defer: bool| -> Option<(SmallVec<[Emit; 16]>, JumpTo, Option<i64>, Cache)> {
-            if let Some(target_block) = self.jctx.blocks.get(target) {
-                debug_assert_eq!((target_block.depth, target_block.offset), (depth.get(), offset.get()), "a jump to a block at another depth");
-                // We already JIT compiled the block, and can jump to it directly.
-                let transfer = alloc.transfer(&target_block.window);
-                let (counted, count) = if defer { window_deferred!(self.jctx, transfer) } else { (window_count!(self.jctx, ops, transfer), None) };
-                window_dump!(self.jctx, "      to block {} (compiled, entered with {}): {}{counted}", target.0, target_block.window, emits_line(&transfer));
-                if defer {
-                    return Some((transfer, JumpTo::Code(target_block.ptr.0 as usize), count, target_block.window.clone()));
-                }
-                for emit in transfer {
-                    emit_window_move(ops, emit, offset.get());
-                }
-                if !skip {
-                    dynasm!(ops
-                        ; jmp extern target_block.ptr.0 as usize
-                    );
-                }
-            } else {
-                // The block could already be pending from another block in this assembler
-                // set. Use it if it already exists, otherwise create a new label for our
-                // relocation.
-                let cold = self.jctx.region_set.as_ref().is_some_and(|set| !set.contains(target));
-                let pending = self.jctx.pending.entry(*target).or_insert_with(|| Pending {
-                    cold,
-                    depth: depth.get(),
-                    offset: offset.get(),
-                    label: ops.new_dynamic_label(),
-                    window: match plans.get(target) {
-                        Some(plan) => plan.entry_window(alloc.cache()),
-                        // Streaming: entered with the window of the first jump to it.
-                        None => alloc.cache().clone(),
-                    },
-                });
-                let transfer = alloc.transfer(&pending.window);
-                let (counted, count) = if defer { window_deferred!(self.jctx, transfer) } else { (window_count!(self.jctx, ops, transfer), None) };
-                window_dump!(self.jctx, "      to block {} (entered with {}): {}{counted}", target.0, pending.window, emits_line(&transfer));
-                if defer {
-                    return Some((transfer, JumpTo::Label(pending.label), count, pending.window.clone()));
-                }
-                for emit in transfer {
-                    emit_window_move(ops, emit, offset.get());
-                }
-                if !skip {
-                    dynasm!(ops
-                        ; jmp =>pending.label
-                    );
-                }
-            }
-            None
-        };
-
-        let emit_bailout = |ops: &mut Assembler, off| {
+        let emit_bailout = |ops: &mut Assembler, id: BlockId, off: usize| {
             if off == 0 {
                 // If we're trying to bailout from the first instruction, we
                 // need to record it as a JIT exit so that we don't try to call
@@ -2956,7 +3068,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // Charge `cost` residuals of gas at residual `off`, exiting if it runs out
         // (after `stores`, which bring the stack up to date with the window).
         #[cfg(feature = "gas")]
-        let emit_gas_check = |ops: &mut Assembler, off: usize, cost: usize, stores: &[Emit]| {
+        let emit_gas_check = |ops: &mut Assembler, id: BlockId, off: usize, cost: usize, stores: &[Emit]| {
             dynasm!(ops
                 ; sub QWORD r12 => RunState.gas, cost as i32
                 ; mov WORD r12 => RunState.current_off, (off as i16)
@@ -2993,7 +3105,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // continues past the `Arrive` after the call (Note [Returns]).
         // `natives`: whether the callee may be a native, after which the code skips the call's
         // `Arrive` (a `LuaCall`'s is a Lua function's, which returns to the residual after it).
-        let emit_dynamic_call = |ops: &mut Assembler, off: usize, a: u16, b: u16, c: u16, helper: usize, natives: bool| {
+        let emit_dynamic_call = |ops: &mut Assembler, here: &Here, a: u16, b: u16, c: u16, helper: usize, natives: bool| {
+            let (id, off) = (here.id, here.off);
             let ret = Location(BlockId(id.0), off + 1).pack().bits() as u64;
             dynasm!(ops
                 ; .arch x64
@@ -3006,8 +3119,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ; call extern (helper)
             );
             if natives {
-                assert!(matches!(block.instructions.get(off + 1), Some(Residual::Arrive { .. })), "a call not followed by its `Arrive`");
-                let past_arrive = insts[off + 2];
+                assert!(matches!(here.next, Some(Residual::Arrive { .. })), "a call not followed by its `Arrive`");
+                let past_arrive = here.pass();
                 dynasm!(ops
                     ; .arch x64
                     // A native's error exits as an exec's trap does. See Note [Errors].
@@ -3042,7 +3155,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ; jmp >done
                 ; bail:
             );
-            emit_bailout(ops, off);
+            emit_bailout(ops, id, off);
             dynasm!(ops
                 ; .arch x64
                 ; done:
@@ -3050,26 +3163,23 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         };
         let window = |r: &Residual| matches!(r, Residual::ExecWindow(_) | Residual::GuardDynamic(_) | Residual::Emit(_));
         let jump = |r: &Residual| matches!(r, Residual::Jump(_) | Residual::PatchableJump(_) | Residual::Select(_) | Residual::Branch { .. });
-        let end = runs_to(&block.instructions);
-        let mut dies = None;
-        for (off, res) in block.instructions[..end].iter().enumerate() {
-            if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
+        while let Some(here) = site.next(ops) {
+            let (id, off, res) = (here.id, here.off, &here.res);
+            if let Some(end) = here.dies {
                 alloc.forget(&slots_from(end, offset.get()));
             }
-            dies = results_end(&block.instructions, off).or(dies);
             debug!("JIT operation {res:?}");
             window_dump!(self.jctx, "  {off:3} {res}");
             jit_note!(self.jctx, ops, "  {off:3} {res}");
-            let prev = off.checked_sub(1).map(|p| &block.instructions[p]);
             // An inlined call shifting to its callee's frame by a window op is laid out as the op,
             // the caller's frame kept before it. See Note [Inlined calls].
             let shifted = inline_shift(res).map(Residual::ExecWindow);
             let keeps_window = window(res) || inline_guard(res) || jump(res) || matches!(res, Residual::Thunk(_) | Residual::Tripped(_) | Residual::GuardWitness { .. })
                 || shifted.is_some() || keeps_frame(res) || matches!(res, Residual::Enter(_) | Residual::Leave(_));
-            if window(res) && prev.is_some_and(|p| window(p)) {
+            if here.in_run {
                 // Inside a run of window residuals, charged for with its first.
             } else {
-                let label = insts[off];
+                let label = here.label;
                 dynasm!(ops
                     ; => label
                 );
@@ -3085,7 +3195,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 // takes by where it goes, not by `select`, which the interpreter would read.
                 #[cfg(feature = "gas")]
                 if !matches!(res, Residual::Branch { .. } | Residual::Select(_)) {
-                    emit_gas_check(ops, off, block.instructions[off..].iter().take_while(|r| window(r)).count().max(1), &alloc.stores());
+                    emit_gas_check(ops, id, off, here.run, &alloc.stores());
                 }
             }
             let call = res;
@@ -3139,8 +3249,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         }
                     };
                     match res {
-                        Residual::Guard { expected, .. } => emit_type_test(ops, v, *expected, false, insts[off + 2]),
-                        Residual::NumericGuard { expected, .. } => emit_type_test(ops, v, *expected, true, insts[off + 2]),
+                        Residual::Guard { expected, .. } => emit_type_test(ops, v, *expected, false, here.pass()),
+                        Residual::NumericGuard { expected, .. } => emit_type_test(ops, v, *expected, true, here.pass()),
                         // The value is a raw `Gc` (GcInner base) of the `LClosure` (`GcInner.val`,
                         // valid since TCell is transparent), whose `prototype` is the identity.
                         Residual::LuaGuard { ptr, .. } => {
@@ -3150,7 +3260,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                 ; .arch x64
                                 ; mov rax, QWORD (*ptr as i64)
                                 ; cmp rax, QWORD [Rq(v) + prototype]
-                                ; jz =>insts[off + 2]
+                                ; jz =>here.pass()
                             );
                         }
                         // The value is a raw (leaked) `NClosureCell` pointer, whose `native` fn
@@ -3161,7 +3271,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                 ; .arch x64
                                 ; mov rax, QWORD (*ptr as i64)
                                 ; cmp rax, QWORD [Rq(v) + native]
-                                ; jz =>insts[off + 2]
+                                ; jz =>here.pass()
                             );
                         }
                         res => unreachable!("not an inline guard: {res}"),
@@ -3183,7 +3293,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; mov r10, QWORD [r10 + rax + value]
                         ; mov r10, QWORD [r10]
                     );
-                    emit_type_test(ops, 10, *expected, false, insts[off + 2]);
+                    emit_type_test(ops, 10, *expected, false, here.pass());
                 },
                 Residual::Guard { idx, expected, .. } => {
                     // A type with no inline test: ask `check_guard`. The window was
@@ -3196,7 +3306,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; mov rdx, WORD (expected_u8 as i32) // expected
                         ; call extern (JitHelper::check_guard as *const () as usize)
                         ; test al, 1 // a returned bool is bit 0: the rest of al may not be zero
-                        ; jnz =>insts[off + 2]
+                        ; jnz =>here.pass()
                         // Fail: fallthrough to next (off + 1)
                     );
                 },
@@ -3210,7 +3320,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; mov rcx, WORD (place.bits() as i32)
                         ; call extern (JitHelper::check_epoch as *const () as usize)
                         ; test al, 1 // a returned bool is bit 0: the rest of al may not be zero
-                        ; jnz =>insts[off + 2]
+                        ; jnz =>here.pass()
                         // Fail: fallthrough to next (off + 1)
                     );
                 },
@@ -3226,7 +3336,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; mov r8, QWORD (*key as i64)
                         ; call extern (JitHelper::check_hash_guard as *const () as usize)
                         ; test al, 1 // a returned bool is bit 0: the rest of al may not be zero
-                        ; jnz =>insts[off + 2]
+                        ; jnz =>here.pass()
                         // Fail: fallthrough to next (off + 1)
                     );
                 },
@@ -3266,7 +3376,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     };
                     let code = version.and_then(|block| self.blocks[block.0].jit_info.entry);
                     match version {
-                        None => emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::lua_call as *const () as usize, false),
+                        None => emit_dynamic_call(ops, &here, *a, *b, *c, JitHelper::lua_call as *const () as usize, false),
                         Some(version) => {
                             let site = ops.offset().0;
                             if code.is_none() {
@@ -3377,7 +3487,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                     ; jmp >lua_call_done
                                     ; lua_call:
                                 );
-                                emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::lua_call as *const () as usize, false);
+                                emit_dynamic_call(ops, &here, *a, *b, *c, JitHelper::lua_call as *const () as usize, false);
                                 dynasm!(ops
                                     ; .arch x64
                                     ; lua_call_done:
@@ -3629,7 +3739,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; jmp >lua_called
                         ; dynamic:
                     );
-                    emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::dynamic_call as *const () as usize, true);
+                    emit_dynamic_call(ops, &here, *a, *b, *c, JitHelper::dynamic_call as *const () as usize, true);
                     dynasm!(ops
                         ; .arch x64
                         ; lua_called:
@@ -3643,7 +3753,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     dynasm!(ops
                         ; .arch x64
                         ; cmp rax, QWORD [=>from]
-                        ; je =>insts[off + 2]
+                        ; je =>here.pass()
                     );
                 },
                 Residual::Arrived { a, c, returned } => {
@@ -3682,8 +3792,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 Residual::PatchableJump(target) => {
                     // A jump, or relaxed to a fall-through a NOP5, the 5 bytes unlinking it patches
                     // to a jump to its exit.
-                    let skip = off == end - 1 && self.jctx.blocks.get(target).is_none();
-                    let (moves, to, count, window) = emit_jump(ops, &alloc, target, skip, true).expect("a deferred jump's moves");
+                    let skip = here.last && site.falls_into(&self.jctx, target);
+                    let (moves, to, count, window) = site.jump(&mut self.jctx, ops, &alloc, target, skip, true, depth.get(), offset.get()).expect("a deferred jump's moves");
                     if let Some(at) = count {
                         emit_count(ops, at);
                     }
@@ -3708,8 +3818,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // we can elide a jump and instead fallthrough. We will use the target as
                     // `successor`, and so the JIT worklist will compile it immediately after this
                     // code.
-                    emit_jump(ops, &alloc, target,
-                        off == end - 1 && self.jctx.blocks.get(target).is_none(), false);
+                    let skip = here.last && site.falls_into(&self.jctx, target);
+                    site.jump(&mut self.jctx, ops, &alloc, target, skip, false, depth.get(), offset.get());
                     successor = Some(*target);
                 },
                 Residual::Ret(pc, a, b, closes, vararg, returns, effects) => {
@@ -3901,7 +4011,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             ; uninline_exit:
                         );
                         depth.set(inlined);
-                        emit_bailout(ops, off);
+                        emit_bailout(ops, id, off);
                         depth.set(inlined - 1);
                         dynasm!(ops
                             ; .arch x64
@@ -3915,9 +4025,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         // The op falls through to exit 0, the hot way; exit 1, its cold
                         // path's, goes off the hot path. See Notes [Window exits] and [Optimistic ops].
                         Some((label, aligned, _)) => {
-                            let (moves, to, count, _) = emit_jump(ops, &alloc, cold, false, true).expect("a deferred jump's moves");
+                            let (moves, to, count, _) = site.jump(&mut self.jctx, ops, &alloc, cold, false, true, depth.get(), offset.get()).expect("a deferred jump's moves");
                             pool.stubs.push((label, Stub::Way { aligned, moves, to, count, offset: offset.get() }));
-                            emit_jump(ops, &alloc, hot, self.jctx.blocks.get(hot).is_none(), false);
+                            let skip = site.falls_into(&self.jctx, hot);
+                            site.jump(&mut self.jctx, ops, &alloc, hot, skip, false, depth.get(), offset.get());
                         },
                         // An op run by its body on the stack, which selected.
                         None => {
@@ -3925,9 +4036,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                 ; cmp QWORD r12 => RunState.select, 0
                                 ; jnz >cold_way
                             );
-                            emit_jump(ops, &alloc, hot, false, false);
+                            site.jump(&mut self.jctx, ops, &alloc, hot, false, false, depth.get(), offset.get());
                             dynasm!(ops ; cold_way:);
-                            emit_jump(ops, &alloc, cold, false, false);
+                            site.jump(&mut self.jctx, ops, &alloc, cold, false, false, depth.get(), offset.get());
                         },
                     }
                     successor = Some(*hot);
@@ -3940,17 +4051,18 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     if fall_exit == 1 {
                         // As the test of `select` would be laid out: exit 1's way after
                         // the op, exit 0 past it to the first target, laid out next.
-                        emit_jump(ops, &alloc, &targets[1].1, false, false);
+                        site.jump(&mut self.jctx, ops, &alloc, &targets[1].1, false, false, depth.get(), offset.get());
                         dynasm!(ops ; .arch x64 ; =>label);
                         if aligned {
                             dynasm!(ops ; .arch x64 ; add rsp, 8);
                         }
                     } else {
                         // Exit 1 comes only from its cold path: its way off the hot path.
-                        let (moves, to, count, _) = emit_jump(ops, &alloc, &targets[1].1, false, true).expect("a deferred jump's moves");
+                        let (moves, to, count, _) = site.jump(&mut self.jctx, ops, &alloc, &targets[1].1, false, true, depth.get(), offset.get()).expect("a deferred jump's moves");
                         pool.stubs.push((label, Stub::Way { aligned, moves, to, count, offset: offset.get() }));
                     }
-                    emit_jump(ops, &alloc, &first, self.jctx.blocks.get(&first).is_none(), false);
+                    let skip = site.falls_into(&self.jctx, &first);
+                    site.jump(&mut self.jctx, ops, &alloc, &first, skip, false, depth.get(), offset.get());
                     successor = Some(first);
                 },
                 Residual::Select(targets) => {
@@ -3975,7 +4087,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             ; jnz >next_target
                         );
                         debug_assert_eq!(ops.offset().0 - test, SELECT_TEST, "a Select's test");
-                        emit_jump(ops, &alloc, &target.1, false, false);
+                        site.jump(&mut self.jctx, ops, &alloc, &target.1, false, false, depth.get(), offset.get());
                         dynasm!(ops
                             ; next_target:
                         );
@@ -3987,9 +4099,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     } else {
                         // The heaviest edge's target is laid out next if it isn't compiled
                         // yet, as a `Jump`'s is: falling through, it needs no jump.
-                        debug_assert_eq!(off, block.instructions.len() - 1, "a Select ends its block");
+                        debug_assert!(here.last, "a Select ends its block");
                         let next = targets[heaviest].1;
-                        emit_jump(ops, &alloc, &next, self.jctx.blocks.get(&next).is_none(), false);
+                        let skip = site.falls_into(&self.jctx, &next);
+                        site.jump(&mut self.jctx, ops, &alloc, &next, skip, false, depth.get(), offset.get());
                         successor = Some(next);
                     }
                 },
@@ -4003,7 +4116,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 // window has. See Note [Emitted ops].
                 Residual::Emit(e) => {
                     let framed = Framed::emitted(&**e, offset.get());
-                    let (regs, emits) = match plans.get(&id).and_then(|plan| plan.placed[off]) {
+                    let (regs, emits) = match here.placed.flatten() {
                         Some((out, want)) => {
                             let want = want.unpack();
                             let regs = framed.placed(&want, out as usize);
@@ -4026,7 +4139,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // ways, else stored to `select`; its cold path through the site's record into
                     // the cold code every site on its registers shares. See Notes [Window exits],
                     // [Cold stencils] and [Emitted ops].
-                    let fuses = match block.instructions.get(off + 1) {
+                    let fuses = match here.next.as_ref() {
                         Some(Residual::Branch { .. }) => true,
                         Some(Residual::Select(targets)) => targets.len() == EXITS,
                         _ => false,
@@ -4083,14 +4196,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             emit_window_move(ops, emit, offset.get());
                         }
                     }
-                    let emits = match plans.get(&id) {
+                    let emits = match here.placed {
                         // A `Move` planned as a rename. See `WindowAlloc::rename`.
-                        Some(plan) if plan.placed[off].is_some_and(|(skip, _)| skip as usize >= RENAME) => {
+                        Some(placed) if placed.is_some_and(|(skip, _)| skip as usize >= RENAME) => {
                             let framed = Framed::new(&**w, offset.get());
-                            let store = plan.placed[off].is_some_and(|(skip, _)| skip as usize == RENAME_STORE);
+                            let store = placed.is_some_and(|(skip, _)| skip as usize == RENAME_STORE);
                             Some(alloc.rename(framed.slots()[0], framed.slots()[1], store))
                         }
-                        Some(plan) => plan.placed[off].map(|(skip, want)| {
+                        Some(placed) => placed.map(|(skip, want)| {
                             let framed = Framed::new(&**w, offset.get());
                             let mut emits = alloc.reconcile(&want.unpack(), &framed, &framed.run(skip as usize));
                             emits.extend(alloc.op(&Framed::new(&**w, offset.get()), [skip as usize]).expect("a placed op runs at its SKIP"));
@@ -4106,7 +4219,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // through to exit 1's way, as the test of `select` would, when its
                     // stencil can (exit 1 only from its cold path otherwise); before a
                     // `Branch`, to exit 0, the hot way. See Note [Window exits].
-                    let next = block.instructions.get(off + 1);
+                    let next = here.next.as_ref();
                     let fuses = match next {
                         Some(Residual::Branch { .. }) => true,
                         Some(Residual::Select(targets)) => targets.len() == EXITS,
@@ -4117,7 +4230,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         _ => 0,
                     };
                     let (other, unalign) = match res {
-                        Residual::GuardDynamic(_) => (Some(insts[off + 2]), Unalign::Inline),
+                        Residual::GuardDynamic(_) => (Some(here.pass()), Unalign::Inline),
                         _ if w.selects() => (Some(ops.new_dynamic_label()), Unalign::Target),
                         _ => (None, Unalign::Target),
                     };
@@ -4199,7 +4312,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             dynasm!(ops
                                 ; .arch x64
                                 ; cmp QWORD r12 => RunState.select, 1
-                                ; jz =>insts[off + 2]
+                                ; jz =>here.pass()
                             );
                             debug_assert_eq!(ops.offset().0 - test, GUARD_TEST, "a GuardDynamic's test");
                         }
@@ -4238,7 +4351,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     );
                 },
                 _ => {
-                    emit_bailout(ops, off)
+                    emit_bailout(ops, id, off)
                 }
             }; break; }
             if shifted.is_some() {
