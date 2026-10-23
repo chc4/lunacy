@@ -752,7 +752,7 @@ mod tests {
         let residuals = [exec(Konst::new(&[1])), exec(Konst::new(&[1])), exec(Store::new(&[1])), thunk()];
         let ssa = fixpoint(build(&[block(0, &residuals)]), &[dead_defs], |_| {});
         ssa.verify();
-        let ops: Vec<String> = ssa.insts.iter().filter(|inst| matches!(inst.op, JitResidual::Residual(_))).map(|inst| inst.op.to_string()).collect();
+        let ops: Vec<String> = ssa.insts.iter().filter(|inst| inst.op.is_residual()).map(|inst| inst.op.to_string()).collect();
         assert_eq!(ops.iter().filter(|op| op.contains("Konst")).count(), 1);
         assert_eq!(ops.len(), 3);
     }
@@ -914,7 +914,7 @@ mod tests {
         assert_eq!((count(&ssa, guarded, "store s1"), count(&ssa, exit, "store s1"), count(&ssa, after, "store s1")), (0, 1, 1));
         // The exit's store is its snapshot, before it.
         let exit_ops = ops_of(&ssa, exit);
-        assert!(exit_ops.iter().position(|op| op == "store s1") < exit_ops.iter().position(|op| op == "thunk"));
+        assert!(exit_ops.iter().position(|op| op == "store s1") < exit_ops.iter().position(|op| op.starts_with("thunk")));
     }
 
     #[test]

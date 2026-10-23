@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 
 use crate::jit::{cell_homes, guarded_slot, inline_guard, inline_kills, inline_shift, is_guard, jump_targets, keeps_frame, offset_past, runs_to};
 use crate::specialize::Residual;
-use crate::vm::BlockId;
+use crate::vm::{BlockId, Location};
 use crate::window::{Access, Memory, Slots};
 
 // Note [Region SSA]
@@ -84,15 +84,20 @@ pub type NodeId = usize;
 /// A residual of the region, or one of the pseudo-instructions of its SSA form.
 #[derive(Debug, Clone)]
 pub enum JitResidual {
+    /// A residual whose code records no location of its own.
     Residual(Residual),
+    /// A residual whose code records its location, `at`: where the interpreter takes over when it
+    /// bails out or traps. A pass rewrites one only by matching it as such.
+    Bailing { res: Residual, at: Location },
     /// The variable's value as its virtual entry is entered.
     Incoming(Var),
     /// The variable's value its shadow variable holds.
     Phi(Var),
     /// Stores the value it uses into the shadow variable of `phi`, which it doesn't use.
     Upsilon { phi: Value },
-    /// A bailout along an edge leaving the region, to the block: it uses every variable.
-    Exit(BlockId),
+    /// A bailout to the interpreter at `at`, using every variable: an edge leaving the region, or a
+    /// thunk, whose code its forcing may later link in place of the exit, or a trip.
+    Exit { at: Location, thunk: bool },
     /// Nothing: what a removed instruction is replaced by, which a rebuild drops.
     Nop,
     /// The value in the region's slot, as the memory it uses holds it: a vreg.
@@ -124,23 +129,36 @@ impl JitResidual {
         }
     }
 
+    /// The residual it is, located or not.
+    pub fn residual(&self) -> Option<&Residual> {
+        match self {
+            JitResidual::Residual(res) | JitResidual::Bailing { res, .. } => Some(res),
+            _ => None,
+        }
+    }
+
+    /// Whether it is code the region's residuals had: a residual, or an exit from one.
+    pub fn is_residual(&self) -> bool {
+        matches!(self, JitResidual::Residual(_) | JitResidual::Bailing { .. } | JitResidual::Exit { .. })
+    }
+
     /// Whether it ends its node: control goes somewhere other than the instruction after it.
     fn ends_segment(&self) -> bool {
-        matches!(self, JitResidual::Residual(res) if ends_segment(res))
+        matches!(self, JitResidual::Exit { .. }) || self.residual().is_some_and(ends_segment)
     }
 
     /// Whether it leaves the region, observing every slot's memory: an exit, or a residual that
     /// bails out (`bails_out`).
     pub fn leaves(&self) -> bool {
         match self {
-            JitResidual::Exit(_) => true,
-            JitResidual::Residual(res) => bails_out(res),
+            JitResidual::Exit { .. } => true,
+            JitResidual::Residual(res) | JitResidual::Bailing { res, .. } => bails_out(res),
             _ => false,
         }
     }
 
     pub(crate) fn is_guard(&self) -> bool {
-        matches!(self, JitResidual::Residual(res) if is_guard(res))
+        self.residual().is_some_and(is_guard)
     }
 }
 
@@ -148,10 +166,12 @@ impl std::fmt::Display for JitResidual {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             JitResidual::Residual(res) => write!(f, "{res}"),
+            JitResidual::Bailing { res, at: Location(block, off) } => write!(f, "{res} @{}:{off}", block.0),
             JitResidual::Incoming(var) => write!(f, "incoming {var}"),
             JitResidual::Phi(var) => write!(f, "phi {var}"),
             JitResidual::Upsilon { phi } => write!(f, "upsilon ^{phi}"),
-            JitResidual::Exit(block) => write!(f, "exit({})", block.0),
+            JitResidual::Exit { at: Location(block, off), thunk: true } => write!(f, "thunk @{}:{off}", block.0),
+            JitResidual::Exit { at: Location(block, off), thunk: false } => write!(f, "exit({}:{off})", block.0),
             JitResidual::Nop => write!(f, "nop"),
             JitResidual::Load(slot) => write!(f, "load s{slot}"),
             JitResidual::Store(slot) => write!(f, "store s{slot}"),
@@ -534,7 +554,7 @@ fn is_move(res: &Residual) -> bool {
 /// only its load and store, of the copy. Any other residual uses and defines its slots' memory. A
 /// residual ending its segment is returned with its uses rather than emitted, as it goes after the
 /// segment's Upsilons. See Note [Region SSA].
-fn lift(e: &mut impl Emitter, res: &Residual, offset: usize, slot_var: &[Option<usize>; 256], vars: &[Var], scratch: &mut Lift) -> Option<(JitResidual, Vec<Value>)> {
+fn lift(e: &mut impl Emitter, res: &Residual, offset: usize, at: Option<Location>, slot_var: &[Option<usize>; 256], vars: &[Var], scratch: &mut Lift) -> Option<(JitResidual, Vec<Value>)> {
     let mut touched = touch(res, offset);
     let Lift { operands, use_vars, def_vars, uses, defs } = scratch;
     uses.clear();
@@ -568,9 +588,9 @@ fn lift(e: &mut impl Emitter, res: &Residual, offset: usize, slot_var: &[Option<
     defs.extend(def_vars.iter().map(|&var| vars[var]));
     if ends_segment(res) {
         debug_assert!(defs.is_empty(), "a residual ending its segment defines a value: {res}");
-        return Some((JitResidual::Residual(res.clone()), uses.clone()));
+        return Some((lifted(res, at), uses.clone()));
     }
-    let values = e.emit(JitResidual::Residual(res.clone()), uses, defs, offset);
+    let values = e.emit(lifted(res, at), uses, defs, offset);
     for (value, &var) in values.clone().skip(outputs).zip(def_vars.iter()) {
         e.define(var, Value(value));
     }
@@ -580,6 +600,45 @@ fn lift(e: &mut impl Emitter, res: &Residual, offset: usize, slot_var: &[Option<
         e.define(var_of(slot), Value(stored));
     }
     None
+}
+
+/// Whether a residual's code records its own location: it isn't one of those that never do.
+fn locates(res: &Residual) -> bool {
+    !(inline_guard(res)
+        || matches!(
+            res,
+            Residual::ExecWindow(_)
+                | Residual::GuardDynamic(_)
+                | Residual::Emit(_)
+                | Residual::Guard { .. }
+                | Residual::GuardWitness { .. }
+                | Residual::EpochCheck { .. }
+                | Residual::HashGuard { .. }
+                | Residual::ReturnedFrom(_)
+                | Residual::Arrive { .. }
+                | Residual::Arrived { .. }
+                | Residual::Jump(_)
+                | Residual::Branch { .. }
+                | Residual::Select(_)
+                | Residual::Inline { .. }
+                | Residual::Enter(_)
+                | Residual::Leave(_)
+                | Residual::InlineReturn { .. }
+                | Residual::GC
+                | Residual::TailCall { .. }
+        ))
+}
+
+/// A residual as an instruction, at location `at`, which one recording its location must have: a
+/// thunk or a trip an exit, one recording its location bailing, any other as it is.
+fn lifted(res: &Residual, at: Option<Location>) -> JitResidual {
+    let at = || at.unwrap_or_else(|| panic!("{res}, which records its location, lifted without one"));
+    match res {
+        Residual::Thunk(_) => JitResidual::Exit { at: at(), thunk: true },
+        Residual::Tripped(_) => JitResidual::Exit { at: at(), thunk: false },
+        res if locates(res) => JitResidual::Bailing { res: res.clone(), at: at() },
+        res => JitResidual::Residual(res.clone()),
+    }
 }
 
 /// The graph being built, as `lift` emits into it.
@@ -997,14 +1056,15 @@ impl Ssa {
                 }
                 NodeKind::Exit(target) => {
                     let all: Vec<Value> = (0..vars.len()).map(|var| top(&current, var)).collect();
-                    graph.emit(JitResidual::Exit(target), all, []);
+                    graph.emit(JitResidual::Exit { at: Location(target, 0), thunk: false }, all, []);
                 }
                 NodeKind::Ebb(Ebb { start, end, .. }) => {
                     let block = &blocks[node_block[node]];
                     let mut offset = node_offset[node];
-                    for res in &block.residuals[start..end] {
+                    for (k, res) in block.residuals[start..end].iter().enumerate() {
                         let mut building = Building { graph: &mut graph, current: &mut current, pushed: &mut pushed };
-                        if let Some((op, uses)) = lift(&mut building, res, offset, &slot_var, &vars, &mut scratch) {
+                        let at = Location(block.id, start + k);
+                        if let Some((op, uses)) = lift(&mut building, res, offset, Some(at), &slot_var, &vars, &mut scratch) {
                             // Emitted after the Upsilons.
                             control = Some((op, offset, uses));
                             break;
@@ -1288,10 +1348,11 @@ impl Rewriter {
     /// guard goes in with its side exit, by `insert_guard_before`.
     pub fn insert_before(&mut self, ssa: &Ssa, at: InstId, res: Residual) {
         assert!(!is_guard(&res), "a guard inserted without its side exit: {res}");
-        self.insert_lifted(ssa, at, res);
+        self.insert_lifted(ssa, at, res, None);
     }
 
-    fn insert_lifted(&mut self, ssa: &Ssa, at: InstId, res: Residual) {
+    /// `insert_before`, the residual at location `resume` if its code records it.
+    fn insert_lifted(&mut self, ssa: &Ssa, at: InstId, res: Residual, resume: Option<Location>) {
         let mut slot_var = [None; 256];
         for (i, &var) in ssa.vars.iter().enumerate() {
             if let Var::Slot(slot) = var {
@@ -1304,16 +1365,17 @@ impl Rewriter {
         }
         let offset = ssa.insts[at].offset;
         let mut inserting = Inserting { ssa, at, rewriter: self };
-        if let Some((op, uses)) = lift(&mut inserting, &res, offset, &slot_var, &ssa.vars, &mut Lift::default()) {
+        if let Some((op, uses)) = lift(&mut inserting, &res, offset, resume, &slot_var, &ssa.vars, &mut Lift::default()) {
             inserting.emit(op, &uses, &[], offset);
         }
     }
 
-    /// Insert `guard` and its side exit `exit` before instruction `at`.
-    pub fn insert_guard_before(&mut self, ssa: &Ssa, at: InstId, guard: Residual, exit: Residual) {
+    /// Insert `guard` and its side exit `exit` before instruction `at`, the exit resuming the
+    /// interpreter at `resume`.
+    pub fn insert_guard_before(&mut self, ssa: &Ssa, at: InstId, guard: Residual, exit: Residual, resume: Location) {
         assert!(is_guard(&guard), "not a guard: {guard}");
-        self.insert_lifted(ssa, at, guard);
-        self.insert_lifted(ssa, at, exit);
+        self.insert_lifted(ssa, at, guard, None);
+        self.insert_lifted(ssa, at, exit, Some(resume));
     }
 
     /// Replace instruction `at` with residual `res`, one without a window form, using what reaches
@@ -1324,7 +1386,12 @@ impl Rewriter {
         let (uses, defs) = ssa.reaching(at, &res);
         let defines = !defs.is_empty();
         assert!(!defines || ssa.defs(at).map(|(var, _)| var).eq(defs.iter().copied()), "{res} defines other than what it replaces did");
-        self.actions.push((at, Action::Replace { op: JitResidual::Residual(res), uses, defines }));
+        // At the location of what it replaces, if that has one.
+        let location = match ssa.insts[at].op {
+            JitResidual::Bailing { at, .. } | JitResidual::Exit { at, .. } => Some(at),
+            _ => None,
+        };
+        self.actions.push((at, Action::Replace { op: lifted(&res, location), uses, defines }));
     }
 
     /// Replace instruction `at` with `op` using `uses`, defining what it did.
@@ -1584,13 +1651,13 @@ impl Ssa {
     /// another op only with its side exit, and nothing made a guard but by inserting it with its
     /// side exit. See docs/jit-ssa-rewriter.md.
     fn check_guards<'r>(&self, rewriter: &'r Rewriter, action: impl Fn(InstId) -> Option<&'r Action>, before: &(Vec<u32>, Vec<usize>)) {
-        let first_residual = |node: NodeId| self.insts_of(node).find(|&inst| matches!(self.insts[inst].op, JitResidual::Residual(_)));
+        let first_residual = |node: NodeId| self.insts_of(node).find(|&inst| self.insts[inst].op.is_residual());
         for node in 0..self.nodes.len() {
             let Some(guard) = self.insts_of(node).last().filter(|&inst| self.insts[inst].op.is_guard()) else { continue };
             let exit = self.succs(node).iter().find(|edge| edge.label == "fail").and_then(|edge| first_residual(edge.to));
             if let Some(exit) = exit {
                 let inserted = before.1[before.0[exit] as usize..before.0[exit + 1] as usize].iter().map(|&i| &rewriter.inserts[i].1.op);
-                assert!(!inserted.into_iter().any(|op| matches!(op, JitResidual::Residual(_))), "a residual inserted before a guard's side exit: {}", self.insts[exit].op);
+                assert!(!inserted.into_iter().any(JitResidual::is_residual), "a residual inserted before a guard's side exit: {}", self.insts[exit].op);
             }
             let exit_removed = exit.is_some_and(|exit| matches!(action(exit), Some(Action::Replace { op: JitResidual::Nop, .. })));
             if let Some(Action::Replace { op, .. }) = action(guard)
@@ -1860,8 +1927,8 @@ impl<'a> Copy<'a> {
         // Where it goes on to: a rewritten jump where it says, a removed guard where it passed, else
         // where the node went.
         let rewritten_jump = match items.last() {
-            Some(&(item @ (Item::Replaced(..) | Item::Inserted(..)), at)) => match self.op(item) {
-                JitResidual::Residual(res) if ends_segment(res) && !is_guard(res) => Some((labelled_targets(res), at)),
+            Some(&(item @ (Item::Replaced(..) | Item::Inserted(..)), at)) => match self.op(item).residual() {
+                Some(res) if ends_segment(res) && !is_guard(res) => Some((labelled_targets(res), at)),
                 _ => None,
             },
             _ => None,
@@ -1945,7 +2012,7 @@ impl<'a> Copy<'a> {
                 if self.facts(ending).guard {
                     self.graph.edge(at, piece_nodes[p + 1], "fail");
                     self.graph.edge(at, piece_nodes[p + 2], "pass");
-                } else if let JitResidual::Residual(res) = self.op(ending) {
+                } else if let Some(res) = self.op(ending).residual() {
                     for (target, label) in labelled_targets(res) {
                         let to = self.reach(old.node_of_block(target).expect("a jump to a block of the region"));
                         self.graph.edge(at, to, label);
@@ -2048,7 +2115,7 @@ impl Ssa {
             if at.0 != block {
                 at = (block, 0);
             }
-            let residuals = self.insts_of(node).filter(|&inst| matches!(self.insts[inst].op, JitResidual::Residual(_))).count();
+            let residuals = self.insts_of(node).filter(|&inst| self.insts[inst].op.is_residual()).count();
             let NodeKind::Ebb(ebb) = &mut self.nodes[node].kind else { unreachable!() };
             ebb.start = at.1;
             ebb.end = at.1 + residuals;
@@ -2127,7 +2194,7 @@ impl Ssa {
             let succs = list(&mut self.succs(node).iter().map(|edge| edge.to.to_string()));
             let labels = list(&mut self.succs(node).iter().map(|edge| if edge.label.is_empty() { "-".to_string() } else { edge.label.to_string() }));
             let bailout = matches!(n.kind, NodeKind::Exit(_))
-                || self.insts_of(node).any(|inst| matches!(&self.insts[inst].op, JitResidual::Residual(res) if bails_out(res)));
+                || self.insts_of(node).any(|inst| self.insts[inst].op.leaves());
             instant("ssa", "node", &[
                 ("graph", graph.into()),
                 ("node", node.into()),
@@ -2318,7 +2385,7 @@ mod tests {
 
     /// The instruction of the `nth` residual of a node.
     fn residual(ssa: &Ssa, node: NodeId, nth: usize) -> InstId {
-        ssa.insts_of(node).filter(|&i| matches!(ssa.insts[i].op, JitResidual::Residual(_))).nth(nth).unwrap()
+        ssa.insts_of(node).filter(|&i| ssa.insts[i].op.is_residual()).nth(nth).unwrap()
     }
 
     /// The memory of `var` an instruction uses: itself, or for a lifted op, through the load of
@@ -2485,7 +2552,7 @@ mod tests {
         let exit = ssa.nodes.iter().position(|n| n.kind == NodeKind::Exit(BlockId(2))).unwrap();
         assert_eq!(succ_nodes(&ssa, node), vec![exit]);
         let exit = ssa.insts_of(exit).start;
-        assert!(matches!(ssa.insts[exit].op, JitResidual::Exit(BlockId(2))));
+        assert!(matches!(ssa.insts[exit].op, JitResidual::Exit { at: Location(BlockId(2), 0), thunk: false }));
         assert_eq!(ssa.uses(exit).len(), ssa.vars.len());
         assert_eq!(used(&ssa, exit, Var::Slot(1)), defined(&ssa, residual(&ssa, node, 0), Var::Slot(1)));
         assert_eq!(reach(true, false, false), Reach::Inside);
@@ -2496,7 +2563,7 @@ mod tests {
     fn insts_of(ssa: &Ssa, block: usize) -> Vec<InstId> {
         let in_block = |n: &&Node| matches!(n.kind, NodeKind::Ebb(ebb) if ebb.block == BlockId(block));
         let nodes: Vec<NodeId> = (0..ssa.nodes.len()).filter(|&node| in_block(&&ssa.nodes[node])).collect();
-        nodes.into_iter().flat_map(|node| ssa.insts_of(node)).filter(|&i| matches!(ssa.insts[i].op, JitResidual::Residual(_))).collect()
+        nodes.into_iter().flat_map(|node| ssa.insts_of(node)).filter(|&i| ssa.insts[i].op.is_residual()).collect()
     }
 
     /// A block's segments, by their residuals, in order.
@@ -2526,7 +2593,7 @@ mod tests {
 
     /// Whether a residual defines `var`.
     fn residual_defines(ssa: &Ssa, var: Var) -> bool {
-        (0..ssa.insts.len()).any(|i| matches!(ssa.insts[i].op, JitResidual::Residual(_)) && ssa.def(i, var).is_some())
+        (0..ssa.insts.len()).any(|i| ssa.insts[i].op.is_residual() && ssa.def(i, var).is_some())
     }
 
     fn guarded_block() -> [Residual; 5] {
@@ -2554,7 +2621,7 @@ mod tests {
         let residuals = guarded_block();
         let ssa = build(&[block(0, &residuals)]);
         let mut rewriter = Rewriter::default();
-        rewriter.insert_guard_before(&ssa, insts_of(&ssa, 0)[3], guard(2), thunk());
+        rewriter.insert_guard_before(&ssa, insts_of(&ssa, 0)[3], guard(2), thunk(), Location(BlockId(0), 3));
         let rebuilt = ssa.rebuild(&rewriter);
         rebuilt.verify();
         assert_eq!(segments(&rebuilt, 0), vec![(0, 2), (2, 3), (3, 4), (4, 5), (5, 7)]);
