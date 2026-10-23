@@ -904,7 +904,8 @@ hyperfine-full benchmark times='10': unsafe-compile interpreter-compile
         -n luajit "luajit bench.lua -- working/{{benchmark}}.luajit.bin {{times}}" \
         -n interpreter "./target/interpreter/release/bench working/{{benchmark}}.bin {{times}}" \
         -n release "./target/release/bench working/{{benchmark}}.bin {{times}}" \
-        -n unsafe "./target/unsafe/bench working/{{benchmark}}.bin {{times}}"
+        -n unsafe "./target/unsafe/bench working/{{benchmark}}.bin {{times}}" \
+        -n "unsafe ssa" "env LUNACY_JIT=ssa ./target/unsafe/bench working/{{benchmark}}.bin {{times}}"
     python3 tools/bench_history.py record working/hyperfine-{{benchmark}}-{{times}}.json --benchmark {{benchmark}} --arg {{times}}
 # Raven (https://github.com/mkeeter/raven), Matt Keeter's Uxn and Varvara
 # emulator, at RAVEN_REV in target/raven: its CLI, with each of its backends,
@@ -1305,7 +1306,7 @@ bench-blockers *benchmarks:
 # working/bars.html (tools/bench_bars.py): `builds`, the implementations, in bar
 # order, and `clamp`, those whose bars don't set a row's scale past 1.5 times
 # the rest's highest (comma separated).
-bench-bars builds='lua5.1,lua5.5,luau,luau --codegen,tcvm,luajit -joff,luajit,interpreter,release,unsafe' clamp='lua5.1,lua5.5,interpreter' per_row='5':
+bench-bars builds='lua5.1,lua5.5,luau,luau --codegen,tcvm,luajit -joff,luajit,interpreter,release,unsafe,unsafe ssa' clamp='lua5.1,lua5.5,interpreter' per_row='5':
     python3 tools/bench_bars.py --builds "{{builds}}" --clamp "{{clamp}}" --per-row {{per_row}}
 # Hardware counters (`perf stat`) for this checkout's build of `profile`
 # (`release` or `unsafe`) and revision `ref`'s (built as `_build-vs` builds
