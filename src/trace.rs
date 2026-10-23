@@ -148,6 +148,10 @@ impl Keys {
         self.slots.iter().chain(values)
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.iter().next().is_none()
+    }
+
     /// The largest key, if any.
     pub fn last(&self) -> Option<usize> {
         self.iter().last()

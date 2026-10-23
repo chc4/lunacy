@@ -205,6 +205,15 @@ impl KeySet for Slots {
     }
 }
 
+/// Every key past a frame's slots: the SSA values.
+pub struct Values;
+
+impl KeySet for Values {
+    fn has(&self, key: usize) -> bool {
+        key >= SLOT_KEYS
+    }
+}
+
 
 /// Which slot each window register caches, and which of them are dirty: the
 /// window between residuals, and a block's window on entry.
