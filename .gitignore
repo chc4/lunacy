@@ -1,4 +1,5 @@
 /target
+/.nix-gcroot
 # What the Justfile's recipes make: bytecode, reports, profiles, dumps, charts.
 /working
 # The benches' timing and JIT size histories, kept per checkout.

@@ -91,10 +91,7 @@
           ln -s ${pkgs.lua5_5}/bin/lua  $out/bin/lua5.5
           ln -s ${pkgs.lua5_5}/bin/luac $out/bin/luac5.5
         '';
-      in
-      {
-        devShells.default = pkgs.mkShell {
-          packages = [
+        packages = [
             rustToolchain
             pkgs.just         # `just` task runner
             pkgs.lua5_1       # Lua 5.1 (unversioned `lua`/`luac`)
@@ -116,11 +113,14 @@
             pkgs.imagemagick  # `just varvara-screenshot`: `import`, which captures it
           ];
 
-          # mimalloc (and other -sys crates) need a C toolchain to build.
-          nativeBuildInputs = [
-            pkgs.stdenv.cc
-            pkgs.pkg-config
-          ];
+        # mimalloc (and other -sys crates) need a C toolchain to build.
+        nativeBuildInputs = [
+          pkgs.stdenv.cc
+          pkgs.pkg-config
+        ];
+
+        shell = pkgs.mkShell {
+          inherit packages nativeBuildInputs;
 
           RUST_SRC_PATH = "${rustToolchain}/lib/rustlib/src/rust/library";
 
@@ -129,10 +129,20 @@
           # display.
           VARVARA_LIBRARY_PATH = pkgs.lib.makeLibraryPath [ pkgs.SDL2 pkgs.libglvnd pkgs.mesa ];
           VARVARA_MESA = "${pkgs.mesa}";
+        };
 
+        # Everything the shell's environment refers to, and the flake's inputs, which entering
+        # it roots against `nix-store --gc`: the checkout's `.nix-gcroot`, the shell it entered
+        # last. A root whose checkout is gone holds nothing.
+        shellRoot = pkgs.writeText "lunacy-devshell-root"
+          (pkgs.lib.concatMapStringsSep "\n" toString [ shell.inputDerivation nixpkgs flake-utils fenix ]);
+      in
+      {
+        devShells.default = shell.overrideAttrs (_: {
           shellHook = ''
+            nix-store --add-root "$(git rev-parse --show-toplevel 2>/dev/null || pwd)/.nix-gcroot" --indirect --realise ${shellRoot} > /dev/null
             echo "lunacy devshell — try: just run nbody"
           '';
-        };
+        });
       });
 }
