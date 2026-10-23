@@ -786,13 +786,11 @@ fn cell_slot(cell: usize) -> usize {
 }
 
 /// The spill slots of an activation, for SSA values (see Note [Window allocation]): an even
-/// number, so its frame stays as aligned as its cells leave it. Every activation has them, as code
-/// lowered from SSA runs in the frame of whatever region's code jumped to it.
+/// number, so its frame stays as aligned as its cells leave it. With lowering on, every activation
+/// has them, as code lowered from SSA runs in the frame of whatever region's code jumped to it.
+/// Template code keeps no value in a register past a store to its stack home, so needs none.
 const SPILLS: usize = 16;
 const _: () = assert!(SPILLS % 2 == 0);
-
-/// The words an activation reserves below its saved `rbx`: its upvalue cells, then its spill slots.
-const FRAME_WORDS: usize = crate::specialize::CELLS + SPILLS;
 
 /// The displacement from the frame pointer of spill slot `spill`, past the upvalue cells.
 fn spill_disp(spill: u16) -> i32 {
@@ -2045,6 +2043,12 @@ impl JitContext {
 
     /// Commit `flush_snapshot` and `exit_snapshot`, with rax a snapshot's
     /// address. See Note [Snapshots].
+    /// The bytes an activation reserves below its saved `rbx`: its upvalue cells, then its spill
+    /// slots if lowering is on.
+    fn frame_bytes(&self) -> i32 {
+        ((crate::specialize::CELLS + if self.lowers { SPILLS } else { 0 }) * 8) as i32
+    }
+
     fn emit_snapshot_code(&mut self) {
         let base = self.end();
         let mut ops = Assembler::new(base.0 as usize);
@@ -2093,6 +2097,7 @@ impl JitContext {
         // returns for one: see `Specializer::run`.
         // The inlined calls the snapshot is inside write their entries first. See Note [Inlined
         // calls].
+        let frame = self.frame_bytes();
         dynasm!(ops
             ; .arch x64
             ; call extern base.0 as usize + flush.0
@@ -2113,7 +2118,7 @@ impl JitContext {
             ; mov rcx, QWORD ((-4i32 as u64) << 32) as i64
             ; or rax, rcx
             ; pop r13
-            ; add rsp, (FRAME_WORDS * 8) as i32
+            ; add rsp, frame
             ; pop rbx
             ; pop rbp
             ; ret
@@ -2224,6 +2229,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             self.jctx.functions = self.inline_chains(id);
         }
         jit_note!(self.jctx, ops, "region entry: prologue");
+        let frame = self.jctx.frame_bytes();
 
         // SystemV ABI is RDI, RSI, RDX, RCX, R8, R9
         // JitExec (rust-preserve-none): R12=state, R13=base_ptr
@@ -2234,7 +2240,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             ; mov rbp, rsp
             ; push rbx
             // The upvalue cells. See Note [Upvalue cells].
-            ; sub rsp, (FRAME_WORDS * 8) as i32
+            ; sub rsp, frame
             // The initial base_ptr, where the code after an inlined call takes it back from: the
             // base of the innermost frame made, `offset` slots below the base it's entered with
             // in inlined calls whose frames aren't made. See Note [Inlined frames].
@@ -2479,12 +2485,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             dynasm!(ops ; .arch x64 ; mov rax, rbx ; jmp ->exit_jit);
         }
         jit_note!(self.jctx, ops, "exit_jit: epilogue");
+        let frame = self.jctx.frame_bytes();
         dynasm!(ops
             ; .arch x64
             ; =>pool.exits[0]
             ; ->exit_jit:
             ; pop r13
-            ; add rsp, (FRAME_WORDS * 8) as i32
+            ; add rsp, frame
             ; pop rbx
             ; pop rbp
             ; ret
@@ -3788,10 +3795,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     emit_frame_op(ops, &mut self.jctx.stencils, pool, &tail);
                     self.jctx.frame_ops.push(tail);
                     jit_note!(self.jctx, ops, "        leave this code's frame, and enter the callee");
+                    let frame = self.jctx.frame_bytes();
                     dynasm!(ops
                         ; .arch x64
                         ; pop r13
-                        ; add rsp, (FRAME_WORDS * 8) as i32
+                        ; add rsp, frame
                         ; pop rbx
                         ; pop rbp
                         // The callee's base: vals.stack_ptr + base * sizeof(LBoxed)
