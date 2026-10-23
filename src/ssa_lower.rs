@@ -181,11 +181,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     /// The region's blocks, `blocks` with their frames' offsets, as SSA lowers them, if it can.
     /// See Note [SSA lowering].
     pub(super) fn lower(&self, blocks: &[(BlockId, usize)], ssa: &Ssa) -> Result<Lowered, &'static str> {
-        // The window names values by the slots naming them; until SSA values are names too, no
-        // region's code is lowered.
-        if !blocks.is_empty() {
-            return Err("SSA values aren't window names yet");
-        }
         let vregs = Vregs::new(ssa);
         let liveness = Liveness::new(ssa, &vregs);
         if let Some(why) = unlowerable(ssa, &vregs, &liveness) {
@@ -193,7 +188,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         }
         let mut units: Vec<Unit> = blocks
             .iter()
-            .map(|&(id, offset)| Unit { id, offset, residuals: Vec::new(), located: Vec::new(), kills: Vec::new(), exits: Vec::new(), passes: Vec::new() })
+            .map(|&(id, offset)| Unit { id, offset, residuals: Vec::new(), located: Vec::new(), kills: Vec::new(), exits: Vec::new(), passes: Vec::new(), live: None, live_before: Vec::new() })
             .collect();
         let index: HashMap<BlockId, usize, FxBuildHasher> = blocks.iter().enumerate().map(|(i, &(id, _))| (id, i)).collect();
         // Each block's segments in order, and each guard's failure edge.
@@ -221,6 +216,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let mut before: Option<(usize, NodeId)> = None;
         let mut live = vec![0; liveness.words];
         let mut kills: Vec<Keys> = Vec::new();
+        // Each instruction's live vregs before it.
+        let mut befores: Vec<Keys> = Vec::new();
         let push = |unit: &mut Unit, pending: &mut Keys, res: Residual, located: Option<Location>| {
             unit.residuals.push(res);
             unit.located.push(located);
@@ -233,6 +230,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         for (u, _, node) in segments {
             let unit = &mut units[u];
             first[node] = unit.residuals.len();
+            // A block's first segment starts it: what is live into that is live into the block.
+            if unit.live.is_none() {
+                let mut live = Keys::default();
+                (0..vregs.count).filter(|&at| has(liveness.live_in(node), at)).for_each(|at| live.insert(SLOT_KEYS + at));
+                unit.live = Some(live);
+            }
             // Where code starts that a vreg the code before it had isn't live into, it dies.
             if before.is_some_and(|(at, _)| at != u) {
                 before = None;
@@ -249,6 +252,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // Each instruction's dying vregs, back from what is live out.
             liveness.live_out(ssa, node, &mut live);
             kills.clear();
+            befores.clear();
             for inst in ssa.insts_of(node).rev() {
                 let mut dying = Keys::default();
                 for value in ssa.defs(inst).map(|(_, value)| value).chain(ssa.uses(inst).iter().copied()) {
@@ -258,13 +262,18 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 }
                 kills.push(dying);
                 step(ssa, &vregs, inst, &mut live);
+                let mut before = Keys::default();
+                (0..vregs.count).filter(|&at| has(&live, at)).for_each(|at| before.insert(SLOT_KEYS + at));
+                befores.push(before);
             }
             kills.reverse();
+            befores.reverse();
             let start = unit.residuals.len();
             // Stores not yet made, which a thunk after them makes as it leaves, and their kills.
             let mut held: Vec<(usize, usize, usize)> = Vec::new();
             let mut held_kills = Keys::default();
-            for (inst, killed) in ssa.insts_of(node).zip(&kills) {
+            for ((inst, killed), before) in ssa.insts_of(node).zip(&kills).zip(&befores) {
+                let pushed = unit.residuals.len();
                 let offset = running[u];
                 debug_assert!(
                     !matches!(ssa.insts[inst].op, JitResidual::Residual(_) | JitResidual::Bailing { .. }) || ssa.insts[inst].offset == offset,
@@ -284,6 +293,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         pending.union(&held_kills);
                         pending.union(killed);
                         held_kills = Keys::default();
+                        unit.live_before.resize(unit.residuals.len(), before.clone());
                         continue;
                     }
                     _ => {}
@@ -362,10 +372,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     JitResidual::Store(_) | JitResidual::Exit { .. } => unreachable!(),
                 }
                 pending.union(killed);
+                unit.live_before.resize(unit.residuals.len().max(pushed), before.clone());
             }
             for (from, slot, offset) in held.drain(..) {
                 push(unit, &mut pending, moved(from, slot, offset), None);
             }
+            unit.live_before.resize(unit.residuals.len(), Keys::default());
             pending.union(&held_kills);
             if fails[node] {
                 if unit.residuals.len() - start != 1 {
@@ -488,7 +500,9 @@ impl Site for SsaSite<'_> {
             id,
             off: at,
             kills: Some(unit.kills[off].clone()).filter(|kills| !kills.is_empty()),
-            resumes: located.is_some(),
+            live: unit.live_before.get(off).cloned(),
+            // A jump out of the region makes its stores as it leaves, after where it starts.
+            resumes: located.is_some() && jump_targets(res).is_empty(),
             leaves: unit.leaves(off, None).to_vec(),
         })
     }
@@ -515,6 +529,11 @@ impl Site for SsaSite<'_> {
             .clone();
         if !lowered.compiled[to] && !lowered.queue.contains(&to) {
             lowered.queue.push(to);
+        }
+        // A value live into the target that the window doesn't have is lost on this edge.
+        if let Some(plan) = self.plans.get(target) {
+            let lost: Vec<usize> = plan.live.iter().filter(|&key| key >= SLOT_KEYS && !alloc.cache().has_value(key)).collect();
+            assert!(lost.is_empty(), "SSA values {lost:?} live into block {} lost on the jump from block {}, with {}", target.0, self.lowered.units[self.unit].id.0, alloc.cache());
         }
         let transfer = alloc.transfer(&window);
         let (counted, count) = if defer { window_deferred!(jctx, transfer) } else { (window_count!(jctx, ops, transfer), None) };

@@ -2806,7 +2806,7 @@ impl<'src, 'intern> Vm<'src, 'intern> {
             println!("counters after run {:?} instructions {:?}", state.counters, spec.count());
             #[cfg(feature = "jit")]
             if spec.jctx.lowers {
-                println!("ssa lowering {:?}", spec.jctx.lowerings);
+                eprintln!("ssa lowering {:?}", spec.jctx.lowerings);
             }
         }
         #[cfg(feature = "tracing")]
