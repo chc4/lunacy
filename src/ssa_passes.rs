@@ -7,8 +7,8 @@
 //! asks about what it found. What the walk is still to meet waits for the walk: a value's uses are
 //! all within the subtree of its definition, which dominates them, so a pass asking for them
 //! (`Uses`) is resumed with them all on the way back up from there. The walk keeps only the uses
-//! of values a pass has asked for. The rest is answered at once from the graph (`Inst`, `Def`,
-//! `Upsilons`, `EdgeValue`, `Preds`, `Succs`, `Insts`, `Cycle`, `Dominates`).
+//! of values a pass has asked for. The rest is answered at once from the graph, borrowing from it
+//! (`Inst`, `Def`, `Upsilons`, `EdgeValue`, `Preds`, `Succs`, `Insts`, `Cycle`, `Dominates`).
 //!
 //! A pass names SSA values. Its rewrites are the `Rewriter`'s, by value and place: insert an
 //! instruction, replace one, make one an identity of a value, remove one. An instruction is claimed
@@ -16,12 +16,12 @@
 //! walk's rewrites are all made by one rebuild, and `fixpoint` runs passes until a round rewrites
 //! nothing.
 
-use std::ops::{Coroutine, CoroutineState};
+use std::ops::{Coroutine, CoroutineState, Range};
 use std::pin::Pin;
 
 use crate::jit::is_guard;
 use crate::specialize::Residual;
-use crate::ssa::{Cycle, Edge, InstId, JitResidual, NodeId, Place, Rewriter, Ssa, Stage, Value, Var};
+use crate::ssa::{Buffers, Cycle, Edge, InstId, JitResidual, NodeId, Place, Rewriter, Ssa, Stage, Value, Var};
 use crate::window::{Memory, Operand};
 
 /// What a pass asks the pass manager.
@@ -32,6 +32,8 @@ pub enum Ask {
     Accept(fn(&JitResidual) -> bool),
     /// What an instruction is: `Inst`.
     Inst(InstId),
+    /// The vreg a lifted window op reads as each of its operands, if it reads it: `Operands`.
+    Operands(InstId),
     /// The instruction defining a value: `At`.
     Def(Value),
     /// The Upsilons storing into a Phi, by its value: `Upsilons`.
@@ -71,20 +73,22 @@ pub enum Rewrite {
     Remove(InstId),
 }
 
+/// An answer, borrowing from the graph and its walk's indexes, which outlive the walk.
 #[derive(Clone)]
-pub enum Answer {
+pub enum Answer<'a> {
     /// A pass's first resume, before its first question.
     Start,
     At(InstId),
-    Inst(InstView),
+    Inst(InstView<'a>),
+    Operands(Vec<Option<Value>>),
     /// Each Upsilon and the value it stores.
-    Upsilons(Vec<(InstId, Value)>),
+    Upsilons(&'a [(InstId, Value)]),
     Value(Value),
     Values(Vec<Value>),
-    Nodes(Vec<NodeId>),
-    Succs(Vec<Edge>),
-    Insts(Vec<InstId>),
-    Cycle(Option<Cycle>),
+    Nodes(&'a [NodeId]),
+    Succs(&'a [Edge]),
+    Insts(Range<InstId>),
+    Cycle(Option<&'a Cycle>),
     Dominates(bool),
     Uses(Vec<InstId>),
     Ok,
@@ -92,68 +96,121 @@ pub enum Answer {
 }
 
 /// An instruction: what it does, in which node and at which frame offset, the values it uses, and
-/// those it defines, each of a variable; for a lifted window op, also the vreg it reads as each
-/// operand.
+/// those it defines, each of a variable.
 #[derive(Clone)]
-pub struct InstView {
-    pub op: JitResidual,
+pub struct InstView<'a> {
+    pub op: &'a JitResidual,
     pub node: NodeId,
     pub offset: usize,
-    pub uses: Vec<Value>,
-    pub defs: Vec<(Var, Value)>,
-    pub operands: Vec<Option<Value>>,
+    pub uses: &'a [Value],
+    pub defs: Defs<'a>,
 }
 
-/// A pass, boxed. A copy of it is made for each instruction it accepts.
-pub trait Pass: Coroutine<Answer, Yield = Ask, Return = ()> + Unpin {
-    fn clone_box(&self) -> Box<dyn Pass>;
+/// The values an instruction defines, in order, each of a variable.
+#[derive(Clone, Copy)]
+pub struct Defs<'a> {
+    first: u32,
+    of: &'a [(InstId, Var)],
 }
 
-impl<C: Coroutine<Answer, Yield = Ask, Return = ()> + Clone + Unpin + 'static> Pass for C {
-    fn clone_box(&self) -> Box<dyn Pass> {
+impl Defs<'_> {
+    pub fn len(&self) -> usize {
+        self.of.len()
+    }
+
+    /// Its `k`th definition: the variable, and the value.
+    pub fn get(&self, k: usize) -> (Var, Value) {
+        (self.of[k].1, Value(self.first + k as u32))
+    }
+
+    /// Its one definition, if it has one only.
+    pub fn only(&self) -> Option<(Var, Value)> {
+        (self.len() == 1).then(|| self.get(0))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = (Var, Value)> + '_ {
+        (0..self.len()).map(|k| self.get(k))
+    }
+}
+
+/// A pass, boxed, answered from a graph that outlives it. A copy of it is made for each
+/// instruction it accepts.
+pub trait Pass<'a>: Coroutine<Answer<'a>, Yield = Ask, Return = ()> + Unpin {
+    fn clone_box(&self) -> Box<dyn Pass<'a> + 'a>;
+}
+
+impl<'a, C: Coroutine<Answer<'a>, Yield = Ask, Return = ()> + Clone + Unpin + 'a> Pass<'a> for C {
+    fn clone_box(&self) -> Box<dyn Pass<'a> + 'a> {
         Box::new(self.clone())
     }
 }
 
-/// Run `passes` over `ssa` in one walk, and what they rewrote.
-pub fn run(ssa: &Ssa, passes: Vec<Box<dyn Pass>>) -> Rewriter {
-    Manager::new(ssa).run(passes)
+/// A pass made for a walk of a graph.
+pub type MakePass = for<'a> fn(&'a Ssa) -> Box<dyn Pass<'a> + 'a>;
+
+/// Run the passes `make` makes over `ssa` in one walk, and what they rewrote.
+pub fn run(ssa: &Ssa, make: &dyn for<'w> Fn(&'w Ssa) -> Vec<Box<dyn Pass<'w> + 'w>>) -> Rewriter {
+    let (mut index, mut state, mut rewriter) = (Index::default(), Walk::default(), Rewriter::default());
+    index.fill(ssa);
+    walk(ssa, &index, &mut state, &mut rewriter, make(ssa));
+    rewriter
 }
 
 /// Run fresh `passes`, rebuilding the graph with what each round rewrote, until a round rewrites
-/// nothing. `changed` sees each rebuilt graph.
-pub fn fixpoint(mut ssa: Ssa, passes: &[fn() -> Box<dyn Pass>], mut changed: impl FnMut(&Ssa)) -> Ssa {
+/// nothing. `changed` sees each rebuilt graph. A round's arrays are kept for the next.
+pub fn fixpoint(mut ssa: Ssa, passes: &[MakePass], mut changed: impl FnMut(&Ssa)) -> Ssa {
+    let (mut index, mut state, mut rewriter, mut spare) = (Index::default(), Walk::default(), Rewriter::default(), Buffers::default());
     loop {
         let mut stage = Stage::new("passes");
-        let rewriter = run(&ssa, passes.iter().map(|pass| pass()).collect());
+        rewriter.clear();
+        index.fill(&ssa);
+        walk(&ssa, &index, &mut state, &mut rewriter, passes.iter().map(|make| make(&ssa)).collect());
         if rewriter.is_empty() {
             return ssa;
         }
         stage.next("copy");
-        ssa = ssa.rebuild(&rewriter);
+        ssa = ssa.rebuild_into(&rewriter, &mut spare);
         drop(stage);
         changed(&ssa);
     }
 }
 
+/// One walk of `ssa` running `passes`, into `rewriter`, with `index`, filled for it, and `state`.
+fn walk<'a>(ssa: &'a Ssa, index: &'a Index, state: &mut Walk, rewriter: &mut Rewriter, passes: Vec<Box<dyn Pass<'a> + 'a>>) {
+    state.fill(ssa);
+    Manager { ssa, index, state, rewriter, next: 0, now: 0, watches: Vec::new() }.run(passes);
+}
+
 /// Items grouped by a dense key, each key's in the order they were given: one list, and where
 /// each key's start in it.
+#[derive(Default)]
 struct Grouped<T> {
     start: Vec<u32>,
     items: Vec<T>,
 }
 
-impl<T> Grouped<T> {
-    fn new(keys: usize, mut pairs: Vec<(usize, T)>) -> Self {
-        pairs.sort_by_key(|&(key, _)| key);
-        let mut start = vec![0u32; keys + 1];
-        for &(key, _) in &pairs {
-            start[key + 1] += 1;
+impl<T: Copy + Default> Grouped<T> {
+    /// Group `pairs` by their keys, `keys` of them, its lists keeping their room.
+    fn fill(&mut self, keys: usize, pairs: impl Iterator<Item = (usize, T)> + Clone) {
+        self.start.clear();
+        self.start.resize(keys + 1, 0);
+        for (key, _) in pairs.clone() {
+            self.start[key + 1] += 1;
         }
         for key in 0..keys {
-            start[key + 1] += start[key];
+            self.start[key + 1] += self.start[key];
         }
-        Grouped { start, items: pairs.into_iter().map(|(_, item)| item).collect() }
+        self.items.clear();
+        self.items.resize(self.start[keys] as usize, T::default());
+        // Each key's next free place, kept in the starts and put back after.
+        for (key, item) in pairs {
+            self.items[self.start[key] as usize] = item;
+            self.start[key] += 1;
+        }
+        for key in (1..=keys).rev() {
+            self.start[key] = self.start[key - 1];
+        }
+        self.start[0] = 0;
     }
 
     fn get(&self, key: usize) -> &[T] {
@@ -164,64 +221,99 @@ impl<T> Grouped<T> {
     }
 }
 
-/// A pass being driven, numbered for its claims.
-type Driven = (u32, Box<dyn Pass>);
-
-struct Manager<'a> {
-    ssa: &'a Ssa,
-    /// Each Phi's Upsilons, by the Phi's value.
+/// What a walk's answers borrow besides the graph: each Phi's Upsilons, and the graph's cycles,
+/// found when a pass first needs them.
+#[derive(Default)]
+struct Index {
     upsilons: Grouped<(InstId, Value)>,
-    /// The walk's clock: a node's entry and its subtree's exit each tick it.
-    now: usize,
-    /// Each node's entry and its subtree's exit on the clock: a node dominates those entered
-    /// within its own.
+    cycles: std::cell::OnceCell<Vec<Cycle>>,
+}
+
+impl Index {
+    fn fill(&mut self, ssa: &Ssa) {
+        let upsilons = ssa.insts.iter().enumerate().filter_map(|(id, inst)| inst.op.upsilon_phi().map(|phi| (phi.0 as usize, (id, ssa.uses(id)[0]))));
+        self.upsilons.fill(ssa.values.len(), upsilons);
+        self.cycles.take();
+    }
+}
+
+/// A walk's state, kept from walk to walk: its order, each node's entry and subtree's exit on its
+/// clock, which a node dominates those entered within, the value each value's watch is, the
+/// watches to give as the walk leaves each node, and the pass that claimed each instruction.
+#[derive(Default)]
+struct Walk {
+    children: Grouped<NodeId>,
+    order: Vec<(NodeId, bool)>,
+    stack: Vec<(NodeId, bool)>,
     enter: Vec<usize>,
     exit: Vec<usize>,
-    /// The values passes asked the uses of: each one's uses the walk has met since, and the passes
-    /// waiting on them. Each value's, if any, and each node's to give when the walk leaves it.
-    watches: Vec<Watch>,
     watch_of: Vec<u32>,
     leaving: Vec<Vec<u32>>,
-    rewriter: Rewriter,
-    /// The pass that claimed each instruction, if one has.
     claimed: Vec<u32>,
+}
+
+impl Walk {
+    fn fill(&mut self, ssa: &Ssa) {
+        let n = ssa.nodes.len();
+        self.children.fill(n, (1..n).map(|node| (ssa.idom[node], node)));
+        (self.order.clear(), self.stack.clear());
+        self.enter.clear();
+        self.enter.resize(n, 0);
+        self.exit.clear();
+        self.exit.resize(n, 0);
+        self.watch_of.clear();
+        self.watch_of.resize(ssa.values.len(), UNWATCHED);
+        self.leaving.iter_mut().for_each(Vec::clear);
+        self.leaving.resize_with(n, Vec::new);
+        self.claimed.clear();
+        self.claimed.resize(ssa.insts.len(), UNCLAIMED);
+        let mut clock = 0;
+        self.stack.push((0, false));
+        while let Some((node, done)) = self.stack.pop() {
+            clock += 1;
+            if done {
+                self.exit[node] = clock;
+                self.order.push((node, true));
+                continue;
+            }
+            self.enter[node] = clock;
+            self.order.push((node, false));
+            self.stack.push((node, true));
+            self.stack.extend(self.children.get(node).iter().rev().map(|&child| (child, false)));
+        }
+    }
+}
+
+/// A pass being driven, numbered for its claims.
+type Driven<'a> = (u32, Box<dyn Pass<'a> + 'a>);
+
+struct Manager<'a, 'w> {
+    ssa: &'a Ssa,
+    index: &'a Index,
+    state: &'w mut Walk,
+    rewriter: &'w mut Rewriter,
     /// The number the next pass driven gets.
     next: u32,
-    /// The graph's cycles, found when a pass first needs them.
-    cycles: std::cell::OnceCell<Vec<Cycle>>,
+    /// The walk's clock: a node's entry and its subtree's exit each tick it.
+    now: usize,
+    /// The values passes asked the uses of: each one's uses the walk has met since, and the passes
+    /// waiting on them.
+    watches: Vec<Watch<'a>>,
 }
 
 const UNCLAIMED: u32 = u32::MAX;
 
 /// A value a pass asked the uses of: those the walk has met, and the passes waiting on them.
-struct Watch {
+struct Watch<'a> {
     value: Value,
     uses: Vec<InstId>,
-    passes: Vec<Driven>,
+    passes: Vec<Driven<'a>>,
 }
 
 const UNWATCHED: u32 = u32::MAX;
 
-impl<'a> Manager<'a> {
-    fn new(ssa: &'a Ssa) -> Self {
-        let upsilons = ssa.insts.iter().enumerate().filter_map(|(id, inst)| inst.op.upsilon_phi().map(|phi| (phi.0 as usize, (id, ssa.uses(id)[0])))).collect();
-        Manager {
-            ssa,
-            upsilons: Grouped::new(ssa.values.len(), upsilons),
-            now: 0,
-            enter: vec![0; ssa.nodes.len()],
-            exit: vec![0; ssa.nodes.len()],
-            watches: Vec::new(),
-            watch_of: vec![UNWATCHED; ssa.values.len()],
-            leaving: std::iter::repeat_with(Vec::new).take(ssa.nodes.len()).collect(),
-            rewriter: Rewriter::default(),
-            claimed: vec![UNCLAIMED; ssa.insts.len()],
-            next: 0,
-            cycles: std::cell::OnceCell::new(),
-        }
-    }
-
-    fn run(mut self, passes: Vec<Box<dyn Pass>>) -> Rewriter {
+impl<'a> Manager<'a, '_> {
+    fn run(mut self, passes: Vec<Box<dyn Pass<'a> + 'a>>) {
         let ssa = self.ssa;
         // Each pass, asked what it applies to.
         let mut accepting = Vec::new();
@@ -232,39 +324,28 @@ impl<'a> Manager<'a> {
                 CoroutineState::Complete(()) => {}
             }
         }
-        // The walk's order, and each node's subtree's exit on its clock.
-        let children = Grouped::new(ssa.nodes.len(), (1..ssa.nodes.len()).map(|node| (ssa.idom[node], node)).collect());
-        let mut order = Vec::new();
-        let (mut clock, mut walk) = (0, vec![(0, false)]);
-        while let Some((node, done)) = walk.pop() {
-            clock += 1;
-            if done {
-                self.exit[node] = clock;
-                order.push((node, true));
-                continue;
-            }
-            self.enter[node] = clock;
-            order.push((node, false));
-            walk.push((node, true));
-            walk.extend(children.get(node).iter().rev().map(|&child| (child, false)));
-        }
-        for (node, done) in order {
-            self.now += 1;
+        for k in 0..self.state.order.len() {
+            let (node, done) = self.state.order[k];
+            self.now = k + 1;
             if done {
                 // The values defined here have no uses past here: those waiting on them are given
                 // them all.
-                for watch in std::mem::take(&mut self.leaving[node]) {
-                    let Watch { value, uses, passes } = std::mem::replace(&mut self.watches[watch as usize], Watch { value: Value(0), uses: Vec::new(), passes: Vec::new() });
-                    self.watch_of[value.0 as usize] = UNWATCHED;
+                for watch in std::mem::take(&mut self.state.leaving[node]) {
+                    let Watch { value, uses, mut passes } = std::mem::replace(&mut self.watches[watch as usize], Watch { value: Value(0), uses: Vec::new(), passes: Vec::new() });
+                    self.state.watch_of[value.0 as usize] = UNWATCHED;
+                    let last = passes.pop();
                     for pass in passes {
                         self.drive(pass, Answer::Uses(uses.clone()));
+                    }
+                    if let Some(pass) = last {
+                        self.drive(pass, Answer::Uses(uses));
                     }
                 }
                 continue;
             }
             for inst in ssa.insts_of(node) {
                 for &value in ssa.uses(inst) {
-                    if let Some(watch) = self.watches.get_mut(self.watch_of[value.0 as usize] as usize)
+                    if let Some(watch) = self.watches.get_mut(self.state.watch_of[value.0 as usize] as usize)
                         && watch.uses.last() != Some(&inst)
                     {
                         watch.uses.push(inst);
@@ -279,12 +360,11 @@ impl<'a> Manager<'a> {
                 }
             }
         }
-        self.rewriter
     }
 
     /// Resume `pass` with `answer`, and answer what it asks until it waits on the walk or ends.
-    fn drive(&mut self, (id, mut pass): Driven, mut answer: Answer) {
-        let ssa = self.ssa;
+    fn drive(&mut self, (id, mut pass): Driven<'a>, mut answer: Answer<'a>) {
+        let (ssa, index) = (self.ssa, self.index);
         loop {
             let ask = match Pin::new(&mut *pass).resume(answer) {
                 CoroutineState::Yielded(ask) => ask,
@@ -292,26 +372,33 @@ impl<'a> Manager<'a> {
             };
             answer = match ask {
                 Ask::Accept(_) => panic!("a pass asks what it accepts only first"),
-                Ask::Inst(inst) => Answer::Inst(self.view(inst)),
+                Ask::Inst(inst) => Answer::Inst(view(ssa, inst)),
+                Ask::Operands(inst) => Answer::Operands(match &ssa.insts[inst].op {
+                    JitResidual::Residual(Residual::ExecWindow(w)) => (0..w.operands().len()).map(|operand| ssa.operand_value(inst, operand)).collect(),
+                    _ => Vec::new(),
+                }),
                 Ask::Def(value) => Answer::At(ssa.values[value.0 as usize].0),
-                Ask::Upsilons(phi) => Answer::Upsilons(self.upsilons.get(phi.0 as usize).to_vec()),
+                Ask::Upsilons(phi) => Answer::Upsilons(index.upsilons.get(phi.0 as usize)),
                 Ask::EdgeValue { from, phi } => Answer::Value(ssa.edge_value(from, phi)),
-                Ask::Preds(node) => Answer::Nodes(ssa.preds(node).to_vec()),
-                Ask::Succs(node) => Answer::Succs(ssa.succs(node).to_vec()),
-                Ask::Dominates(a, b) => Answer::Dominates(self.enter[a] <= self.enter[b] && self.exit[b] <= self.exit[a]),
-                Ask::Insts(node) => Answer::Insts(ssa.insts_of(node).collect()),
-                Ask::Cycle(node) => Answer::Cycle(self.cycles.get_or_init(|| ssa.cycles()).iter().find(|cycle| cycle.contains(node)).cloned()),
+                Ask::Preds(node) => Answer::Nodes(ssa.preds(node)),
+                Ask::Succs(node) => Answer::Succs(ssa.succs(node)),
+                Ask::Dominates(a, b) => {
+                    let state = &self.state;
+                    Answer::Dominates(state.enter[a] <= state.enter[b] && state.exit[b] <= state.exit[a])
+                }
+                Ask::Insts(node) => Answer::Insts(ssa.insts_of(node)),
+                Ask::Cycle(node) => Answer::Cycle(index.cycles.get_or_init(|| ssa.cycles()).iter().find(|cycle| cycle.contains(node))),
                 Ask::Uses(value) => {
                     // Past its definition's subtree, there are none to meet.
                     let defined = ssa.node_of(ssa.values[value.0 as usize].0);
-                    if self.now >= self.exit[defined] {
+                    if self.now >= self.state.exit[defined] {
                         Answer::Uses(Vec::new())
                     } else {
-                        let watch = match self.watch_of[value.0 as usize] {
+                        let watch = match self.state.watch_of[value.0 as usize] {
                             UNWATCHED => {
                                 self.watches.push(Watch { value, uses: Vec::new(), passes: Vec::new() });
-                                self.leaving[defined].push(self.watches.len() as u32 - 1);
-                                self.watch_of[value.0 as usize] = self.watches.len() as u32 - 1;
+                                self.state.leaving[defined].push(self.watches.len() as u32 - 1);
+                                self.state.watch_of[value.0 as usize] = self.watches.len() as u32 - 1;
                                 self.watches.len() - 1
                             }
                             watch => watch as usize,
@@ -327,31 +414,21 @@ impl<'a> Manager<'a> {
     }
 
     /// Claim `insts` for pass `id`: `Taken` if another pass claimed one.
-    fn claim(&mut self, id: u32, insts: &[InstId]) -> Answer {
-        if insts.iter().any(|&inst| self.claimed[inst] != UNCLAIMED && self.claimed[inst] != id) {
+    fn claim(&mut self, id: u32, insts: &[InstId]) -> Answer<'a> {
+        if insts.iter().any(|&inst| self.state.claimed[inst] != UNCLAIMED && self.state.claimed[inst] != id) {
             return Answer::Taken;
         }
-        insts.iter().for_each(|&inst| self.claimed[inst] = id);
+        insts.iter().for_each(|&inst| self.state.claimed[inst] = id);
         Answer::Ok
     }
 
-    fn view(&self, at: InstId) -> InstView {
+    fn rewrite(&mut self, id: u32, rewrite: Rewrite) -> Answer<'a> {
         let ssa = self.ssa;
-        let inst = &ssa.insts[at];
-        let operands = match &inst.op {
-            JitResidual::Residual(Residual::ExecWindow(w)) => (0..w.operands().len()).map(|operand| ssa.operand_value(at, operand)).collect(),
-            _ => Vec::new(),
-        };
-        InstView { op: inst.op.clone(), node: inst.node, offset: inst.offset, uses: ssa.uses(at).to_vec(), defs: ssa.defs(at).collect(), operands }
-    }
-
-    fn rewrite(&mut self, id: u32, rewrite: Rewrite) -> Answer {
-        let ssa = self.ssa;
-        let at = match &rewrite {
+        let at = match rewrite {
             Rewrite::Insert { place, op, uses, defs, replaces, offset } => {
-                return Answer::Values(self.rewriter.insert(ssa, *place, op.clone(), uses.clone(), defs, replaces, *offset));
+                return Answer::Values(self.rewriter.insert(ssa, place, op, uses, &defs, &replaces, offset));
             }
-            Rewrite::Replace { at, .. } | Rewrite::Identity { at, .. } | Rewrite::Remove(at) => *at,
+            Rewrite::Replace { at, .. } | Rewrite::Identity { at, .. } | Rewrite::Remove(at) => at,
         };
         if let Answer::Taken = self.claim(id, &[at]) {
             return Answer::Taken;
@@ -366,6 +443,13 @@ impl<'a> Manager<'a> {
     }
 }
 
+/// An instruction, borrowed from the graph.
+fn view(ssa: &Ssa, at: InstId) -> InstView<'_> {
+    let inst = &ssa.insts[at];
+    let defs = Defs { first: inst.defs.start, of: &ssa.values[inst.defs.start as usize..inst.defs.end as usize] };
+    InstView { op: &inst.op, node: inst.node, offset: inst.offset, uses: ssa.uses(at), defs }
+}
+
 /// Whether a residual only computes its outputs from its inputs: no memory, no exit, no guard. A
 /// load computes its vreg from the memory it uses.
 fn pure(op: &JitResidual) -> bool {
@@ -378,13 +462,13 @@ fn pure(op: &JitResidual) -> bool {
 }
 
 /// A Phi all of whose Upsilons store itself or one other value is that value.
-pub fn trivial_phis() -> Box<dyn Pass> {
+pub fn trivial_phis<'a>(_: &'a Ssa) -> Box<dyn Pass<'a> + 'a> {
     Box::new(
         #[coroutine]
-        |_: Answer| {
+        |_: Answer<'a>| {
             let Answer::At(phi) = yield Ask::Accept(|op| op.is_phi()) else { return };
             let Answer::Inst(view) = yield Ask::Inst(phi) else { return };
-            let merged = view.defs[0].1;
+            let merged = view.defs.get(0).1;
             let Answer::Upsilons(stored) = yield Ask::Upsilons(merged) else { return };
             let mut others = stored.iter().map(|&(_, stored)| stored).filter(|&stored| stored != merged);
             if let Some(other) = others.next()
@@ -397,15 +481,15 @@ pub fn trivial_phis() -> Box<dyn Pass> {
 }
 
 /// A load of the memory a store defines is the vreg the store stored.
-pub fn forward_loads() -> Box<dyn Pass> {
+pub fn forward_loads<'a>(_: &'a Ssa) -> Box<dyn Pass<'a> + 'a> {
     Box::new(
         #[coroutine]
-        |_: Answer| {
+        |_: Answer<'a>| {
             let Answer::At(load) = yield Ask::Accept(|op| matches!(op, JitResidual::Load(_))) else { return };
             let Answer::Inst(view) = yield Ask::Inst(load) else { return };
             let Answer::At(def) = yield Ask::Def(view.uses[0]) else { return };
             let Answer::Inst(stored) = yield Ask::Inst(def) else { return };
-            if let (JitResidual::Load(slot), JitResidual::Store(to)) = (&view.op, &stored.op)
+            if let (JitResidual::Load(slot), JitResidual::Store(to)) = (view.op, stored.op)
                 && slot == to
             {
                 yield Ask::Rewrite(Rewrite::Identity { at: load, value: stored.uses[0] });
@@ -417,28 +501,30 @@ pub fn forward_loads() -> Box<dyn Pass> {
 /// A pure window op fuses with the pure window op producing one of its operands, if they fuse
 /// (`Window::fuse`): the fused op reads what each of them read. The producer, if nothing else uses
 /// it, is then a dead definition.
-pub fn fusions() -> Box<dyn Pass> {
+pub fn fusions<'a>(_: &'a Ssa) -> Box<dyn Pass<'a> + 'a> {
     Box::new(
         #[coroutine]
-        |_: Answer| {
+        |_: Answer<'a>| {
             let Answer::At(at) = yield Ask::Accept(|op| pure(op) && matches!(op, JitResidual::Residual(Residual::ExecWindow(_)))) else { return };
             let Answer::Inst(view) = yield Ask::Inst(at) else { return };
-            let JitResidual::Residual(Residual::ExecWindow(consumer)) = view.op.clone() else { return };
-            for operand in 0..view.operands.len() {
-                let Some(value) = view.operands[operand] else { continue };
+            let JitResidual::Residual(Residual::ExecWindow(consumer)) = view.op else { return };
+            let Answer::Operands(operands) = yield Ask::Operands(at) else { return };
+            for operand in 0..operands.len() {
+                let Some(value) = operands[operand] else { continue };
                 let Answer::At(def) = yield Ask::Def(value) else { return };
                 let Answer::Inst(made) = yield Ask::Inst(def) else { return };
-                let JitResidual::Residual(Residual::ExecWindow(producer)) = &made.op else { continue };
-                if !pure(&made.op) {
+                let JitResidual::Residual(Residual::ExecWindow(producer)) = made.op else { continue };
+                if !pure(made.op) {
                     continue;
                 }
+                let Answer::Operands(made_operands) = yield Ask::Operands(def) else { return };
                 // What the fused op reads: each operand's own vreg, or its producer's.
                 let fused = consumer.fuse(operand, &**producer).map(|fused| {
                     let reads = fused.operands.iter().zip(fused.op.accesses()).filter(|(_, access)| access.reads());
                     let uses: Option<Vec<Value>> = reads
                         .map(|(source, _)| match *source {
-                            Operand::Own(own) => view.operands[own],
-                            Operand::Producer(of) => made.operands[of],
+                            Operand::Own(own) => operands[own],
+                            Operand::Producer(of) => made_operands[of],
                         })
                         .collect();
                     let uses = uses.unwrap_or_else(|| panic!("fused {}'s operand reads no value", fused.op.name()));
@@ -463,19 +549,18 @@ fn hoistable(op: &JitResidual) -> bool {
 /// It is invariant if each value it uses is defined outside the cycle, or is a Phi of the header
 /// that the cycle's own edges store unchanged. An op using one hoisted is invariant once it is, so
 /// a chain of them leaves one a round.
-pub fn licm() -> Box<dyn Pass> {
+pub fn licm<'a>(_: &'a Ssa) -> Box<dyn Pass<'a> + 'a> {
     Box::new(
         #[coroutine]
-        |_: Answer| {
+        |_: Answer<'a>| {
             let Answer::At(at) = yield Ask::Accept(hoistable) else { return };
             let Answer::Inst(view) = yield Ask::Inst(at) else { return };
-            let [(var, _)] = view.defs[..] else { return };
+            let Some((var, _)) = view.defs.only() else { return };
             let Answer::Cycle(Some(cycle)) = yield Ask::Cycle(view.node) else { return };
             let Some(header) = cycle.header else { return };
             // Which of its uses are the header's Phis, which each edge into it gives a value.
             let mut phis = Vec::new();
-            for k in 0..view.uses.len() {
-                let used = view.uses[k];
+            for &used in view.uses {
                 let Answer::At(def) = yield Ask::Def(used) else { return };
                 let Answer::Inst(defined) = yield Ask::Inst(def) else { return };
                 if !cycle.contains(defined.node) {
@@ -486,7 +571,7 @@ pub fn licm() -> Box<dyn Pass> {
                     return;
                 }
                 let Answer::Upsilons(stored) = yield Ask::Upsilons(used) else { return };
-                for (upsilon, value) in stored {
+                for &(upsilon, value) in stored {
                     let Answer::Inst(upsilon) = yield Ask::Inst(upsilon) else { return };
                     if cycle.contains(upsilon.node) && value != used {
                         return;
@@ -497,8 +582,8 @@ pub fn licm() -> Box<dyn Pass> {
             let Answer::Ok = yield Ask::Claim(vec![at]) else { return };
             let Answer::Values(merged) = yield Ask::Rewrite(Rewrite::Insert { place: Place::Start(header), op: JitResidual::Phi(var), uses: Vec::new(), defs: vec![var], replaces: Vec::new(), offset: 0 }) else { return };
             let phi = merged[0];
-            for (pred, _) in cycle.entries.clone() {
-                let mut uses = view.uses.clone();
+            for &(pred, _) in &cycle.entries {
+                let mut uses = view.uses.to_vec();
                 for k in 0..uses.len() {
                     if phis[k] {
                         let Answer::Value(value) = yield (Ask::EdgeValue { from: pred, phi: uses[k] }) else { return };
@@ -510,8 +595,7 @@ pub fn licm() -> Box<dyn Pass> {
                 yield Ask::Rewrite(Rewrite::Insert { place, op: JitResidual::Upsilon { phi }, uses: copy, defs: Vec::new(), replaces: Vec::new(), offset: 0 });
             }
             let Answer::Nodes(preds) = yield Ask::Preds(header) else { return };
-            let back: Vec<NodeId> = preds.into_iter().filter(|&pred| cycle.contains(pred)).collect();
-            for pred in back {
+            for &pred in preds.iter().filter(|&&pred| cycle.contains(pred)) {
                 yield Ask::Rewrite(Rewrite::Insert { place: Place::Edge(pred, header), op: JitResidual::Upsilon { phi }, uses: vec![phi], defs: Vec::new(), replaces: Vec::new(), offset: 0 });
             }
             yield Ask::Rewrite(Rewrite::Identity { at, value: phi });
@@ -522,22 +606,20 @@ pub fn licm() -> Box<dyn Pass> {
 /// An exit takes a copy of each store whose memory it observes from another node, just before it:
 /// its snapshot of that slot. The copy replaces the store's memory there. A store only exits
 /// observed then has no use left, and is dead.
-pub fn snapshot_stores() -> Box<dyn Pass> {
+pub fn snapshot_stores<'a>(_: &'a Ssa) -> Box<dyn Pass<'a> + 'a> {
     Box::new(
         #[coroutine]
-        |_: Answer| {
+        |_: Answer<'a>| {
             let Answer::At(exit) = yield Ask::Accept(|op| op.leaves()) else { return };
             let Answer::Inst(view) = yield Ask::Inst(exit) else { return };
-            for k in 0..view.uses.len() {
-                let memory = view.uses[k];
+            for &memory in view.uses {
                 let Answer::At(def) = yield Ask::Def(memory) else { return };
                 let Answer::Inst(store) = yield Ask::Inst(def) else { return };
                 if !matches!(store.op, JitResidual::Store(_)) || store.node == view.node {
                     continue;
                 }
-                let place = Place::Before(exit);
-                let var = store.defs[0].0;
-                yield Ask::Rewrite(Rewrite::Insert { place, op: store.op, uses: store.uses, defs: vec![var], replaces: vec![memory], offset: store.offset });
+                let (place, var) = (Place::Before(exit), store.defs.get(0).0);
+                yield Ask::Rewrite(Rewrite::Insert { place, op: store.op.clone(), uses: store.uses.to_vec(), defs: vec![var], replaces: vec![memory], offset: store.offset });
             }
         },
     )
@@ -545,13 +627,13 @@ pub fn snapshot_stores() -> Box<dyn Pass> {
 
 /// A pure residual, or a store, whose one definition is never used is removed: a store nothing
 /// observes before its slot is stored again is dead.
-pub fn dead_defs() -> Box<dyn Pass> {
+pub fn dead_defs<'a>(_: &'a Ssa) -> Box<dyn Pass<'a> + 'a> {
     Box::new(
         #[coroutine]
-        |_: Answer| {
+        |_: Answer<'a>| {
             let Answer::At(at) = yield Ask::Accept(|op| pure(op) || matches!(op, JitResidual::Store(_))) else { return };
             let Answer::Inst(view) = yield Ask::Inst(at) else { return };
-            let [(_, value)] = view.defs[..] else { return };
+            let Some((_, value)) = view.defs.only() else { return };
             let Answer::Uses(uses) = yield Ask::Uses(value) else { return };
             if uses.is_empty() {
                 yield Ask::Rewrite(Rewrite::Remove(at));
@@ -754,7 +836,7 @@ mod tests {
         let konst = residual_at(&built, "Konst");
         // One walk hoists the constant only: the op using it is invariant once its loads are
         // forwarded the constant, and the constant is gone.
-        let first = run(&built, vec![forward_loads(), licm()]);
+        let first = run(&built, &|ssa| vec![forward_loads(ssa), licm(ssa)]);
         let copies: Vec<String> = first.inserts.iter().filter(|(_, inserted)| matches!(inserted.op, JitResidual::Residual(_))).map(|(_, inserted)| inserted.op.to_string()).collect();
         assert!(!copies.is_empty() && copies.iter().all(|op| op.contains("Konst")), "{copies:?}");
         assert!(first.actions.iter().any(|&(at, ref action)| at == konst && matches!(action, Action::Identity(_))));
@@ -874,7 +956,7 @@ mod tests {
     fn output_an_exit_uses_is_kept() {
         let residuals = [exec(Konst::new(&[1])), thunk()];
         let ssa = build(&[block(0, &residuals)]);
-        assert!(run(&ssa, vec![dead_defs()]).is_empty());
+        assert!(run(&ssa, &|ssa| vec![dead_defs(ssa)]).is_empty());
     }
 
     #[test]
@@ -884,24 +966,26 @@ mod tests {
         let taken = Rc::new(RefCell::new(Vec::new()));
         let seen = taken.clone();
         // A pass removing every Konst, and another, which finds them taken.
-        let remover = || -> Box<dyn Pass> {
+        fn remover<'w>(_: &'w Ssa) -> Box<dyn Pass<'w> + 'w> {
             Box::new(
                 #[coroutine]
-                |_: Answer| {
+                |_: Answer<'w>| {
                     let Answer::At(at) = yield Ask::Accept(|op| op.to_string().contains("Konst")) else { return };
                     yield Ask::Rewrite(Rewrite::Remove(at));
                 },
             )
-        };
-        let late = Box::new(
-            #[coroutine]
-            move |_: Answer| {
-                let Answer::At(at) = yield Ask::Accept(|op| op.to_string().contains("Konst")) else { return };
-                let answer = yield Ask::Rewrite(Rewrite::Remove(at));
-                seen.borrow_mut().push(matches!(answer, Answer::Taken));
-            },
-        );
-        run(&ssa, vec![remover(), late]);
+        }
+        fn late<'w>(_: &'w Ssa, seen: Rc<RefCell<Vec<bool>>>) -> Box<dyn Pass<'w> + 'w> {
+            Box::new(
+                #[coroutine]
+                move |_: Answer<'w>| {
+                    let Answer::At(at) = yield Ask::Accept(|op| op.to_string().contains("Konst")) else { return };
+                    let answer = yield Ask::Rewrite(Rewrite::Remove(at));
+                    seen.borrow_mut().push(matches!(answer, Answer::Taken));
+                },
+            )
+        }
+        run(&ssa, &|ssa| vec![remover(ssa), late(ssa, seen.clone())]);
         assert_eq!(*taken.borrow(), vec![true, true]);
     }
 }

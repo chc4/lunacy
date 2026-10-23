@@ -69,7 +69,7 @@ impl std::fmt::Display for Var {
 pub type Equal = std::rc::Rc<[Option<u32>]>;
 
 /// An SSA value, which one instruction defines.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Default)]
 pub struct Value(pub u32);
 
 impl std::fmt::Display for Value {
@@ -628,6 +628,27 @@ pub struct Ssa {
 
 const START: NodeId = 0;
 
+/// A graph's arrays and a rebuild's, emptied, to build the next graph in: a rebuild fills one set
+/// and gives back that of the graph it drained, so two sets take turns.
+#[derive(Default)]
+pub struct Buffers {
+    nodes: Vec<Node>,
+    insts: Vec<Inst>,
+    uses: Vec<Value>,
+    values: Vec<(InstId, Var)>,
+    edges: Vec<Edge>,
+    preds: Vec<NodeId>,
+    /// A builder's edges as it makes them.
+    made: Vec<(NodeId, NodeId, &'static str)>,
+    /// A rebuild's: the old instructions' ops and which are Phis, each one's rewrite, and each old
+    /// value's and node's new one.
+    ops: Vec<JitResidual>,
+    is_phi: Vec<bool>,
+    actions: Vec<u32>,
+    new_value: Vec<u32>,
+    new_node: Vec<NodeId>,
+}
+
 /// A graph as it is emitted: a node's instructions all at once, its edges in any order.
 #[derive(Default)]
 struct Builder {
@@ -700,10 +721,18 @@ impl Builder {
 
     /// Lay the edges out: each node's successors and predecessors ranges of two lists.
     fn lay_out(&mut self) -> (Vec<Edge>, Vec<NodeId>) {
+        self.lay_out_into(Vec::new(), Vec::new())
+    }
+
+    /// `lay_out`, into `edges` and `preds`, emptied.
+    fn lay_out_into(&mut self, mut edges: Vec<Edge>, mut preds: Vec<NodeId>) -> (Vec<Edge>, Vec<NodeId>) {
         let n = self.nodes.len();
         let (succ_start, order) = grouped(n, self.edges.iter().enumerate().map(|(i, &(from, _, _))| (from, i)));
-        let edges: Vec<Edge> = order.iter().map(|&i| Edge { to: self.edges[i].1, label: self.edges[i].2 }).collect();
-        let (pred_start, preds) = grouped(n, order.iter().map(|&i| (self.edges[i].1, self.edges[i].0)));
+        edges.clear();
+        edges.extend(order.iter().map(|&i| Edge { to: self.edges[i].1, label: self.edges[i].2 }));
+        let (pred_start, list) = grouped(n, order.iter().map(|&i| (self.edges[i].1, self.edges[i].0)));
+        preds.clear();
+        preds.extend_from_slice(&list);
         for (node, entry) in self.nodes.iter_mut().enumerate() {
             entry.succs = succ_start[node]..succ_start[node + 1];
             entry.preds = pred_start[node]..pred_start[node + 1];
@@ -1319,6 +1348,14 @@ impl Rewriter {
         self.remove(exit);
     }
 
+    /// Empty it of its rewrites, its lists keeping their room.
+    pub fn clear(&mut self) {
+        self.actions.clear();
+        self.inserts.clear();
+        self.fresh.clear();
+        self.base = 0;
+    }
+
     /// Whether it holds no rewrite.
     pub fn is_empty(&self) -> bool {
         self.actions.is_empty() && self.inserts.is_empty()
@@ -1439,11 +1476,19 @@ impl Ssa {
     /// moving each node it reaches into a new graph, in the order it reaches them, rewriting their
     /// instructions as it goes. A node the walk doesn't reach is gone, and so is code past a jump
     /// rewritten into a node. See Note [Region SSA].
-    pub fn rebuild(mut self, rewriter: &Rewriter) -> Ssa {
-        let mut actions: Vec<Option<&Action>> = vec![None; self.insts.len()];
-        for (at, action) in &rewriter.actions {
-            actions[*at] = Some(action);
+    pub fn rebuild(self, rewriter: &Rewriter) -> Ssa {
+        self.rebuild_into(rewriter, &mut Buffers::default())
+    }
+
+    /// `rebuild`, into `spare`'s arrays, which then hold this graph's, emptied.
+    pub fn rebuild_into(mut self, rewriter: &Rewriter, spare: &mut Buffers) -> Ssa {
+        let mut actions = std::mem::take(&mut spare.actions);
+        actions.clear();
+        actions.resize(self.insts.len(), u32::MAX);
+        for (i, (at, _)) in rewriter.actions.iter().enumerate() {
+            actions[*at] = i as u32;
         }
+        let action = |inst: InstId| rewriter.actions.get(actions[inst] as usize).map(|(_, action)| action);
         let n = self.nodes.len();
         let placed = |place: fn(&Place) -> Option<usize>, keys: usize| {
             grouped(keys, rewriter.inserts.iter().enumerate().filter_map(|(i, (at, _))| place(at).map(|key| (key, i))))
@@ -1452,18 +1497,26 @@ impl Ssa {
         let start = placed(|place| if let Place::Start(node) = place { Some(*node) } else { None }, n);
         let end = placed(|place| if let Place::End(node) = place { Some(*node) } else { None }, n);
         let edge = placed(|place| if let Place::Edge(from, _) = place { Some(*from) } else { None }, n);
-        self.check_guards(rewriter, &actions, &before);
+        self.check_guards(rewriter, action, &before);
         // Each instruction's op, moved out to be moved into the new graph, and which are Phis.
-        let is_phi: Vec<bool> = self.insts.iter().map(|inst| inst.op.is_phi()).collect();
-        let ops: Vec<JitResidual> = self.insts.iter_mut().map(|inst| std::mem::replace(&mut inst.op, JitResidual::Nop)).collect();
+        let (mut is_phi, mut ops) = (std::mem::take(&mut spare.is_phi), std::mem::take(&mut spare.ops));
+        is_phi.clear();
+        is_phi.extend(self.insts.iter().map(|inst| inst.op.is_phi()));
+        ops.clear();
+        ops.extend(self.insts.iter_mut().map(|inst| std::mem::replace(&mut inst.op, JitResidual::Nop)));
+        let (mut new_value, mut new_node) = (std::mem::take(&mut spare.new_value), std::mem::take(&mut spare.new_node));
+        new_value.clear();
+        new_value.resize(self.values.len() + rewriter.fresh.len(), u32::MAX);
+        new_node.clear();
+        new_node.resize(n, usize::MAX);
         let old = &self;
         let (enter, exit) = old.tree_clocks();
         let graph = Builder {
-            nodes: Vec::with_capacity(n),
-            insts: Vec::with_capacity(old.insts.len() + rewriter.inserts.len()),
-            uses: Vec::with_capacity(old.uses.len()),
-            values: Vec::with_capacity(old.values.len() + rewriter.fresh.len()),
-            edges: Vec::with_capacity(old.edges.len()),
+            nodes: std::mem::take(&mut spare.nodes),
+            insts: std::mem::take(&mut spare.insts),
+            uses: std::mem::take(&mut spare.uses),
+            values: std::mem::take(&mut spare.values),
+            edges: std::mem::take(&mut spare.made),
             at: 0,
         };
         let mut copy = Copy {
@@ -1479,8 +1532,8 @@ impl Ssa {
             end: &end,
             edge: &edge,
             graph,
-            new_value: vec![u32::MAX; old.values.len() + rewriter.fresh.len()],
-            new_node: vec![usize::MAX; n],
+            new_value,
+            new_node,
             queue: VecDeque::new(),
             replaced: HashMap::default(),
             items: Vec::new(),
@@ -1492,7 +1545,19 @@ impl Ssa {
         while let Some(node) = copy.queue.pop_front() {
             copy.node(node);
         }
-        copy.finish()
+        let rebuilt = copy.finish(std::mem::take(&mut spare.edges), std::mem::take(&mut spare.preds));
+        // This graph's arrays, emptied, are the next rebuild's.
+        let Copy { ops, is_phi, actions, new_value, new_node, graph, .. } = copy;
+        (spare.ops, spare.is_phi, spare.actions, spare.new_value, spare.new_node, spare.made) = (ops, is_phi, actions, new_value, new_node, graph.edges);
+        let Ssa { mut nodes, mut insts, mut uses, mut values, mut edges, mut preds, .. } = self;
+        nodes.clear();
+        insts.clear();
+        uses.clear();
+        values.clear();
+        edges.clear();
+        preds.clear();
+        (spare.nodes, spare.insts, spare.uses, spare.values, spare.edges, spare.preds) = (nodes, insts, uses, values, edges, preds);
+        rebuilt
     }
 
     /// Each node's entry and its subtree's exit in a walk of the dominator tree: a node dominates
@@ -1518,7 +1583,7 @@ impl Ssa {
     /// The guard rules a rebuild keeps: no residual before a guard's side exit, a guard removed or made
     /// another op only with its side exit, and nothing made a guard but by inserting it with its
     /// side exit. See docs/jit-ssa-rewriter.md.
-    fn check_guards(&self, rewriter: &Rewriter, actions: &[Option<&Action>], before: &(Vec<u32>, Vec<usize>)) {
+    fn check_guards<'r>(&self, rewriter: &'r Rewriter, action: impl Fn(InstId) -> Option<&'r Action>, before: &(Vec<u32>, Vec<usize>)) {
         let first_residual = |node: NodeId| self.insts_of(node).find(|&inst| matches!(self.insts[inst].op, JitResidual::Residual(_)));
         for node in 0..self.nodes.len() {
             let Some(guard) = self.insts_of(node).last().filter(|&inst| self.insts[inst].op.is_guard()) else { continue };
@@ -1527,15 +1592,16 @@ impl Ssa {
                 let inserted = before.1[before.0[exit] as usize..before.0[exit + 1] as usize].iter().map(|&i| &rewriter.inserts[i].1.op);
                 assert!(!inserted.into_iter().any(|op| matches!(op, JitResidual::Residual(_))), "a residual inserted before a guard's side exit: {}", self.insts[exit].op);
             }
-            let exit_removed = exit.is_some_and(|exit| matches!(actions[exit], Some(Action::Replace { op: JitResidual::Nop, .. })));
-            if let Some(Action::Replace { op, .. }) = actions[guard]
+            let exit_removed = exit.is_some_and(|exit| matches!(action(exit), Some(Action::Replace { op: JitResidual::Nop, .. })));
+            if let Some(Action::Replace { op, .. }) = action(guard)
                 && !op.is_guard()
             {
                 assert!(exit_removed, "{} replaced by {op}, its side exit kept", self.insts[guard].op)
             }
         }
-        for (inst, action) in actions.iter().enumerate() {
-            if let Some(Action::Replace { op, .. }) = action {
+        for (inst, _) in &rewriter.actions {
+            if let Some(Action::Replace { op, .. }) = action(*inst) {
+                let inst = *inst;
                 assert!(self.insts[inst].op.is_guard() || !op.is_guard(), "{} replaced by a guard, {op}: insert the guard with its side exit", self.insts[inst].op);
             }
         }
@@ -1561,7 +1627,8 @@ struct Copy<'a> {
     enter: Vec<u32>,
     exit: Vec<u32>,
     rewriter: &'a Rewriter,
-    actions: Vec<Option<&'a Action>>,
+    /// Each old instruction's rewrite, by its position in the rewriter's, if any.
+    actions: Vec<u32>,
     /// The insertions at each place, grouped: before each old instruction, at each old node's start
     /// and end, and on each edge from each old node.
     before: &'a (Vec<u32>, Vec<usize>),
@@ -1624,10 +1691,15 @@ impl<'a> Copy<'a> {
         self.new_node[node]
     }
 
+    /// An old instruction's rewrite, if any.
+    fn action(&self, inst: InstId) -> Option<&'a Action> {
+        self.rewriter.actions.get(self.actions[inst] as usize).map(|(_, action)| action)
+    }
+
     /// The instruction defining an old value, if it is gone into an identity: the value it is.
     fn identity_of(&self, value: Value) -> Option<Value> {
         let def = self.old.values.get(value.0 as usize)?.0;
-        match self.actions[def] {
+        match self.action(def) {
             Some(Action::Identity(of)) => Some(*of),
             _ => None,
         }
@@ -1636,7 +1708,7 @@ impl<'a> Copy<'a> {
     /// Whether the Phi defining an old value is gone: into an identity, or removed.
     fn phi_gone(&self, phi: Value) -> bool {
         let def = self.old.values[phi.0 as usize].0;
-        matches!(self.actions[def], Some(Action::Identity(_) | Action::Replace { op: JitResidual::Nop, .. }))
+        matches!(self.action(def), Some(Action::Identity(_) | Action::Replace { op: JitResidual::Nop, .. }))
     }
 
     /// An old or inserted value's new one, through the identities it is. A Phi's is made when first
@@ -1762,7 +1834,7 @@ impl<'a> Copy<'a> {
             for (place, inserted) in self.placed(self.before, inst) {
                 items.push((Item::Inserted(place, inserted), Some(inst)));
             }
-            let item = match self.actions[inst] {
+            let item = match self.action(inst) {
                 Some(Action::Replace { op: JitResidual::Nop, .. }) | Some(Action::Identity(_)) => {
                     last_removed |= inst + 1 == n.insts.end as usize;
                     continue;
@@ -1925,10 +1997,11 @@ impl<'a> Copy<'a> {
         (self.items, self.pieces, self.piece_nodes, self.succs) = (items, pieces, piece_nodes, succs);
     }
 
-    /// The new graph: its edges laid out, its dominators found, and its segments numbered again.
-    fn finish(mut self) -> Ssa {
+    /// The new graph, its arrays taken from the builder, its edges laid out into `edges` and
+    /// `preds`, its dominators found, and its segments numbered again.
+    fn finish(&mut self, edges: Vec<Edge>, preds: Vec<NodeId>) -> Ssa {
         let old = self.old;
-        let (edges, preds) = self.graph.lay_out();
+        let (edges, preds) = self.graph.lay_out_into(edges, preds);
         let n = self.graph.nodes.len();
         // A block on an edge copied from the old graph names the old nodes: it is between its one
         // predecessor and its one successor.
@@ -1942,10 +2015,10 @@ impl<'a> Copy<'a> {
             &preds[nodes[node].preds.start as usize..nodes[node].preds.end as usize]
         });
         let mut ssa = Ssa {
-            nodes: self.graph.nodes,
-            insts: self.graph.insts,
-            uses: self.graph.uses,
-            values: self.graph.values,
+            nodes: std::mem::take(&mut self.graph.nodes),
+            insts: std::mem::take(&mut self.graph.insts),
+            uses: std::mem::take(&mut self.graph.uses),
+            values: std::mem::take(&mut self.graph.values),
             edges,
             preds,
             idom,
