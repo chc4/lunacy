@@ -1511,36 +1511,17 @@ impl Unit {
 /// Leaving the window with `stores`, each of a key's value into a slot's home: their code, and the
 /// window then left, holding neither those slots nor any SSA value, which no code past it reads.
 pub(crate) fn leaving(alloc: &WindowAlloc, stores: &[(usize, usize)]) -> (SmallVec<[Emit; 16]>, WindowAlloc) {
-    use crate::window_alloc::Home;
     let mut emits = SmallVec::new();
     let mut stored = Keys::default();
-    stores.iter().for_each(|&(_, slot)| stored.insert(slot));
-    // The stores are one parallel move: a value whose home one of them overwrites is copied to a
-    // spill slot no value is homed in first.
-    let mut staged: SmallVec<[(usize, u16); 4]> = SmallVec::new();
-    for &(key, _) in stores {
-        if alloc.register_of(key).is_some() || staged.iter().any(|&(k, _)| k == key) {
-            continue;
-        }
-        if let Home::Slot(home) = alloc.cache().home(key)
-            && stored.contains(home)
-        {
-            let spill = (0..).find(|&spill| !alloc.cache().spill_taken(spill) && staged.iter().all(|&(_, s)| s != spill)).expect("a free spill slot");
-            emits.extend([Emit::Load { reg: SCRATCH, slot: home, unboxed: false }, Emit::Spill { spill, reg: SCRATCH, unboxed: false }]);
-            staged.push((key, spill));
-        }
-    }
     for &(key, slot) in stores {
         match alloc.register_of(key) {
             Some(reg) => emits.push(Emit::Store { slot, reg, unboxed: alloc.cache().loc(reg).unboxed }),
             None => {
-                let load = match staged.iter().find(|&&(k, _)| k == key).map_or_else(|| alloc.cache().home(key), |&(_, spill)| Home::Spill(spill)) {
-                    Home::Slot(home) => Emit::Load { reg: SCRATCH, slot: home, unboxed: false },
-                    Home::Spill(spill) => Emit::Reload { reg: SCRATCH, spill, unboxed: false },
-                };
-                emits.extend([load, Emit::Store { slot, reg: SCRATCH, unboxed: false }]);
+                let spill = alloc.cache().spill_slot(key).unwrap_or_else(|| panic!("SSA value {key} in no register and no spill slot"));
+                emits.extend([Emit::Reload { reg: SCRATCH, spill, unboxed: false }, Emit::Store { slot, reg: SCRATCH, unboxed: false }]);
             }
         }
+        stored.insert(slot);
     }
     let mut rest = WindowAlloc::entering(alloc.cache().clone());
     rest.forget(&stored);
@@ -1580,6 +1561,10 @@ pub struct BlockPlan {
     placed: Vec<Option<(u8, Packed)>>,
     /// What is live into it.
     live: Keys,
+    /// The spill slots of its entry window's SSA values.
+    spilled: SmallVec<[(usize, u16); 8]>,
+    /// Per residual, the SSA values its op spills, with their slots.
+    saves: Vec<SmallVec<[(usize, u16); 4]>>,
 }
 
 type Plans = HashMap<BlockId, BlockPlan, FxBuildHasher>;
@@ -1610,8 +1595,8 @@ pub struct Here {
     pub kills: Option<Keys>,
     /// The SSA values live before it, which the window must have.
     pub live: Option<Keys>,
-    /// The SSA values it reads last.
-    pub ending: Option<Keys>,
+    /// The SSA values its op spills, with their slots, as planned.
+    pub saves: SmallVec<[(usize, u16); 4]>,
     /// Whether the interpreter can take over at its location, the stack up to date there but for
     /// the window.
     pub resumes: bool,
@@ -1699,7 +1684,7 @@ impl Site for BlockSite<'_> {
             off,
             kills: None,
             live: None,
-            ending: None,
+            saves: SmallVec::new(),
             resumes: true,
             leaves: Vec::new(),
         })
@@ -1773,7 +1758,7 @@ impl BlockPlan {
     /// compiled.
     fn entry_window(&self, from: &Cache) -> Cache {
         let none = Cache::default();
-        Cache::entry(self.entry.unpack(), &self.unboxed, if self.rises { &none } else { from }, &self.dirty, &self.equal, from, &self.live)
+        Cache::entry(self.entry.unpack(), &self.unboxed, if self.rises { &none } else { from }, &self.dirty, &self.equal, &self.spilled)
     }
 }
 
@@ -3251,7 +3236,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 let start = starts[pos];
                 let Step::Start { rise, equal, .. } = &steps[start] else { unreachable!("a block's first step is its start") };
                 let rises = !plan.trivial && rise.is_some();
-                (ids[b], BlockPlan { entry: Packed::pack(&plan.windows[start]), unboxed: plan.unboxed[start].clone(), dirty: plan.dirty[start].clone(), rises, equal: equal.clone(), placed: placed(&step_of[pos]), live: units[b].live.clone().unwrap_or_else(|| live_in[b].clone()) })
+                (ids[b], BlockPlan { entry: Packed::pack(&plan.windows[start]), unboxed: plan.unboxed[start].clone(), dirty: plan.dirty[start].clone(), rises, equal: equal.clone(), placed: placed(&step_of[pos]), live: units[b].live.clone().unwrap_or_else(|| live_in[b].clone()), spilled: plan.spilled[start].clone(), saves: step_of[pos].iter().map(|step| step.map_or_else(SmallVec::new, |step| plan.saves[step].clone())).collect() })
             })
             .collect();
         (planned, exits)
@@ -3442,7 +3427,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             if let Some(kills) = &here.kills {
                 alloc.forget(kills);
             }
-            alloc.set_dying(here.ending.clone().unwrap_or_default());
+            alloc.set_saving(crate::window_alloc::Saving::Planned(here.saves.clone()));
             if let Some(live) = &here.live {
                 let lost: Vec<usize> = live.iter().filter(|&key| !alloc.cache().has_value(key)).collect();
                 assert!(lost.is_empty(), "SSA values {lost:?} live before residual {off} of block {} lost from the window {}", site.block().0, alloc.cache());
@@ -3519,14 +3504,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             let counted = window_count!(self.jctx, ops, [()]);
                             window_dump!(self.jctx, "      tests r10 <- [{idx}]{counted}");
                             let key = *idx + offset.get();
-                            match alloc.cache().home(key) {
-                                crate::window_alloc::Home::Slot(slot) => dynasm!(ops
-                                    ; .arch x64
-                                    ; mov r10, QWORD [r13 + home(slot, offset.get())]
-                                ),
-                                crate::window_alloc::Home::Spill(spill) => dynasm!(ops
+                            match alloc.cache().spill_slot(key) {
+                                Some(spill) => dynasm!(ops
                                     ; .arch x64
                                     ; mov r10, QWORD [rbp + spill_disp(spill)]
+                                ),
+                                None => dynasm!(ops
+                                    ; .arch x64
+                                    ; mov r10, QWORD [r13 + home(key, offset.get())]
                                 ),
                             }
                             10 // r10

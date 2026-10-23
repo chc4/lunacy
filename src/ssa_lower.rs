@@ -501,7 +501,7 @@ impl Site for SsaSite<'_> {
             off: at,
             kills: Some(unit.kills[off].clone()).filter(|kills| !kills.is_empty()),
             live: unit.live_before.get(off).cloned(),
-            ending: unit.kills.get(off + 1).filter(|kills| !kills.is_empty()).cloned(),
+            saves: self.plans.get(&unit.id).and_then(|plan| plan.saves.get(off).cloned()).unwrap_or_default(),
             // A jump out of the region makes its stores as it leaves, after where it starts.
             resumes: located.is_some() && jump_targets(res).is_empty(),
             leaves: unit.leaves(off, None).to_vec(),
