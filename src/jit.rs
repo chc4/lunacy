@@ -1610,6 +1610,8 @@ pub struct Here {
     pub kills: Option<Keys>,
     /// The SSA values live before it, which the window must have.
     pub live: Option<Keys>,
+    /// The SSA values it reads last.
+    pub ending: Option<Keys>,
     /// Whether the interpreter can take over at its location, the stack up to date there but for
     /// the window.
     pub resumes: bool,
@@ -1697,6 +1699,7 @@ impl Site for BlockSite<'_> {
             off,
             kills: None,
             live: None,
+            ending: None,
             resumes: true,
             leaves: Vec::new(),
         })
@@ -3439,6 +3442,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             if let Some(kills) = &here.kills {
                 alloc.forget(kills);
             }
+            alloc.set_dying(here.ending.clone().unwrap_or_default());
             if let Some(live) = &here.live {
                 let lost: Vec<usize> = live.iter().filter(|&key| !alloc.cache().has_value(key)).collect();
                 assert!(lost.is_empty(), "SSA values {lost:?} live before residual {off} of block {} lost from the window {}", site.block().0, alloc.cache());

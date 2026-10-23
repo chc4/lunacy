@@ -391,14 +391,14 @@ impl Cache {
 
     /// Home each SSA value `now` names whose value no register holds in `self`, the window after:
     /// a slot naming it clean, or stored (`stored`), else a spill slot, stored from its register.
-    fn home_lost(&mut self, now: &Cache, stored: &[usize], emits: &mut SmallVec<[Emit; 16]>) {
+    fn home_lost(&mut self, now: &Cache, stored: &[usize], dying: &Keys, emits: &mut SmallVec<[Emit; 16]>) {
         for (reg, names) in now.values() {
             let Some(value) = now.regs[reg] else { continue };
             if self.regs.contains(&Some(value)) {
                 continue;
             }
             let at = names.iter().copied().find(|&slot| slot < SLOT_KEYS && (!now.dirty.contains(&slot) || stored.contains(&slot)));
-            let keys: SmallVec<[usize; WINDOW]> = names.iter().copied().filter(|&key| key >= SLOT_KEYS && self.value(key).is_none()).collect();
+            let keys: SmallVec<[usize; WINDOW]> = names.iter().copied().filter(|&key| key >= SLOT_KEYS && self.value(key).is_none() && !dying.contains(key)).collect();
             for key in keys {
                 let home = match at {
                     Some(slot) => Home::Slot(slot),
@@ -562,6 +562,8 @@ pub struct WindowAlloc {
     /// Window registers in use: `ALLOCATED`, or fewer to test register pressure.
     width: usize,
     cache: Cache,
+    /// The SSA values the op being placed reads last, which need no home once it overwrites them.
+    dying: Keys,
 }
 
 impl Default for WindowAlloc {
@@ -573,12 +575,17 @@ impl Default for WindowAlloc {
 impl WindowAlloc {
     fn with_width(width: usize) -> Self {
         assert!(width <= WINDOW);
-        WindowAlloc { width, cache: Cache::default() }
+        WindowAlloc { width, cache: Cache::default(), dying: Keys::default() }
     }
 
     /// Start a block entered with its window holding `cache`.
     pub fn entering(cache: Cache) -> Self {
         WindowAlloc { cache, ..Self::default() }
+    }
+
+    /// The SSA values the next op reads last.
+    pub fn set_dying(&mut self, keys: Keys) {
+        self.dying = keys;
     }
 
     /// What the window holds now.
@@ -747,7 +754,7 @@ impl WindowAlloc {
             after.preserve(slot, &mut emits);
             emits.push(now.store(slot));
         }
-        after.home_lost(now, &lost, &mut emits);
+        after.home_lost(now, &lost, &self.dying, &mut emits);
         let mut moves: SmallVec<[(Loc, Source); 8]> = SmallVec::new();
         let mut copies: SmallVec<[(Loc, Loc); WINDOW]> = SmallVec::new();
         for (reg, &slot) in want.iter().enumerate() {
@@ -876,7 +883,7 @@ impl WindowAlloc {
             Emit::Store { slot, .. } => Some(*slot),
             _ => None,
         }).collect();
-        after.home_lost(now, &stored, &mut emits);
+        after.home_lost(now, &stored, &self.dying, &mut emits);
 
         // Inputs into their registers in the forms the op takes them, as one parallel move; a
         // repeated input in another register copies its first use afterwards.
@@ -1148,8 +1155,17 @@ impl Ahead {
             .max()
             .map_or(SLOT_KEYS, |last| (last + 1).max(SLOT_KEYS));
         let mut ahead = Ahead { events: vec![Vec::new(); keys], forms: vec![Vec::new(); keys], leaves: vec![Vec::new(); keys], flushes: Vec::new(), backs: Vec::new(), blind: Vec::new() };
+        let mut renames: Vec<(usize, usize, usize)> = Vec::new();
         for (step, s) in steps.iter().enumerate() {
             match s {
+                Step::Op(op, _) if is_move(op.op) && op.slots().iter().any(|&key| key >= SLOT_KEYS) => {
+                    // A rename between a slot and an SSA value: the form it reads in is its
+                    // destination's next, filled in once that is known.
+                    let (src, dst) = (op.slots()[0], op.slots()[1]);
+                    ahead.events[src].push((step, true));
+                    ahead.events[dst].push((step, false));
+                    renames.push((step, src, dst));
+                }
                 Step::Op(op, _) => {
                     if op.op.blind() {
                         ahead.blind.push(step);
@@ -1180,6 +1196,13 @@ impl Ahead {
                 Step::Forget(_) => {}
                 Step::Back(start) => ahead.backs.push((step, *start)),
                 Step::Start { .. } => {}
+            }
+        }
+        // Last first, so a chain of renames takes the form its last name is read in.
+        for &(step, src, dst) in renames.iter().rev() {
+            if let Some(unboxed) = ahead.next_form(dst, step) {
+                let forms = &mut ahead.forms[src];
+                forms.insert(forms.partition_point(|f| f.0 < step), (step, unboxed));
             }
         }
         ahead
@@ -1280,7 +1303,7 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
         exits: vec![None; steps.len()],
         trivial,
     };
-    let mut alloc = WindowAlloc { width, cache: hint.clone() };
+    let mut alloc = WindowAlloc { width, cache: hint.clone(), dying: Keys::default() };
     // The steps a block's jump into the next comes before code after it, and the window there.
     let leaves_at: Vec<usize> = steps.iter().filter_map(|s| match s {
         Step::Start { entered, .. } => *entered,
@@ -1388,60 +1411,18 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
                     ("worth", worths(&ahead, now, step).as_str().into()),
                     ("entry", format!("{entry}").as_str().into()),
                 ]);
-                alloc = WindowAlloc { width, cache: entry };
+                alloc = WindowAlloc { width, cache: entry, dying: Keys::default() };
                 ahead.entered(step, &regs, &unboxed);
                 plan.windows[step] = regs;
                 plan.unboxed[step] = unboxed;
                 plan.dirty[step] = dirty;
             }
-            Step::Op(op, usable) if let Some(store) = renames(&alloc, op) => {
-                let emits = alloc.rename(op.slots()[0], op.slots()[1], store);
-                #[cfg(feature = "tracing")]
-                crate::tracing::instant("alloc", "op", &[
-                    ("trace", trace.into()),
-                    ("step", step.into()),
-                    ("name", "Move renamed".into()),
-                    ("emits", emits.iter().map(|emit| emit.to_string()).collect::<Vec<_>>().join("; ").as_str().into()),
-                    ("after", format!("{}", alloc.cache()).as_str().into()),
-                ]);
-                let _ = (emits, usable);
-                plan.windows[step] = alloc.cache().regs();
-                plan.skips[step] = if store { RENAME_STORE } else { RENAME };
+            Step::Op(..) if let Some(Step::Kill(keys)) = steps.get(step + 1) => {
+                alloc.set_dying(keys.clone());
+                plan_op(&mut alloc, &ahead, &mut plan, step, s, trace);
+                alloc.set_dying(Keys::default());
             }
-            Step::Op(op, usable) => {
-                // An emitted op's `skip` is its output's register. See Note [Emitted ops].
-                let (want, skip, regs) = match op.op {
-                    Op::Window(_) => {
-                        let (want, skip) = place(&alloc, &ahead, step, op, usable);
-                        (want, skip, op.run(skip))
-                    }
-                    Op::Emitted(_) => {
-                        let (want, out) = place_free(&alloc, &ahead, step, op);
-                        (want, out, op.placed(&want, out))
-                    }
-                };
-                #[cfg(feature = "tracing")]
-                let (before, worth) = (format!("{}", alloc.cache()), worths(&ahead, alloc.cache(), step));
-                let mut emits = alloc.reconcile(&want, op, &regs);
-                emits.extend(match op.op {
-                    Op::Window(_) => alloc.op(op, [skip]).expect("a placed op runs at its SKIP"),
-                    Op::Emitted(_) => alloc.emitted(op, &regs),
-                });
-                #[cfg(feature = "tracing")]
-                crate::tracing::instant("alloc", "op", &[
-                    ("trace", trace.into()),
-                    ("step", step.into()),
-                    ("name", op.op.name().into()),
-                    ("before", before.as_str().into()),
-                    ("worth", worth.as_str().into()),
-                    ("skip", skip.into()),
-                    ("emits", emits.iter().map(|emit| emit.to_string()).collect::<Vec<_>>().join("; ").as_str().into()),
-                    ("after", format!("{}", alloc.cache()).as_str().into()),
-                ]);
-                let _ = emits;
-                plan.windows[step] = want;
-                plan.skips[step] = skip;
-            }
+            Step::Op(..) => plan_op(&mut alloc, &ahead, &mut plan, step, s, trace),
             Step::Flush => {
                 #[cfg(feature = "tracing")]
                 crate::tracing::instant("alloc", "flush", &[("trace", trace.into()), ("step", step.into()), ("window", format!("{}", alloc.cache()).as_str().into())]);
@@ -1476,6 +1457,62 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
         }
     }
     plan
+}
+
+/// Plan the op at `step` of a trace: a `Move` done as a rename, or an op placed as `place` says.
+fn plan_op(alloc: &mut WindowAlloc, ahead: &Ahead, plan: &mut TracePlan, step: usize, s: &Step, trace: u64) {
+    let _ = trace;
+    match s {
+        Step::Op(op, usable) if let Some(store) = renames(alloc, op) => {
+            let emits = alloc.rename(op.slots()[0], op.slots()[1], store);
+            #[cfg(feature = "tracing")]
+            crate::tracing::instant("alloc", "op", &[
+                ("trace", trace.into()),
+                ("step", step.into()),
+                ("name", "Move renamed".into()),
+                ("emits", emits.iter().map(|emit| emit.to_string()).collect::<Vec<_>>().join("; ").as_str().into()),
+                ("after", format!("{}", alloc.cache()).as_str().into()),
+            ]);
+            let _ = (emits, usable);
+            plan.windows[step] = alloc.cache().regs();
+            plan.skips[step] = if store { RENAME_STORE } else { RENAME };
+        }
+        Step::Op(op, usable) => {
+            // An emitted op's `skip` is its output's register. See Note [Emitted ops].
+            let (want, skip, regs) = match op.op {
+                Op::Window(_) => {
+                    let (want, skip) = place(alloc, ahead, step, op, usable);
+                    (want, skip, op.run(skip))
+                }
+                Op::Emitted(_) => {
+                    let (want, out) = place_free(alloc, ahead, step, op);
+                    (want, out, op.placed(&want, out))
+                }
+            };
+            #[cfg(feature = "tracing")]
+            let (before, worth) = (format!("{}", alloc.cache()), worths(ahead, alloc.cache(), step));
+            let mut emits = alloc.reconcile(&want, op, &regs);
+            emits.extend(match op.op {
+                Op::Window(_) => alloc.op(op, [skip]).expect("a placed op runs at its SKIP"),
+                Op::Emitted(_) => alloc.emitted(op, &regs),
+            });
+            #[cfg(feature = "tracing")]
+            crate::tracing::instant("alloc", "op", &[
+                ("trace", trace.into()),
+                ("step", step.into()),
+                ("name", op.op.name().into()),
+                ("before", before.as_str().into()),
+                ("worth", worth.as_str().into()),
+                ("skip", skip.into()),
+                ("emits", emits.iter().map(|emit| emit.to_string()).collect::<Vec<_>>().join("; ").as_str().into()),
+                ("after", format!("{}", alloc.cache()).as_str().into()),
+            ]);
+            let _ = emits;
+            plan.windows[step] = want;
+            plan.skips[step] = skip;
+        }
+        _ => unreachable!("an op's step"),
+    }
 }
 
 /// Whether the op is a `Move` done as a rename, and if so whether its source is stored first. A
@@ -2168,7 +2205,7 @@ mod tests {
                     machine.current.insert(slot, value);
                 }
                 machine.holding(&hint);
-                let mut alloc = WindowAlloc { width, cache: hint };
+                let mut alloc = WindowAlloc { width, cache: hint, dying: Keys::default() };
                 let mut entries = HashMap::new();
                 for (step, s) in steps.iter().enumerate() {
                     match s {
@@ -2179,7 +2216,7 @@ mod tests {
                                 machine.exec(emit, None, &[]);
                             }
                             entries.insert(step, entry.clone());
-                            alloc = WindowAlloc { width, cache: entry };
+                            alloc = WindowAlloc { width, cache: entry, dying: Keys::default() };
                         }
                         // A move planned as a rename: its source's register holds the
                         // destination's new value.
@@ -2236,7 +2273,7 @@ mod tests {
                             for emit in alloc.transfer(&entry) {
                                 linked.exec(emit, None, &[]);
                             }
-                            let thunk = WindowAlloc { width, cache: entry };
+                            let thunk = WindowAlloc { width, cache: entry, dying: Keys::default() };
                             let mut exited = linked.clone();
                             for emit in thunk.stores() {
                                 exited.exec(emit, None, &[]);
@@ -2424,8 +2461,13 @@ mod tests {
             let replay = |verbose: bool| {
                 let plan = plan_trace(&steps, width, &Cache::default(), 0);
                 let mut machine = Machine::default();
-                let mut alloc = WindowAlloc { width, cache: Cache::default() };
+                let mut alloc = WindowAlloc { width, cache: Cache::default(), dying: Keys::default() };
                 for (step, s) in steps.iter().enumerate() {
+                    // As code generation has it: an op's dying values are those the kill after it names.
+                    alloc.set_dying(match steps.get(step + 1) {
+                        Some(Step::Kill(keys)) => keys.clone(),
+                        _ => Keys::default(),
+                    });
                     match s {
                         Step::Start { equal, live, .. } => {
                             let from = alloc.cache().clone();
@@ -2433,7 +2475,7 @@ mod tests {
                             for emit in alloc.transfer(&entry) {
                                 machine.exec(emit, None, &[]);
                             }
-                            alloc = WindowAlloc { width, cache: entry };
+                            alloc = WindowAlloc { width, cache: entry, dying: Keys::default() };
                         }
                         Step::Op(op, _) if plan.skips[step] >= RENAME => {
                             let (src, dst) = (op.slots()[0], op.slots()[1]);
@@ -2465,7 +2507,7 @@ mod tests {
                     if verbose {
                         eprintln!("step {step}: window {}", alloc.cache());
                     }
-                    check_values(&mut machine, &alloc, &lives[step], &format!("after step {step}"));
+                    check_values(&mut machine, &alloc, lives.get(step + 1).unwrap_or(&Keys::default()), &format!("after step {step}"));
                 }
             };
             if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(false))) {
