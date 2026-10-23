@@ -165,25 +165,92 @@ fn occupied(regs: &Placement) -> u8 {
     (0..WINDOW).filter(|&reg| regs[reg].is_some()).fold(0, |mask, reg| mask | 1 << reg)
 }
 
-/// The slot whose current value each window register should hold, if any. See
-/// Note [Window allocation].
+/// The value each window register should hold, if any, by its key: a frame slot, whose home is
+/// its stack home, or past the frame's slots, an SSA value, whose home is a spill slot. See Note
+/// [Window allocation].
 pub type Placement = [Option<usize>; WINDOW];
 
-/// A `Placement` in a byte per register, to keep per block: a Lua frame has at
-/// most 250 slots, so a slot fits in a byte, with `u8::MAX` for none.
+/// The keys below which are a frame's slots: a Lua frame has at most 250.
+pub const SLOT_KEYS: usize = 256;
+
+/// A `Placement` in two bytes per register, to keep per block, with `u16::MAX` for none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Packed([u8; WINDOW]);
+pub struct Packed([u16; WINDOW]);
 
 impl Packed {
     pub fn pack(placement: &Placement) -> Packed {
-        Packed(placement.map(|slot| match slot {
-            None => u8::MAX,
-            Some(slot) => u8::try_from(slot).ok().filter(|&byte| byte != u8::MAX).expect("a frame slot below 255"),
+        Packed(placement.map(|key| match key {
+            None => u16::MAX,
+            Some(key) => u16::try_from(key).ok().filter(|&key| key != u16::MAX).expect("a key below 65535"),
         }))
     }
 
     pub fn unpack(self) -> Placement {
-        self.0.map(|byte| (byte != u8::MAX).then_some(byte as usize))
+        self.0.map(|key| (key != u16::MAX).then_some(key as usize))
+    }
+}
+
+/// A set of keys: a frame's slots, and past them, SSA values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Keys {
+    slots: Slots,
+    /// The keys from `SLOT_KEYS` on, a bit each.
+    values: Vec<u64>,
+}
+
+impl Keys {
+    pub fn insert(&mut self, key: usize) {
+        match key.checked_sub(SLOT_KEYS) {
+            None => self.slots.insert(key),
+            Some(value) => {
+                if self.values.len() <= value / 64 {
+                    self.values.resize(value / 64 + 1, 0);
+                }
+                self.values[value / 64] |= 1 << (value % 64);
+            }
+        }
+    }
+
+    pub fn contains(&self, key: usize) -> bool {
+        match key.checked_sub(SLOT_KEYS) {
+            None => self.slots.contains(key),
+            Some(value) => self.values.get(value / 64).is_some_and(|word| word & (1 << (value % 64)) != 0),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let values = self.values.iter().enumerate().flat_map(|(word, &bits)| {
+            (0..64).filter(move |bit| bits & (1 << bit) != 0).map(move |bit| SLOT_KEYS + word * 64 + bit)
+        });
+        self.slots.iter().chain(values)
+    }
+
+    /// The largest key, if any.
+    fn last(&self) -> Option<usize> {
+        self.iter().last()
+    }
+}
+
+/// A set of keys, as the window asks it.
+pub trait KeySet {
+    fn has(&self, key: usize) -> bool;
+}
+
+impl KeySet for Keys {
+    fn has(&self, key: usize) -> bool {
+        self.contains(key)
+    }
+}
+
+impl KeySet for Slots {
+    fn has(&self, key: usize) -> bool {
+        key < SLOT_KEYS && self.contains(key)
+    }
+}
+
+impl From<Slots> for Keys {
+    fn from(slots: Slots) -> Keys {
+        Keys { slots, values: Vec::new() }
     }
 }
 
@@ -222,8 +289,8 @@ impl Cache {
     /// dirty if it is dirty in `from`, the window of the first jump to the
     /// block, or planned dirty in `dirty`. A clean value marked dirty is only
     /// stored again, so any slot can be.
-    pub fn entry(regs: Placement, unboxed: u8, from: &Cache, dirty: &Slots) -> Cache {
-        let mut dirty: SmallVec<[usize; WINDOW]> = regs.iter().flatten().copied().filter(|slot| from.dirty.contains(slot) || dirty.contains(*slot)).collect();
+    pub fn entry(regs: Placement, unboxed: u8, from: &Cache, dirty: &impl KeySet) -> Cache {
+        let mut dirty: SmallVec<[usize; WINDOW]> = regs.iter().flatten().copied().filter(|slot| from.dirty.contains(slot) || dirty.has(*slot)).collect();
         dirty.sort_unstable();
         dirty.dedup();
         Cache { regs, unboxed: unboxed & occupied(&regs), dirty }
@@ -487,20 +554,20 @@ impl WindowAlloc {
     }
 
     /// Store the dirty values of `slots`, which their registers keep, clean.
-    pub fn clean(&mut self, slots: &Slots) -> SmallVec<[Emit; WINDOW]> {
-        let stores = self.cache.dirty.iter().filter(|&&slot| slots.contains(slot)).map(|&slot| self.cache.store(slot)).collect();
-        self.cache.dirty.retain(|slot| !slots.contains(*slot));
+    pub fn clean(&mut self, slots: &impl KeySet) -> SmallVec<[Emit; WINDOW]> {
+        let stores = self.cache.dirty.iter().filter(|&&slot| slots.has(slot)).map(|&slot| self.cache.store(slot)).collect();
+        self.cache.dirty.retain(|slot| !slots.has(*slot));
         stores
     }
 
     /// Drop `slots` from the window without storing them: their values are dead.
-    pub fn forget(&mut self, slots: &Slots) {
+    pub fn forget(&mut self, slots: &impl KeySet) {
         for reg in 0..WINDOW {
-            if self.cache.regs[reg].is_some_and(|slot| slots.contains(slot)) {
+            if self.cache.regs[reg].is_some_and(|slot| slots.has(slot)) {
                 self.cache.set(reg, None, false);
             }
         }
-        self.cache.dirty.retain(|slot| !slots.contains(*slot));
+        self.cache.dirty.retain(|slot| !slots.has(*slot));
     }
 
     /// End the run: flush every dirty register and empty the window.
@@ -748,18 +815,18 @@ pub enum Step<'a> {
     Flush,
     /// Slots whose dirty values are stored, kept in their registers: an op's memory may be their
     /// stack homes. See Note [Window memory].
-    Store(Slots),
+    Store(Keys),
     /// Slots whose values die, which the window drops without storing them: an inlined callee's
     /// frame past its arguments, its caller's dead temporaries, which it nils. See Note [Inlined
     /// calls].
-    Kill(Slots),
+    Kill(Keys),
     /// A jump to the block starting at step `start`, earlier in the trace:
     /// an edge into it, reading its entry window.
     Back(usize),
     /// An edge leaving the trace into a block `reads` are live into, or that
     /// is entered with them: the trace's own continuation if `hot`, else a
     /// side exit (with none, into a block that never ran).
-    Exit { hot: bool, reads: Slots },
+    Exit { hot: bool, reads: Keys },
     /// A thunk the trace may leave through, storing the window: the code it lays out may read
     /// any slot.
     Leave,
@@ -769,8 +836,8 @@ pub enum Step<'a> {
 /// block it enters that the more frequent code reads, and those that code
 /// writes. See Note [Trace allocation].
 pub struct Rise {
-    pub reads: Slots,
-    pub writes: Slots,
+    pub reads: Keys,
+    pub writes: Keys,
 }
 
 /// A planned trace. See Note [Trace allocation].
@@ -782,7 +849,7 @@ pub struct TracePlan {
     /// Per block start, the registers its entry window has unboxed.
     pub unboxed: Vec<u8>,
     /// Per block start, the slots its entry window has dirty.
-    pub dirty: Vec<Slots>,
+    pub dirty: Vec<Keys>,
     /// Per `Exit`, the window the trace leaves along it.
     pub exits: Vec<Option<Cache>>,
     /// Whether it is a trivial trace, its blocks entered with the hint as it is.
@@ -807,8 +874,22 @@ struct Ahead {
 }
 
 impl Ahead {
-    fn new(steps: &[Step]) -> Ahead {
-        let mut ahead = Ahead { events: vec![Vec::new(); 256], forms: vec![Vec::new(); 256], leaves: vec![Vec::new(); 256], flushes: Vec::new(), backs: Vec::new(), blind: Vec::new() };
+    /// What lies ahead of each of `steps`, whose window is entered from `hint`.
+    fn new(steps: &[Step], hint: &Cache) -> Ahead {
+        // Every key a step or the hint names.
+        let keys = steps
+            .iter()
+            .filter_map(|s| match s {
+                Step::Op(op, _) => op.slots().iter().copied().max(),
+                Step::Read(key) => Some(*key),
+                Step::Exit { reads: keys, .. } | Step::Store(keys) | Step::Kill(keys) => keys.last(),
+                Step::Start(Some(Rise { reads, writes })) => reads.last().max(writes.last()),
+                _ => None,
+            })
+            .chain(hint.regs.iter().flatten().copied())
+            .max()
+            .map_or(SLOT_KEYS, |last| (last + 1).max(SLOT_KEYS));
+        let mut ahead = Ahead { events: vec![Vec::new(); keys], forms: vec![Vec::new(); keys], leaves: vec![Vec::new(); keys], flushes: Vec::new(), backs: Vec::new(), blind: Vec::new() };
         for (step, s) in steps.iter().enumerate() {
             match s {
                 Step::Op(op, _) => {
@@ -930,13 +1011,13 @@ fn worths(ahead: &Ahead, cache: &Cache, at: usize) -> String {
 pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> TracePlan {
     let _ = trace;
     assert!(width <= WINDOW);
-    let mut ahead = Ahead::new(steps);
+    let mut ahead = Ahead::new(steps, hint);
     let trivial = steps.iter().all(|s| matches!(s, Step::Start(_) | Step::Back(_) | Step::Exit { .. } | Step::Leave));
     let mut plan = TracePlan {
         windows: vec![[None; WINDOW]; steps.len()],
         skips: vec![0; steps.len()],
         unboxed: vec![0; steps.len()],
-        dirty: vec![Slots::default(); steps.len()],
+        dirty: vec![Keys::default(); steps.len()],
         exits: vec![None; steps.len()],
         trivial,
     };
@@ -947,7 +1028,7 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
                 let now = alloc.cache();
                 let worth = |slot: usize| ahead.worth(slot, step, now.dirty.contains(&slot));
                 let mut regs = [None; WINDOW];
-                let mut dirty = Slots::default();
+                let mut dirty = Keys::default();
                 match rise {
                     _ if trivial => {
                         for (reg, slot) in now.slots() {
@@ -1724,9 +1805,9 @@ mod tests {
                     }
                     1 => Step::Start(None),
                     2 => Step::Flush,
-                    3 => Step::Exit { hot: rng.below(2) == 0, reads: some_slots(&mut rng) },
+                    3 => Step::Exit { hot: rng.below(2) == 0, reads: some_slots(&mut rng).into() },
                     4 => Step::Read(arg),
-                    5 => Step::Start(Some(Rise { reads: some_slots(&mut rng), writes: some_slots(&mut rng) })),
+                    5 => Step::Start(Some(Rise { reads: some_slots(&mut rng).into(), writes: some_slots(&mut rng).into() })),
                     7 => Step::Leave,
                     _ => Step::Back(arg),
                 }))
@@ -1912,8 +1993,8 @@ mod tests {
         hint.set(1, Some(4), true);
         hint.set(3, Some(2), false);
         hint.dirty.push(2);
-        let rise = || Some(Rise { reads: Slots::default(), writes: Slots::default() });
-        for steps in [vec![Step::Start(None)], vec![Step::Start(rise())], vec![Step::Start(None), Step::Exit { hot: true, reads: Slots::default() }]] {
+        let rise = || Some(Rise { reads: Keys::default(), writes: Keys::default() });
+        for steps in [vec![Step::Start(None)], vec![Step::Start(rise())], vec![Step::Start(None), Step::Exit { hot: true, reads: Keys::default() }]] {
             let plan = plan_trace(&steps, WINDOW, &hint, 0);
             assert!(plan.trivial);
             assert_eq!(plan.windows[0], hint.regs);

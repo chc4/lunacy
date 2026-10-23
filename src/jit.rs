@@ -11,7 +11,7 @@ use crate::stack::ValueStack;
 use crate::specialize::{Block, CallEntry, CType, Context, Residual, Specializer, SubPc};
 use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, StencilError, Window, EXITS, WINDOW};
 use crate::window_alloc::{Framed, RENAME, RENAME_STORE};
-use crate::window_alloc::{plan_trace, Cache, ALLOCATED, Emit, Packed, Placement, Rise, Step, WindowAlloc, SCRATCH};
+use crate::window_alloc::{plan_trace, Cache, ALLOCATED, Emit, Keys, Packed, Placement, Rise, Step, WindowAlloc, SCRATCH};
 use crate::trace::{Block as TraceBlock, Event, Loops, Policy, Region, Slots};
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
@@ -1435,7 +1435,7 @@ pub struct BlockPlan {
     unboxed: u8,
     /// The slots its entry window has dirty, whichever jump into it is
     /// compiled first.
-    dirty: Slots,
+    dirty: Keys,
     /// Whether the trace's edge into it enters more frequent code: its entry
     /// window then has only `dirty` dirty; any other block's also has what the
     /// first jump into it compiled has dirty.
@@ -2731,14 +2731,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             starts.push(steps.len());
             steps.push(Step::Start(rise.map(|(mut reads, writes)| {
                 reads.intersect(&live_in[b]);
-                Rise { reads, writes }
+                Rise { reads: reads.into(), writes: writes.into() }
             })));
             let mut of = vec![None; block.instructions.len()];
             let mut offset = offsets[b];
             let mut dies = None;
             for (off, res) in block.instructions[..runs_to(&block.instructions)].iter().enumerate() {
                 if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
-                    steps.push(Step::Kill(slots_from(end, offset)));
+                    steps.push(Step::Kill(slots_from(end, offset).into()));
                 }
                 dies = results_end(&block.instructions, off).or(dies);
                 let at = offset;
@@ -2748,12 +2748,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         let w = windows[b][off].as_ref().expect("a window op");
                         // See Note [Window memory].
                         if let Some(cells) = w.cells() {
-                            steps.push(Step::Store(cell_homes(&cells, at)));
+                            steps.push(Step::Store(cell_homes(&cells, at).into()));
                         }
                         of[off] = Some(steps.len());
                         steps.push(Step::Op(Framed::new(&**w, at), skips[b][off].clone()));
                         if let Some(cells) = w.cells().filter(|cells| cells.access == Access::Write) {
-                            steps.push(Step::Kill(cell_homes(&cells, at)));
+                            steps.push(Step::Kill(cell_homes(&cells, at).into()));
                         }
                     }
                     Residual::Emit(e) => {
@@ -2764,7 +2764,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     Residual::Inline { .. } if !skips[b][off].is_empty() => {
                         of[off] = Some(steps.len());
                         steps.push(Step::Op(Framed::new(&**windows[b][off].as_ref().expect("a window op"), at), skips[b][off].clone()));
-                        steps.push(Step::Kill(inline_kills(res, at)));
+                        steps.push(Step::Kill(inline_kills(res, at).into()));
                     }
                     res if keeps_frame(res) => {}
                     Residual::Enter(_) | Residual::Leave(_) => {}
@@ -2779,7 +2779,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                 None => {
                                     let hot = Some(target) == continues;
                                     leaving.push((steps.len(), ids[b], target));
-                                    steps.push(Step::Exit { hot, reads: reads(ids[b], target, hot) });
+                                    steps.push(Step::Exit { hot, reads: reads(ids[b], target, hot).into() });
                                 }
                             }
                         }
@@ -2823,7 +2823,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             .map(|(pos, &b)| {
                 let start = starts[pos];
                 let rises = !plan.trivial && matches!(steps[start], Step::Start(Some(_)));
-                (ids[b], BlockPlan { entry: Packed::pack(&plan.windows[start]), unboxed: plan.unboxed[start], dirty: plan.dirty[start], rises, placed: placed(&step_of[pos]) })
+                (ids[b], BlockPlan { entry: Packed::pack(&plan.windows[start]), unboxed: plan.unboxed[start], dirty: plan.dirty[start].clone(), rises, placed: placed(&step_of[pos]) })
             })
             .collect();
         (planned, exits)
