@@ -62,7 +62,7 @@ pub enum Event {
     Edge(usize),
     /// An edge leaving the region, to a block compiled already, which wants
     /// these slots in registers.
-    Exit(Slots),
+    Exit(Keys),
 }
 
 /// A block of a region. Its weight is how often it ran recently, and each of its edges into the
@@ -79,6 +79,87 @@ pub struct Block {
 }
 
 pub use crate::window::Slots;
+
+/// The keys below which are a frame's slots: a Lua frame has at most 250.
+pub const SLOT_KEYS: usize = 256;
+
+/// A set of keys: a frame's slots, and past them, SSA values.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Keys {
+    slots: Slots,
+    /// The keys from `SLOT_KEYS` on, a bit each.
+    values: Vec<u64>,
+}
+
+impl Keys {
+    pub fn insert(&mut self, key: usize) {
+        match key.checked_sub(SLOT_KEYS) {
+            None => self.slots.insert(key),
+            Some(value) => {
+                if self.values.len() <= value / 64 {
+                    self.values.resize(value / 64 + 1, 0);
+                }
+                self.values[value / 64] |= 1 << (value % 64);
+            }
+        }
+    }
+
+    pub fn remove(&mut self, key: usize) {
+        match key.checked_sub(SLOT_KEYS) {
+            None => self.slots.remove(key),
+            Some(value) => {
+                if let Some(word) = self.values.get_mut(value / 64) {
+                    *word &= !(1 << (value % 64));
+                }
+            }
+        }
+    }
+
+    pub fn union(&mut self, other: &Keys) {
+        self.slots.union(&other.slots);
+        if self.values.len() < other.values.len() {
+            self.values.resize(other.values.len(), 0);
+        }
+        self.values.iter_mut().zip(&other.values).for_each(|(word, &bits)| *word |= bits);
+    }
+
+    pub fn intersect(&mut self, other: &Keys) {
+        self.slots.intersect(&other.slots);
+        self.values.truncate(other.values.len());
+        self.values.iter_mut().zip(&other.values).for_each(|(word, &bits)| *word &= bits);
+    }
+
+    /// Whether every key of `other` is in it.
+    pub fn covers(&self, other: &Keys) -> bool {
+        self.slots.covers(&other.slots) && other.values.iter().enumerate().all(|(k, &bits)| self.values.get(k).copied().unwrap_or(0) & bits == bits)
+    }
+
+    pub fn contains(&self, key: usize) -> bool {
+        match key.checked_sub(SLOT_KEYS) {
+            None => self.slots.contains(key),
+            Some(value) => self.values.get(value / 64).is_some_and(|word| word & (1 << (value % 64)) != 0),
+        }
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
+        let values = self.values.iter().enumerate().flat_map(|(word, &bits)| {
+            (0..64).filter(move |bit| bits & (1 << bit) != 0).map(move |bit| SLOT_KEYS + word * 64 + bit)
+        });
+        self.slots.iter().chain(values)
+    }
+
+    /// The largest key, if any.
+    pub fn last(&self) -> Option<usize> {
+        self.iter().last()
+    }
+}
+
+impl From<Slots> for Keys {
+    fn from(slots: Slots) -> Keys {
+        Keys { slots, values: Vec::new() }
+    }
+}
+
 
 /// A region's blocks, the entry at index 0, with the edges between them.
 pub struct Region {
@@ -218,15 +299,15 @@ impl Region {
     }
 
     /// The slots live into each block. See Note [Trace register allocation].
-    pub fn liveness(&self) -> Vec<Slots> {
+    pub fn liveness(&self) -> Vec<Keys> {
         let n = self.blocks.len();
-        let mut live_in = vec![Slots::default(); n];
+        let mut live_in = vec![Keys::default(); n];
         for &b in &self.postorder {
-            let computed = block_live_in(&self.blocks[b].events, |t| live_in[t]);
+            let computed = block_live_in(&self.blocks[b].events, |t| &live_in[t]);
             live_in[b] = computed;
         }
         if self.retreating.iter().any(|&(s, h)| !self.dominates(h, s)) {
-            let mut every = Slots::default();
+            let mut every = Keys::default();
             for block in &self.blocks {
                 for event in &block.events {
                     match event {
@@ -239,7 +320,7 @@ impl Region {
             return vec![every; n];
         }
         for &(latch, header) in &self.retreating {
-            let carried = live_in[header];
+            let carried = live_in[header].clone();
             for (b, _) in self.loop_blocks(latch, header).iter().enumerate().filter(|(_, inside)| **inside) {
                 live_in[b].union(&carried);
             }
@@ -283,7 +364,7 @@ impl Region {
             loops
                 .into_iter()
                 .map(|(_, inside)| {
-                    let (mut reads, mut writes) = (Slots::default(), Slots::default());
+                    let (mut reads, mut writes) = (Keys::default(), Keys::default());
                     for block in self.blocks.iter().zip(&inside).filter(|(_, inside)| **inside).map(|(block, _)| block) {
                         for event in &block.events {
                             match event {
@@ -304,16 +385,16 @@ impl Region {
 /// A region's loops: per loop, whether each block is in it, and the slots its
 /// blocks read and write. Code in a loop runs more often than the code around
 /// it.
-pub struct Loops(Vec<(Vec<bool>, Slots, Slots)>);
+pub struct Loops(Vec<(Vec<bool>, Keys, Keys)>);
 
 impl Loops {
     /// If the edge from `from` (outside the region, if `None`) into `to`
     /// enters more frequent code, loops `to` is in and `from` isn't, the slots
     /// those loops read and those they write.
-    pub fn entered(&self, from: Option<usize>, to: usize) -> Option<(Slots, Slots)> {
+    pub fn entered(&self, from: Option<usize>, to: usize) -> Option<(Keys, Keys)> {
         let mut entered = self.0.iter().filter(|(inside, ..)| inside[to] && !from.is_some_and(|from| inside[from])).peekable();
         entered.peek()?;
-        let (mut reads, mut writes) = (Slots::default(), Slots::default());
+        let (mut reads, mut writes) = (Keys::default(), Keys::default());
         for (_, r, w) in entered {
             reads.union(r);
             writes.union(w);
@@ -324,14 +405,14 @@ impl Loops {
 
 /// The slots live into a block with `events`, given what is live into its
 /// successors.
-pub fn block_live_in(events: &[Event], live_in: impl Fn(usize) -> Slots) -> Slots {
-    let mut live = Slots::default();
+pub fn block_live_in<'a>(events: &[Event], live_in: impl Fn(usize) -> &'a Keys) -> Keys {
+    let mut live = Keys::default();
     for event in events.iter().rev() {
         match event {
             Event::Read(slot) => live.insert(*slot),
             Event::Write(slot) => live.remove(*slot),
-            Event::Flush => live = Slots::default(),
-            Event::Edge(target) => live.union(&live_in(*target)),
+            Event::Flush => live = Keys::default(),
+            Event::Edge(target) => live.union(live_in(*target)),
             Event::Exit(slots) => live.union(slots),
         }
     }
@@ -583,13 +664,13 @@ mod tests {
     }
 
     /// Liveness by iterating the blocks' transfer to a fixpoint.
-    fn fixpoint(region: &Region) -> Vec<Slots> {
+    fn fixpoint(region: &Region) -> Vec<Keys> {
         let n = region.blocks.len();
-        let mut live_in = vec![Slots::default(); n];
+        let mut live_in = vec![Keys::default(); n];
         loop {
             let mut changed = false;
             for b in 0..n {
-                let computed = block_live_in(&region.blocks[b].events, |t| live_in[t]);
+                let computed = block_live_in(&region.blocks[b].events, |t| &live_in[t]);
                 if computed != live_in[b] {
                     live_in[b] = computed;
                     changed = true;
@@ -653,7 +734,7 @@ mod tests {
         // -> 2; 1 exits to 4.
         let r = region(&[&[E(1)], &[R(5), W(1), E(2), E(4)], &[W(2), E(3), E(1)], &[R(6), W(3), E(2)], &[]], &[]);
         let loops = r.loops();
-        let slots = |slots: &[usize]| slots.iter().fold(Slots::default(), |mut set, &slot| {
+        let slots = |slots: &[usize]| slots.iter().fold(Keys::default(), |mut set, &slot| {
             set.insert(slot);
             set
         });
@@ -796,7 +877,7 @@ mod tests {
     fn a_flush_ends_live_ranges() {
         let r = region(&[&[W(1), E(1)], &[F, R(1)]], &[]);
         check_liveness(&r);
-        assert_eq!(r.liveness()[1], Slots::default());
+        assert_eq!(r.liveness()[1], Keys::default());
     }
 
     #[test]

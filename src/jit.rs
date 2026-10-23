@@ -2688,14 +2688,22 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 }
             }
         }
+        let code: Vec<Vec<Residual>> = ids.iter().map(|block| self.blocks[block.0].instructions.clone()).collect();
+        self.plan_blocks(entry, &ids, &offsets, &code, policy, entered)
+    }
+
+    /// Plan the window ops of the blocks `ids`, `code` their residuals and `offsets` their frames'
+    /// offsets (`offset_past`), the first `entry`, which is entered with `entered` if anything,
+    /// into traces of `policy`. See Notes [Trace register allocation] and [Trace allocation].
+    fn plan_blocks(&mut self, entry: BlockId, ids: &[BlockId], offsets: &[usize], code: &[Vec<Residual>], policy: Policy, entered: Option<&Cache>) -> Plans {
+        let index: HashMap<BlockId, usize, FxBuildHasher> = ids.iter().enumerate().map(|(at, &id)| (id, at)).collect();
         // The op the JIT copies for each window op, and its usable `SKIP`s; one
         // with none is called, a flush.
         let stencils = &mut self.jctx.stencils;
-        let windows: Vec<Vec<Option<Rc<dyn Window>>>> = ids
+        let windows: Vec<Vec<Option<Rc<dyn Window>>>> = code
             .iter()
-            .map(|block| {
-                self.blocks[block.0]
-                    .instructions
+            .map(|residuals| {
+                residuals
                     .iter()
                     .map(|res| match res {
                         Residual::ExecWindow(w) | Residual::GuardDynamic(w) => Some(stencils.effective(w)),
@@ -2718,7 +2726,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let mut edge_weights: Vec<SmallVec<[(usize, u64); 2]>> = vec![SmallVec::new(); ids.len()];
         let mut weights = vec![0u64; ids.len()];
         for (from, &block) in ids.iter().enumerate() {
-            let residuals = &self.blocks[block.0].instructions;
+            let residuals = &code[from];
             for target in residuals[..runs_to(residuals)].iter().flat_map(jump_targets) {
                 if let Some(&to) = index.get(&target) && !edge_weights[from].iter().any(|&(t, _)| t == to) {
                     let weight = self.jctx.edges.recent(block, target) as u64;
@@ -2733,11 +2741,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let region = Region::new(
             ids.iter()
                 .zip(&skips)
-                .zip(&offsets)
-                .map(|((block, skips), &offset)| {
+                .zip(offsets)
+                .zip(code)
+                .map(|(((block, skips), &offset), residuals)| {
                     let mut events = Vec::new();
                     let mut offset = offset;
-                    let residuals = &self.blocks[block.0].instructions;
                     let mut dies = None;
                     for (off, res) in residuals[..runs_to(residuals)].iter().enumerate() {
                         if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
@@ -2778,7 +2786,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                         // A block with code, entered with its window, or a cold
                                         // edge's exit, which stores the window. See Note [Region
                                         // selection].
-                                        None => Event::Exit(self.jctx.blocks.get(&target).map_or_else(Slots::default, |block| slots_of(block.window.regs()))),
+                                        None => Event::Exit(self.jctx.blocks.get(&target).map_or_else(Slots::default, |block| slots_of(block.window.regs())).into()),
                                     });
                                 }
                             }
@@ -2822,7 +2830,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             let head = ids[trace[0]];
             let (hint, from) = hints.get(&head).map(|(_, window, from)| (window.clone(), *from)).unwrap_or_default();
             window_dump!(self.jctx, "trace from block {} starts from {}", head.0, hint);
-            let (planned, exits) = self.plan_trace(trace, &ids, &offsets, &windows, &skips, &index, &live_in, &loops, &plans, &hint, from);
+            let (planned, exits) = self.plan_trace(trace, ids, offsets, code, &windows, &skips, &index, &live_in, &loops, &plans, &hint, from);
             for (from, target, window) in exits {
                 let weight = self.jctx.edges.recent(from, target) as u64;
                 if hints.get(&target).is_none_or(|&(heaviest, ..)| weight > heaviest) {
@@ -2845,10 +2853,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         trace: &[usize],
         ids: &[BlockId],
         offsets: &[usize],
+        code: &[Vec<Residual>],
         windows: &[Vec<Option<Rc<dyn Window>>>],
         skips: &[Vec<SmallVec<[usize; WINDOW]>>],
         index: &HashMap<BlockId, usize, FxBuildHasher>,
-        live_in: &[Slots],
+        live_in: &[Keys],
         loops: &Loops,
         plans: &Plans,
         hint: &Cache,
@@ -2861,14 +2870,16 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         };
         // What a block the trace leaves into reads first: its entry window's
         // slots, or those live into it; none for a side exit that never ran.
-        let reads = |from: BlockId, target: BlockId, hot: bool| match self.jctx.blocks.get(&target) {
-            Some(done) => slots_of(done.window.regs()),
-            None if !hot && !cfg!(feature = "immediate_jit") && self.jctx.edges.recent(from, target) == 0 => Slots::default(),
-            // A cold edge's exit stores the window. See Note [Region selection].
-            None => match index.get(&target) {
-                Some(&at) => plans.get(&target).map_or(live_in[at], |plan| slots_of(&plan.entry.unpack())),
-                None => Slots::default(),
-            },
+        let reads = |from: BlockId, target: BlockId, hot: bool| -> Keys {
+            match self.jctx.blocks.get(&target) {
+                Some(done) => slots_of(done.window.regs()).into(),
+                None if !hot && !cfg!(feature = "immediate_jit") && self.jctx.edges.recent(from, target) == 0 => Keys::default(),
+                // A cold edge's exit stores the window. See Note [Region selection].
+                None => match index.get(&target) {
+                    Some(&at) => plans.get(&target).map_or_else(|| live_in[at].clone(), |plan| slots_of(&plan.entry.unpack()).into()),
+                    None => Keys::default(),
+                },
+            }
         };
         let position = |target: BlockId| trace.iter().position(|&t| ids[t] == target);
         let mut steps = Vec::new();
@@ -2876,10 +2887,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let mut step_of = Vec::new();
         let mut leaving = Vec::new();
         for (pos, &b) in trace.iter().enumerate() {
-            let block = &self.blocks[ids[b].0];
+            let residuals = &code[b];
             let next = trace.get(pos + 1).map(|&n| ids[n]);
             // The jump the trace goes on to `next` through: the block's last to it.
-            let ran = &block.instructions[..runs_to(&block.instructions)];
+            let ran = &residuals[..runs_to(residuals)];
             let flow = next.and_then(|next| ran.iter().rposition(|res| jump_targets(res).contains(&next)));
             let targets = || ran.iter().flat_map(jump_targets);
             let back = targets().any(|target| position(target).is_some_and(|at| at <= pos));
@@ -2895,14 +2906,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 reads.intersect(&live_in[b]);
                 Rise { reads: reads.into(), writes: writes.into() }
             })));
-            let mut of = vec![None; block.instructions.len()];
+            let mut of = vec![None; residuals.len()];
             let mut offset = offsets[b];
             let mut dies = None;
-            for (off, res) in block.instructions[..runs_to(&block.instructions)].iter().enumerate() {
+            for (off, res) in residuals[..runs_to(residuals)].iter().enumerate() {
                 if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
                     steps.push(Step::Kill(slots_from(end, offset).into()));
                 }
-                dies = results_end(&block.instructions, off).or(dies);
+                dies = results_end(residuals, off).or(dies);
                 let at = offset;
                 offset = offset_past(res, offset);
                 match res {

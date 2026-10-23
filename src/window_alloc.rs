@@ -7,6 +7,7 @@ use smallvec::SmallVec;
 
 use crate::emitted::Emitted;
 use crate::trace::Slots;
+pub use crate::trace::{Keys, SLOT_KEYS};
 use crate::window::{Access, Window, WINDOW};
 
 // Note [Window allocation]
@@ -170,9 +171,6 @@ fn occupied(regs: &Placement) -> u8 {
 /// [Window allocation].
 pub type Placement = [Option<usize>; WINDOW];
 
-/// The keys below which are a frame's slots: a Lua frame has at most 250.
-pub const SLOT_KEYS: usize = 256;
-
 /// A `Placement` in two bytes per register, to keep per block, with `u16::MAX` for none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Packed([u16; WINDOW]);
@@ -187,47 +185,6 @@ impl Packed {
 
     pub fn unpack(self) -> Placement {
         self.0.map(|key| (key != u16::MAX).then_some(key as usize))
-    }
-}
-
-/// A set of keys: a frame's slots, and past them, SSA values.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Keys {
-    slots: Slots,
-    /// The keys from `SLOT_KEYS` on, a bit each.
-    values: Vec<u64>,
-}
-
-impl Keys {
-    pub fn insert(&mut self, key: usize) {
-        match key.checked_sub(SLOT_KEYS) {
-            None => self.slots.insert(key),
-            Some(value) => {
-                if self.values.len() <= value / 64 {
-                    self.values.resize(value / 64 + 1, 0);
-                }
-                self.values[value / 64] |= 1 << (value % 64);
-            }
-        }
-    }
-
-    pub fn contains(&self, key: usize) -> bool {
-        match key.checked_sub(SLOT_KEYS) {
-            None => self.slots.contains(key),
-            Some(value) => self.values.get(value / 64).is_some_and(|word| word & (1 << (value % 64)) != 0),
-        }
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        let values = self.values.iter().enumerate().flat_map(|(word, &bits)| {
-            (0..64).filter(move |bit| bits & (1 << bit) != 0).map(move |bit| SLOT_KEYS + word * 64 + bit)
-        });
-        self.slots.iter().chain(values)
-    }
-
-    /// The largest key, if any.
-    fn last(&self) -> Option<usize> {
-        self.iter().last()
     }
 }
 
@@ -248,11 +205,6 @@ impl KeySet for Slots {
     }
 }
 
-impl From<Slots> for Keys {
-    fn from(slots: Slots) -> Keys {
-        Keys { slots, values: Vec::new() }
-    }
-}
 
 /// Which slot each window register caches, and which of them are dirty: the
 /// window between residuals, and a block's window on entry.
