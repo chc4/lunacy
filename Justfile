@@ -881,7 +881,8 @@ _hyperfine benchmark times bins:
         -n "luajit -joff" "luajit -joff bench.lua -- working/{{benchmark}}.luajit.bin {{times}}" \
         -n luajit "luajit bench.lua -- working/{{benchmark}}.luajit.bin {{times}}" \
         -n release "./{{bins}}/release/bench working/{{benchmark}}.bin {{times}}" \
-        -n unsafe "./{{bins}}/unsafe/bench working/{{benchmark}}.bin {{times}}"
+        -n unsafe "./{{bins}}/unsafe/bench working/{{benchmark}}.bin {{times}}" \
+        -n "unsafe ssa" "env LUNACY_JIT=ssa ./{{bins}}/unsafe/bench working/{{benchmark}}.bin {{times}}"
     python3 tools/bench_history.py record working/hyperfine-{{benchmark}}-{{times}}.json --benchmark {{benchmark}} --arg {{times}}
 
 # `hyperfine`, with lunacy's interpreter (no JIT), Lua 5.1, Lua 5.5, and Luau
