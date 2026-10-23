@@ -148,15 +148,7 @@ fn guarding(res: &Residual, key: usize, offset: usize) -> Residual {
 }
 
 /// Why `ssa` can't be lowered, if it can't.
-fn unlowerable(ssa: &Ssa, vregs: &Vregs, liveness: &Liveness, stencils: &mut Stencils) -> Option<&'static str> {
-    // A load or a store is a `Move`, which needs one too.
-    if ssa.insts.iter().any(|inst| matches!(inst.op, JitResidual::Load(_) | JitResidual::Store(_))) {
-        let moved: Rc<dyn crate::window::Window> = Rc::new(crate::generators::Move::new(&[0, 1]));
-        let moved = stencils.effective(&moved);
-        if usable_skips(stencils, &*moved).is_empty() {
-            return Some("a load or store with no stencil for its move");
-        }
-    }
+fn unlowerable(ssa: &Ssa, vregs: &Vregs, liveness: &Liveness) -> Option<&'static str> {
     let mut live = vec![0; liveness.words];
     for (node, n) in ssa.nodes.iter().enumerate() {
         match n.kind {
@@ -179,16 +171,6 @@ fn unlowerable(ssa: &Ssa, vregs: &Vregs, liveness: &Liveness, stencils: &mut Ste
             if op.residual().is_some_and(|res| !keeps_window(res)) && live.iter().any(|&word| word != 0) {
                 return Some("a vreg live past a flush");
             }
-            // One with no stencil runs on the frame's memory.
-            let names_vreg = ssa.uses(inst).iter().copied().chain(ssa.defs(inst).map(|(_, value)| value)).any(|value| vregs.get(value).is_some());
-            if let Some(Residual::ExecWindow(w) | Residual::GuardDynamic(w)) = op.residual()
-                && names_vreg
-            {
-                let w = stencils.effective(w);
-                if usable_skips(stencils, &*w).is_empty() {
-                    return Some("a vreg operand of a window op with no stencil");
-                }
-            }
             step(ssa, vregs, inst, &mut live);
         }
     }
@@ -198,10 +180,10 @@ fn unlowerable(ssa: &Ssa, vregs: &Vregs, liveness: &Liveness, stencils: &mut Ste
 impl<'src, 'intern> Specializer<'src, 'intern> {
     /// The region's blocks, `blocks` with their frames' offsets, as SSA lowers them, if it can.
     /// See Note [SSA lowering].
-    pub(super) fn lower(&mut self, blocks: &[(BlockId, usize)], ssa: &Ssa) -> Result<Lowered, &'static str> {
+    pub(super) fn lower(&self, blocks: &[(BlockId, usize)], ssa: &Ssa) -> Result<Lowered, &'static str> {
         let vregs = Vregs::new(ssa);
         let liveness = Liveness::new(ssa, &vregs);
-        if let Some(why) = unlowerable(ssa, &vregs, &liveness, &mut self.jctx.stencils) {
+        if let Some(why) = unlowerable(ssa, &vregs, &liveness) {
             return Err(why);
         }
         let mut units: Vec<Unit> = blocks

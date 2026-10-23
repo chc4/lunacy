@@ -2804,6 +2804,10 @@ impl<'src, 'intern> Vm<'src, 'intern> {
         let (spec, state, r_vals) = self.execute(gc, owner, _G, clos, args, intern);
         #[cfg(all(feature = "counters", not(test)))] {
             println!("counters after run {:?} instructions {:?}", state.counters, spec.count());
+            #[cfg(feature = "jit")]
+            if spec.jctx.lowers {
+                println!("ssa lowering {:?}", spec.jctx.lowerings);
+            }
         }
         #[cfg(feature = "tracing")]
         {

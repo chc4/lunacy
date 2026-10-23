@@ -1362,6 +1362,8 @@ pub struct JitContext {
     /// Whether a region's code is lowered from its SSA (`LUNACY_JIT=ssa`), where it can be, for
     /// comparison with the template JIT's. See Note [SSA lowering].
     pub lowers: bool,
+    /// The regions lowered, and those not by why not, with their blocks.
+    pub lowerings: std::collections::BTreeMap<&'static str, (usize, usize)>,
 }
 
 #[derive(Copy, Clone)]
@@ -1736,7 +1738,7 @@ impl BlockPlan {
     /// compiled.
     fn entry_window(&self, from: &Cache) -> Cache {
         let none = Cache::default();
-        Cache::entry(self.entry.unpack(), self.unboxed, if self.rises { &none } else { from }, &self.dirty, &self.live)
+        Cache::entry(self.entry.unpack(), self.unboxed, if self.rises { &none } else { from }, &self.dirty, from, &self.live)
     }
 }
 
@@ -2012,7 +2014,9 @@ impl JitContext {
                 Ok("streaming") => None,
                 _ => Some(Policy::from_env()),
             },
-            lowers: std::env::var("LUNACY_JIT").as_deref() == Ok("ssa"),
+            // Code lowered from SSA runs its window ops only as stencils.
+            lowers: COPIES && std::env::var("LUNACY_JIT").as_deref() == Ok("ssa"),
+            lowerings: Default::default(),
         };
         jctx.emit_snapshot_code();
         jctx
@@ -2743,13 +2747,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             ("lowered", u64::from(lowered.is_ok()).into()),
             ("why", lowered.as_ref().err().copied().unwrap_or("").into()),
         ]);
-        match lowered {
-            Ok(lowered) => Some(lowered),
-            Err(why) => {
-                debug!("the region entered at block {} isn't lowered from its SSA: {why}", entry.0);
-                None
-            }
+        let tally = self.jctx.lowerings.entry(lowered.as_ref().err().copied().unwrap_or("lowered")).or_default();
+        *tally = (tally.0 + 1, tally.1 + blocks.len());
+        if let Err(why) = &lowered {
+            debug!("the region entered at block {} isn't lowered from its SSA: {why}", entry.0);
         }
+        lowered.ok()
     }
 
     fn select_region(&self, root: BlockId) -> std::collections::HashSet<BlockId, FxBuildHasher> {
@@ -3075,6 +3078,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let mut starts = Vec::new();
         let mut step_of = Vec::new();
         let mut leaving = Vec::new();
+        // The step at which the block before leaves into this one, code following its jump.
+        let mut entered_at = None;
         for (pos, &b) in trace.iter().enumerate() {
             let unit = &units[b];
             let residuals = &unit.residuals;
@@ -3098,6 +3103,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     Rise { reads: reads.into(), writes: writes.into() }
                 }),
                 live_in[b].clone(),
+                entered_at.take(),
             ));
             let mut of = vec![None; residuals.len()];
             let mut offset = unit.offset;
@@ -3106,8 +3112,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
                     steps.push(Step::Kill(slots_from(end, offset).into()));
                 }
+                // Past the jump the trace goes on through, they die on the block's other path.
                 if let Some(kills) = unit.kills.get(off).filter(|kills| !kills.is_empty()) {
-                    steps.push(Step::Kill(kills.clone()));
+                    steps.push(if flow.is_some_and(|flow| off > flow) { Step::Forget(kills.clone()) } else { Step::Kill(kills.clone()) });
                 }
                 dies = results_end(residuals, off).or(dies);
                 let at = offset;
@@ -3141,6 +3148,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     Residual::Jump(_) | Residual::PatchableJump(_) | Residual::Select(_) | Residual::Branch { .. } => {
                         for target in jump_targets(res) {
                             if Some(off) == flow && Some(target) == next {
+                                entered_at = Some(steps.len());
                                 continue;
                             }
                             match position(target).filter(|&at| at <= pos) {
@@ -3199,7 +3207,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             .enumerate()
             .map(|(pos, &b)| {
                 let start = starts[pos];
-                let rises = !plan.trivial && matches!(steps[start], Step::Start(Some(_), _));
+                let rises = !plan.trivial && matches!(steps[start], Step::Start(Some(_), ..));
                 (ids[b], BlockPlan { entry: Packed::pack(&plan.windows[start]), unboxed: plan.unboxed[start], dirty: plan.dirty[start].clone(), rises, placed: placed(&step_of[pos]), live: live_in[b].clone() })
             })
             .collect();
@@ -4490,6 +4498,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         }
                         // No stencil to copy: call the op's body on the stack.
                         None => {
+                            // A value with no stack home there means the window allocation is wrong.
+                            let framed = Framed::new(&**w, offset.get());
+                            assert!(framed.slots().iter().all(|&key| key < SLOT_KEYS), "{} run on the stack with an SSA value's operand: {:?}", w.name(), framed.slots());
                             let stores = alloc.flush();
                             let counted = window_count!(self.jctx, ops, stores);
                             window_dump!(self.jctx, "      no stencil: flush {}, then call window_interp{counted}", emits_line(&stores));
