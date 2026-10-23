@@ -698,14 +698,14 @@ flamegraph benchmark times='10' ref='' freq='997' features='unsafe perf':
     # `-Z build-std`, which `cargo flamegraph` takes from the environment.
     export CARGO_UNSTABLE_BUILD_STD=core,std,panic_abort
     if [ -z "{{ref}}" ]; then
-        (cd working && {{SAMPLED}} cargo flamegraph -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "{{features}}" --bin bench -- {{benchmark}}.bin {{times}})
+        (cd working && {{SAMPLED}} cargo flamegraph --no-inline -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "{{features}}" --bin bench -- {{benchmark}}.bin {{times}})
         firefox -new-tab working/flamegraph.svg || true
     else
         dir=target/compare/{{ref}}
         just _compare-worktree {{ref}}
         bin=$(realpath working/{{benchmark}}.bin)
         svg=$(realpath working)/flamegraph-{{ref}}.svg
-        (cd $dir && {{SAMPLED}} cargo flamegraph -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "{{features}}" --bin bench -o $svg -- $bin {{times}})
+        (cd $dir && {{SAMPLED}} cargo flamegraph --no-inline -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "{{features}}" --bin bench -o $svg -- $bin {{times}})
     fi
 
 # Each of `profiles` (perf.data files, as `flamegraph` records them) by what spent its cycles
@@ -736,15 +736,15 @@ flamegraph-vs ref benchmark times='10' freq='997' top='25':
     bin=$(realpath working/{{benchmark}}.bin)
     dir=target/compare/{{ref}}
     just _compare-worktree {{ref}}
-    (cd $dir && {{SAMPLED}} cargo flamegraph -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "unsafe perf" --bin bench -o $here/flamegraph-{{benchmark}}-{{ref}}.svg -- $bin {{times}})
+    (cd $dir && {{SAMPLED}} cargo flamegraph --no-inline -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "unsafe perf" --bin bench -o $here/flamegraph-{{benchmark}}-{{ref}}.svg -- $bin {{times}})
     mv $dir/perf.data working/perf-{{benchmark}}-{{ref}}.data
-    (cd working && {{SAMPLED}} cargo flamegraph -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "unsafe perf" --bin bench -o flamegraph-{{benchmark}}.svg -- {{benchmark}}.bin {{times}})
+    (cd working && {{SAMPLED}} cargo flamegraph --no-inline -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "unsafe perf" --bin bench -o flamegraph-{{benchmark}}.svg -- {{benchmark}}.bin {{times}})
     mv working/perf.data working/perf-{{benchmark}}.data
     # `head` closing the pipe early isn't a failure.
     set +o pipefail
     for data in working/perf-{{benchmark}}-{{ref}}.data working/perf-{{benchmark}}.data; do
         echo "== $data"
-        perf report -i $data --no-children -g none --sort sym --stdio 2>/dev/null | grep '%' | head -n {{top}}
+        perf report -i $data --no-children -g none --no-inline --sort sym --stdio 2>/dev/null | grep '%' | head -n {{top}}
     done
 
 # `flamegraph` over HYPERFINES, or `runs` (`benchmark:times`) if named, sampling at `freq` Hz: for each run,
