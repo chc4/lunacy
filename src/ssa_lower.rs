@@ -181,6 +181,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     /// The region's blocks, `blocks` with their frames' offsets, as SSA lowers them, if it can.
     /// See Note [SSA lowering].
     pub(super) fn lower(&self, blocks: &[(BlockId, usize)], ssa: &Ssa) -> Result<Lowered, &'static str> {
+        // The window names values by the slots naming them; until SSA values are names too, no
+        // region's code is lowered.
+        if !blocks.is_empty() {
+            return Err("SSA values aren't window names yet");
+        }
         let vregs = Vregs::new(ssa);
         let liveness = Liveness::new(ssa, &vregs);
         if let Some(why) = unlowerable(ssa, &vregs, &liveness) {

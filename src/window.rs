@@ -361,10 +361,10 @@ pub trait Window: std::fmt::Debug {
         unreachable!("{} touches no cells", self.name())
     }
     /// The operands its stencils take and give as unboxed doubles, in their
-    /// window registers' paired XMM registers: bit `i` for operand `i`. See
-    /// Note [Unboxed doubles].
-    fn doubles(&self) -> u8 {
-        0
+    /// window registers' paired XMM registers, by index. See Note [Unboxed
+    /// doubles].
+    fn doubles(&self) -> crate::bitset::BitSet {
+        crate::bitset::BitSet::default()
     }
     /// The same op on `operands` in place of its own, as `new` takes them.
     fn with_operands(&self, operands: &[usize]) -> Rc<dyn Window> {
@@ -820,8 +820,8 @@ macro_rules! windowed {
     (@to_stack double, $v:expr) => { unsafe { $crate::lboxed::LBoxed::from_arith($v) } };
     (@unbox boxed, $w:ident, $x:ident, $at:expr) => {};
     (@unbox double, $w:ident, $x:ident, $at:expr) => { $x[$at] = unsafe { $w[$at].as_double() } };
-    (@bit boxed, $i:expr) => { 0u8 };
-    (@bit double, $i:expr) => { (1u8 << ($i)) };
+    (@double boxed) => { false };
+    (@double double) => { true };
     (@sort
         [$kind:ident $mem:ident $(#[$meta:meta])* $name:ident, [$($cap:ident : $cty:ty),*], [$($cp:ident : $cpt:ty),*], |$owner:ident, $state:ident, $base:ident| $body:block [$($cold:block)?] [$($guard:ident)?] $tagp:ident $tagl:tt]
         [$(($in:ident, $ii:expr, $if:ident))*] [$(($out:ident, $oi:expr, $of:ident))*] [$($acc:ident)*] ($arity:expr)
@@ -984,7 +984,12 @@ macro_rules! windowed {
                 ::smallvec::smallvec![$($crate::window::Capture::to_bits(self.$cap)),*]
             }
             fn arity(&self) -> usize { Self::ARITY }
-            fn doubles(&self) -> u8 { 0 $(| $crate::window::windowed!(@bit $if, $ii))* $(| $crate::window::windowed!(@bit $of, $oi))* }
+            fn doubles(&self) -> $crate::bitset::BitSet {
+                let mut doubles = $crate::bitset::BitSet::default();
+                $(doubles.set($ii, $crate::window::windowed!(@double $if));)*
+                $(doubles.set($oi, $crate::window::windowed!(@double $of));)*
+                doubles
+            }
             fn twin(&self) -> Option<std::rc::Rc<dyn $crate::window::Window>> { <Self as $crate::window::Twin>::twin(self) }
             fn fuse(&self, operand: usize, producer: &dyn $crate::window::Window) -> Option<$crate::window::Fused> { <Self as $crate::window::Fuse>::fuse(self, operand, producer) }
             fn as_any(&self) -> &dyn std::any::Any { self }
@@ -2307,7 +2312,7 @@ mod check {
             unsafe { enter(exec, state, base, before, x) };
             // An unboxed output, boxed as the JIT boxes it.
             let (boxed, unboxed) = unsafe { (*c.out, *c.xout) };
-            let outputs = (0..op.arity()).filter(|&i| op.accesses()[i].writes() && op.doubles() & 1 << i != 0).fold(0u8, |m, i| m | 1 << i);
+            let outputs = (0..op.arity()).filter(|&i| op.accesses()[i].writes() && op.doubles().contains(i)).fold(0u8, |m, i| m | 1 << i);
             let native: [u64; WINDOW] = core::array::from_fn(|i| if outputs & 1 << i != 0 { unboxed[i].wrapping_sub(LBoxed::NUMBER_TAG) } else { boxed[i] });
             let interp: [u64; WINDOW] = core::array::from_fn(|i| after[i].bits());
             assert_eq!(native, interp, "{}: copy&patched stencil disagrees with the interpreter", op.name());
