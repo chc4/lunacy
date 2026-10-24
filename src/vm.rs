@@ -443,13 +443,46 @@ pub struct InternedHasher {
     hasher: FxBuildHasher,
 }
 
-// A plain `FxBuildHasher` wrapper; the interned-string precomputed-hash
-// optimization lives in `LCanon`'s `Hash` impl.
+/// Whether `T` and `U` are one type, lifetimes aside.
+const fn type_eq<T: ?Sized, U: ?Sized>() -> bool {
+    trait TypeEq<U: ?Sized> {
+        const VALUE: bool;
+    }
+    impl<T: ?Sized, U: ?Sized> TypeEq<U> for T {
+        default const VALUE: bool = false;
+    }
+    impl<T: ?Sized> TypeEq<T> for T {
+        const VALUE: bool = true;
+    }
+    <T as TypeEq<U>>::VALUE
+}
+
+/// The hasher of tables' keys. An interned string's hash, and its bytes' hash, is the one it was
+/// interned with. See Note [Canonical values].
 impl std::hash::BuildHasher for InternedHasher {
     type Hasher = <FxBuildHasher as BuildHasher>::Hasher;
 
     fn build_hasher(&self) -> Self::Hasher {
         self.hasher.build_hasher()
+    }
+
+    #[inline(always)]
+    fn hash_one<T: Hash>(&self, x: T) -> u64 {
+        // SAFETY: each cast is to `T` itself, as `type_eq` found.
+        let key = if type_eq::<T, LCanon<'_, '_>>() {
+            Some(unsafe { *(&x as *const T).cast::<LCanon<'_, '_>>() })
+        } else if type_eq::<T, &LCanon<'_, '_>>() {
+            Some(unsafe { **(&x as *const T).cast::<&LCanon<'_, '_>>() })
+        } else {
+            None
+        };
+        if let Some(key) = key && let LValue::InternedString(s) = key.boxed().unbox() {
+            return s.hash;
+        }
+        if type_eq::<T, StringBytes<'_>>() {
+            return FxBuildHasher::default().hash_one(unsafe { &*(&x as *const T).cast::<StringBytes<'_>>() }.0);
+        }
+        self.hasher.hash_one(x)
     }
 }
 
@@ -1010,7 +1043,8 @@ impl<'src, 'intern> crate::gc::CellKind for TLCell<TlcOwner, Userdata<'src, 'int
 //
 // Hashing agrees with that equality: an interned string hashes by its precomputed content
 // hash (so strings spread by content, not by arena address), everything else by its bits.
-// Equal bits give equal hashes.
+// Equal bits give equal hashes. A table's hasher takes an interned string's precomputed hash
+// as its hash, and an owned string's bytes hash to the same value.
 /// A string's bytes as a hash key: equal to the interned string of those bytes,
 /// and hashed as it is (`intern_bytes`). See Note [Canonical values].
 struct StringBytes<'b>(&'b [u8]);
