@@ -512,8 +512,7 @@ const WINDOW_REGS: [u8; WINDOW + 1] = [
     8, /* r8 */ 9, /* r9 */ 11, /* r11 */ 0, /* rax */
 ];
 
-/// An entry of the pool emitted after a compiled region's code, a multiple of 8
-/// bytes.
+/// An entry of a compiled region's pool, a multiple of 8 bytes. See Note [JIT buffer layout].
 enum PoolEntry {
     Value(u64),
     /// The absolute address of a label.
@@ -525,6 +524,17 @@ enum PoolEntry {
     /// an `i32`. See Note [Cold stencils].
     /// With the op's name and captures, for disassembly.
     Record([DynamicLabel; EXITS], SmallVec<[DynamicLabel; 4]>, &'static str, Captures),
+}
+
+impl PoolEntry {
+    /// How many bytes of the pool it takes.
+    fn len(&self) -> usize {
+        match self {
+            PoolEntry::Value(_) | PoolEntry::Address(_) => 8,
+            PoolEntry::Snapshot(snapshot) => snapshot.len(),
+            PoolEntry::Record(exits, values, ..) => (8 * exits.len() + 4 * values.len()).next_multiple_of(8),
+        }
+    }
 }
 
 /// A window flush, which `flush_snapshot` does. See Note [Snapshots].
@@ -552,12 +562,19 @@ impl Snapshot {
             bytes.extend(u16::try_from(reg + if unboxed { WINDOW } else { 0 }).unwrap().to_le_bytes());
         }
         bytes.resize(bytes.len().next_multiple_of(8), 0);
+        debug_assert_eq!(bytes.len(), self.len());
         bytes
+    }
+
+    /// The length of its pool bytes.
+    fn len(&self) -> usize {
+        (8 + 4 + 4 * self.stores.len()).next_multiple_of(8)
     }
 }
 
-/// The pool of a compiled region: its entries in order, each equal value once;
-/// and its code off every hot path, laid out after its blocks.
+/// A compiled region's pool. It holds its entries in order, each equal value once, and its code
+/// off every hot path. The entries go at the buffer's end and the code after the region's blocks.
+/// See Note [JIT buffer layout].
 #[derive(Default)]
 struct Pool {
     entries: Vec<(DynamicLabel, PoolEntry)>,
@@ -1201,6 +1218,16 @@ fn splat_owning(ops: &mut Assembler, body: &Body, name: &'static str, captures: 
     owned
 }
 
+// Note [JIT buffer layout]
+// ~~~~~~~~~~~~~~~~~~~~~~~~
+// The JIT buffer holds code from its start and data from its end. Each region's code goes after
+// the code before it, and the pool its code reads goes below the pools before it. Data never
+// shares a cache line with code, so a load of a constant doesn't miss in L1d on a line L1i holds. The buffer is small enough that its code reaches any
+// pool rip-relative. Neither end may grow into the other.
+//
+// A pool's entries are multiples of 8 bytes, placed down from an 8 byte aligned end, so every entry
+// is 8 byte aligned.
+
 /// The JIT code buffer's size. `immediate_jit` compiles every block that runs,
 /// each as its own region, so it gets twice as much; `gas` checks its gas before
 /// every residual, which takes about as much code as the residuals, so 4 times.
@@ -1217,6 +1244,8 @@ pub struct JitContext {
     pub pending: BTreeMap<BlockId, Pending>,
     pub stencils: Stencils,
     pub used: usize,
+    /// The bytes of the pools at the buffer's end. See Note [JIT buffer layout].
+    pooled: usize,
     /// The buffer's size (`jit_size`).
     size: usize,
     /// The shared code of an exit through a snapshot. See Note [Snapshots].
@@ -1677,6 +1706,7 @@ impl JitContext {
             // `LUNACY_JIT_PADDING` bytes are left unused at the buffer's start,
             // to time the same code at other places in its cache lines.
             used: std::env::var("LUNACY_JIT_PADDING").map_or(0, |bytes| bytes.parse().expect("LUNACY_JIT_PADDING: a number of bytes")),
+            pooled: 0,
             size,
             exit_snapshot: 0,
             perf_map,
@@ -1819,22 +1849,45 @@ impl JitContext {
         ptr
     }
 
-    // Reserve memory in the JIT buffer
+    /// The address of offset `at` in the buffer.
+    fn address(&self, at: usize) -> usize {
+        let buf = self.memory.take();
+        let address = buf.as_ptr() as usize + at;
+        self.memory.set(buf);
+        address
+    }
+
+    /// The end of the buffer the pools are placed down from, 8 bytes aligned. See Note [JIT
+    /// buffer layout].
+    fn top(&self) -> usize {
+        self.size & !7
+    }
+
+    /// Reserve `len` bytes of code, after the code already reserved.
     fn reserve(&mut self, len: usize) {
-        assert!(self.used + len < self.size, "JIT code past the end of its buffer");
+        assert!(self.used + len + self.pooled <= self.top(), "JIT code reaching the pools at the end of its buffer");
         self.used += len;
     }
 
-    // Commit contents 
+    /// Reserve `len` bytes of pool below the pools already reserved, and return their offset in the
+    /// buffer. See Note [JIT buffer layout].
+    fn reserve_pool(&mut self, len: usize) -> usize {
+        assert!(self.used + self.pooled + len <= self.top(), "a JIT pool reaching the code at the start of its buffer");
+        self.pooled += len;
+        self.top() - self.pooled
+    }
+
+    /// Whether the `len` bytes at offset `at` in the buffer are reserved, as code or as pool.
+    fn reserved(&self, at: usize, len: usize) -> bool {
+        at + len <= self.used || (at >= self.top() - self.pooled && at + len <= self.top())
+    }
+
+    /// Write `contents` at `ptr`, in reserved memory.
     fn commit(&mut self, ptr: JitPtr, contents: &[u8]) -> Option<*mut u8> {
         let mut mutable = self.memory.take().make_mut().unwrap();
-        #[cfg(debug_assertions)]
-        {
-            assert!(ptr.0 >= mutable.as_mut_ptr());
-            assert!(ptr.0 <= unsafe { mutable.as_mut_ptr().add(self.used) });
-            assert!(unsafe { ptr.0.add(contents.len()) } <= unsafe { mutable.as_mut_ptr().add(self.used) });
-        }
-        let ptr = unsafe { mutable.as_mut_ptr().offset(ptr.0.offset_from(mutable.as_mut_ptr())) };
+        let at = unsafe { ptr.0.offset_from(mutable.as_mut_ptr()) };
+        debug_assert!(at >= 0 && self.reserved(at as usize, contents.len()), "committing outside reserved memory");
+        let ptr = unsafe { mutable.as_mut_ptr().offset(at) };
         unsafe { core::slice::from_raw_parts_mut(ptr, contents.len()).copy_from_slice(contents) };
         self.memory.set(mutable.make_exec().unwrap());
         Some(ptr)
@@ -1852,7 +1905,7 @@ impl JitContext {
     fn patch(&mut self, at: usize, bytes: &[u8]) {
         let mut mutable = self.memory.take().make_mut().unwrap();
         let start = mutable.as_mut_ptr() as usize;
-        assert!(at >= start && at + bytes.len() <= start + self.used, "patching outside committed code");
+        assert!(at >= start && self.reserved(at - start, bytes.len()), "patching outside committed code");
         unsafe { core::slice::from_raw_parts_mut(at as *mut u8, bytes.len()).copy_from_slice(bytes) };
         self.memory.set(mutable.make_exec().unwrap());
     }
@@ -2127,43 +2180,47 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         );
         self.jctx.reserve(ops.offset().0 - epilogue.0);
 
-        let pool_start = ops.offset();
-        // Its address aligned, not just its offset in the region: a region starts wherever the
-        // buffer's last code ended, and a misaligned 8 byte entry splits cache lines.
-        pad(&mut ops, base.0 as usize, 8);
-        jit_note!(self.jctx, ops, "{}", crate::disasm::POOL);
-        // Records last: their displacements are to value entries, which are
-        // then placed.
+        // The pool goes at the buffer's end. Its entries' labels are defined where they land, so
+        // finalize resolves the code's references to them. Records go last, since their
+        // displacements are to value entries placed before them. See Note [JIT buffer layout].
         let (records, entries): (Vec<_>, Vec<_>) = pool.entries.into_iter().partition(|(_, entry)| matches!(entry, PoolEntry::Record(..)));
-        for (label, entry) in entries.into_iter().chain(records) {
-            let bytes = match entry {
-                PoolEntry::Value(value) => value.to_le_bytes().to_vec(),
+        let entries: Vec<_> = entries.into_iter().chain(records).collect();
+        let pool_len = entries.iter().map(|(_, entry)| entry.len()).sum();
+        let pool_offset = self.jctx.reserve_pool(pool_len);
+        let pool_at = self.jctx.address(pool_offset);
+        let mut at = pool_at - base.0 as usize;
+        for (label, entry) in &entries {
+            ops.labels_mut().define_dynamic(*label, AssemblyOffset(at)).expect("a pool entry defined once");
+            at += entry.len();
+        }
+        let mut pool_bytes = Vec::with_capacity(pool_len);
+        #[cfg(feature = "jit_disasm")]
+        let mut pool_notes = vec![(0, crate::disasm::POOL.to_string())];
+        for (label, entry) in entries {
+            match entry {
+                PoolEntry::Value(value) => pool_bytes.extend(value.to_le_bytes()),
                 PoolEntry::Address(target) => {
                     let offset = ops.labels().resolve_dynamic(target).expect("pool entry for a placed label");
-                    ((base.0 as usize + offset.0) as u64).to_le_bytes().to_vec()
+                    pool_bytes.extend(((base.0 as usize + offset.0) as u64).to_le_bytes());
                 }
-                PoolEntry::Snapshot(snapshot) => snapshot.bytes(),
+                PoolEntry::Snapshot(snapshot) => pool_bytes.extend(snapshot.bytes()),
                 PoolEntry::Record(exits, values, _name, _captures) => {
-                    jit_note!(self.jctx, ops, "site record of {_name}: captures {:x?}", _captures.as_slice());
-                    let mut bytes = Vec::new();
+                    #[cfg(feature = "jit_disasm")]
+                    pool_notes.push((pool_bytes.len(), format!("site record of {_name}: captures {:x?}", _captures.as_slice())));
                     for exit in exits {
                         let offset = ops.labels().resolve_dynamic(exit).expect("a record for a placed site");
-                        bytes.extend(((base.0 as usize + offset.0) as u64).to_le_bytes());
+                        pool_bytes.extend(((base.0 as usize + offset.0) as u64).to_le_bytes());
                     }
-                    // Placed here, as every entry is 8 bytes aligned.
-                    let here = ops.offset().0 as isize;
+                    let here = ops.labels().resolve_dynamic(label).expect("a placed record").0 as isize;
                     for value in values {
                         let at = ops.labels().resolve_dynamic(value).expect("a record's value placed before it").0 as isize;
-                        bytes.extend(i32::try_from(at - here).expect("a pool within i32 of its records").to_le_bytes());
+                        pool_bytes.extend(i32::try_from(at - here).expect("a pool within i32 of its records").to_le_bytes());
                     }
-                    bytes.resize(bytes.len().next_multiple_of(8), 0);
-                    bytes
+                    pool_bytes.resize(pool_bytes.len().next_multiple_of(8), 0);
                 }
-            };
-            dynasm!(ops ; =>label);
-            ops.extend(&bytes);
+            }
         }
-        self.jctx.reserve(ops.offset().0 - pool_start.0);
+        debug_assert_eq!(pool_bytes.len(), pool_len);
 
         debug!("drained pending");
         let patchables: Vec<(BlockId, usize, usize, usize, Cache)> = std::mem::take(&mut self.jctx.region_patchables).into_iter()
@@ -2173,6 +2230,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             .map(|(proto, entry)| (proto, ops.labels().resolve_dynamic(entry).expect("a frame size's entry placed").0))
             .collect();
         let buf = ops.finalize().unwrap();
+        self.jctx.commit(JitPtr(pool_at as *const u8), &pool_bytes);
         let Some(slab) = self.jctx.commit(base, buf.as_slice()) else { panic!() };
         for (proto, at) in frames {
             self.jctx.frame_sites.entry(proto).or_default().push(slab as usize + at);
@@ -2203,7 +2261,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             (source, line)
         };
         #[cfg(feature = "jit_disasm")]
-        self.jctx.disasm.committed(slab as usize, buf.len(), format!("region entered at block {}, function {source}:{line}", id.0));
+        {
+            self.jctx.disasm.committed(slab as usize, buf.len(), format!("region entered at block {}, function {source}:{line}", id.0));
+            for (at, note) in pool_notes {
+                self.jctx.disasm.note(at, note);
+            }
+            self.jctx.disasm.committed(pool_at, pool_len, format!("pool of the region entered at block {}", id.0));
+        }
 
         // Every address of the region named: by its block, or by the region.
         #[cfg(feature = "perf")]
