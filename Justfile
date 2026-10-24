@@ -1274,6 +1274,16 @@ perf-stat-vs ref benchmark times='10' runs='5' profile='unsafe' events='task-clo
         target/compare/{{ref}}/target/{{profile}}/bench working/{{benchmark}}.bin {{times}} > /dev/null
     {{TIMED}} perf stat -r {{runs}} -e {{events}} \
         ./target/{{profile}}/bench working/{{benchmark}}.bin {{times}} > /dev/null
+# Hardware counters (`perf stat`) for LuaJIT's interpreter (`luajit -joff`) and this
+# checkout's unsafe build on one benchmark, each run as `hyperfine` runs it and repeated
+# `runs` times: whether we do more work than an interpreter, or stall more doing it.
+perf-stat-luajit benchmark times='10' runs='5' events='task-clock,cycles,instructions,branches,branch-misses,L1-dcache-load-misses,L1-icache-load-misses': unsafe-compile
+    just _luac {{benchmark}}
+    just _luajitc {{benchmark}}
+    {{TIMED}} perf stat -r {{runs}} -e {{events}} \
+        luajit -joff bench.lua -- working/{{benchmark}}.luajit.bin {{times}} > /dev/null
+    {{TIMED}} perf stat -r {{runs}} -e {{events}} \
+        ./target/unsafe/bench working/{{benchmark}}.bin {{times}} > /dev/null
 # `perf-stat-vs` over HYPERFINES (tools/perf_stat_vs.py): instructions, branches
 # and cycles of revision `ref`'s build of `profile` and this checkout's on each
 # run, `runs` times each: the work done, apart from layout.
