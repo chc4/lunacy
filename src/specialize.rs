@@ -7253,7 +7253,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // metatables].
             let chained = chains && next.is_none() && nil
                 && ctx.chain_depth(href) < MAX_CHAIN
-                && tab.as_ref().is_some_and(|tab| tab.index_table(owner).is_some());
+                && tab.as_ref().is_some_and(|tab| tab.index_table(owner, &state.index_key).is_some());
             // A load never finds nil through a hash key: another table reaching it may
             // have a metatable.
             let usable = match next {

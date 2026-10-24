@@ -746,33 +746,34 @@ impl<'src, 'intern> Tc<Table<'src, 'intern>> {
     /// `t[key]` as Lua reads it: its raw value, or else its metatable's
     /// `__index` table's, chained, as far as Lua follows one. See Note [Table
     /// metatables].
-    pub fn index(&self, owner: &Owner, key: &LBoxed<'src, 'intern>, intern: &'intern internment::Arena<IStr<'src>>) -> LBoxed<'src, 'intern> {
+    /// `t[key]`, down its `__index` chain. `index_key` is the interned `__index`.
+    pub fn index(&self, owner: &Owner, key: &LBoxed<'src, 'intern>, index_key: &LCanon<'src, 'intern>, intern: &'intern internment::Arena<IStr<'src>>) -> LBoxed<'src, 'intern> {
         let value = self.get(owner, key, intern).unwrap_or(LBoxed::NIL);
         if value.bits() != LBoxed::NIL.bits() || self.ro(owner).metatable.is_none() {
             return value;
         }
-        self.index_chain(owner, key, intern)
+        self.index_chain(owner, key, index_key, intern)
     }
 
     /// `index` past a table that lacks the key and has a metatable.
-    fn index_chain(&self, owner: &Owner, key: &LBoxed<'src, 'intern>, intern: &'intern internment::Arena<IStr<'src>>) -> LBoxed<'src, 'intern> {
-        let mut tab = self.clone();
+    fn index_chain(&self, owner: &Owner, key: &LBoxed<'src, 'intern>, index_key: &LCanon<'src, 'intern>, intern: &'intern internment::Arena<IStr<'src>>) -> LBoxed<'src, 'intern> {
+        let Some(mut tab) = self.index_table(owner, index_key) else { return LBoxed::NIL };
         // Lua 5.1's `MAXTAGLOOP`.
         for _ in 0..100 {
             let value = tab.get(owner, key, intern).unwrap_or(LBoxed::NIL);
             if value.bits() != LBoxed::NIL.bits() {
                 return value;
             }
-            let Some(next) = tab.index_table(owner) else { return LBoxed::NIL };
+            let Some(next) = tab.index_table(owner, index_key) else { return LBoxed::NIL };
             tab = next;
         }
         unimplemented!("loop in gettable")
     }
 
     /// Its metatable's `__index`, if it's a table: where a key it lacks is
-    /// looked up next. See Note [Table metatables].
-    pub fn index_table(&self, owner: &Owner) -> Option<Tc<Table<'src, 'intern>>> {
-        let index = self.ro(owner).metatable.as_ref()?.get_string(owner, b"__index");
+    /// looked up next. `index_key` is the interned `__index`. See Note [Table metatables].
+    pub fn index_table(&self, owner: &Owner, index_key: &LCanon<'src, 'intern>) -> Option<Tc<Table<'src, 'intern>>> {
+        let index = self.ro(owner).metatable.as_ref()?.ro(owner).hash.get(index_key).copied().unwrap_or(LBoxed::NIL);
         match index.unbox() {
             LValue::Nil => None,
             LValue::Table(next) => Some(next),
@@ -1309,20 +1310,20 @@ impl<'src, 'intern> LValue<'src, 'intern> {
         Some(Gc::string(&s))
     }
 
-    pub fn gettable(&self, owner: &mut Owner, index: Cow<'_, LValue<'src, 'intern>>, intern: &'intern internment::Arena<IStr<'src>>) -> LValue<'src, 'intern> {
+    /// `self[index]`. `index_key` is the interned `__index`.
+    pub fn gettable(&self, owner: &mut Owner, index: Cow<'_, LValue<'src, 'intern>>, index_key: &LCanon<'src, 'intern>, intern: &'intern internment::Arena<IStr<'src>>) -> LValue<'src, 'intern> {
         let val_b = match self {
             LValue::Table(tab) => {
                 debug!("table {:?}", tab);
                 let key = LBoxed::box_lvalue(index.into_owned());
-                tab.index(owner, &key, intern).unbox()
+                tab.index(owner, &key, index_key, intern).unbox()
             },
             // Its metatable's `__index` table's field, raw.
             LValue::Userdata(u) => {
-                let index_key = LCanon::new(LBoxed::box_lvalue(InternString::intern(intern, "__index")), intern);
                 let key = LBoxed::box_lvalue(index.into_owned());
-                match u.ro(owner).index_table(owner, &index_key) {
-                    Some(tab) => tab.index(owner, &key, intern).unbox(),
-                    None if u.ro(owner).metatable().is_some_and(|mt| mt.ro(owner).hash.contains_key(&index_key)) => unimplemented!("__index of a userdata that isn't a table"),
+                match u.ro(owner).index_table(owner, index_key) {
+                    Some(tab) => tab.index(owner, &key, index_key, intern).unbox(),
+                    None if u.ro(owner).metatable().is_some_and(|mt| mt.ro(owner).hash.contains_key(index_key)) => unimplemented!("__index of a userdata that isn't a table"),
                     None => LValue::Nil,
                 }
             },

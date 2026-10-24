@@ -243,7 +243,7 @@ pub fn emit_loadnil(a: usize, b: usize) -> impl Coroutine<ResumeArg, Yield = Yie
 /// stencil calling it with its window live needn't save the window around the
 /// call. See Notes [Table metatables] and [Cold stencils].
 extern "rust-cold" fn index_value<'src, 'intern>(owner: &mut Owner, state: &mut RunState<'src, 'intern>, receiver: LBoxed<'src, 'intern>, key: LBoxed<'src, 'intern>) -> LBoxed<'src, 'intern> {
-    LBoxed::box_lvalue(receiver.unbox().gettable(owner, Cow::Owned(key.unbox()), state.intern))
+    LBoxed::box_lvalue(receiver.unbox().gettable(owner, Cow::Owned(key.unbox()), &state.index_key, state.intern))
 }
 
 // A field through its hash key's witness.
@@ -425,12 +425,12 @@ fn gettable(a: usize, b: usize, c: usize) -> ResidualExec {
         debug!("gettable {:?}", &kc);
         let val_b = state.vals[state.base + b as usize].unbox();
         state.vals[state.base + a as usize] = match val_b {
-            LValue::Table(tab) => tab.index(owner, &LBoxed::box_lvalue(kc.into_owned()), state.intern),
+            LValue::Table(tab) => tab.index(owner, &LBoxed::box_lvalue(kc.into_owned()), &state.index_key, state.intern),
             LValue::InternedString(_) | LValue::OwnedString(_) => {
                 let key = LBoxed::box_lvalue(kc.into_owned());
                 state.strings.get(owner, &key, state.intern).unwrap_or(LBoxed::NIL)
             },
-            _ => LBoxed::box_lvalue(val_b.gettable(owner, kc, state.intern)),
+            _ => LBoxed::box_lvalue(val_b.gettable(owner, kc, &state.index_key, state.intern)),
         };
     })).writing(&[a])
 }
