@@ -1,5 +1,4 @@
-//! A region's residuals in SSA form, with Phis and Upsilons. See Note [Region SSA] and
-//! docs/jit-ssa.md.
+//! A region's residuals in SSA form, with Phis and Upsilons. See Note [Region SSA].
 
 use std::collections::{HashMap, VecDeque};
 use std::ops::Range;
@@ -17,15 +16,15 @@ use crate::window::{Access, Memory, Slots};
 // A region's SSA names the value of each of its frame's stack slots, and of its state, at every
 // point of its code. Its state is everything a residual may observe or change besides those slots:
 // the heap, upvalues' cells, the interpreter's frames. State is linear. A residual that may change
-// it uses the state before it and defines the next, so effects keep their order. A bailout uses
-// every slot and the state, so the interpreter it resumes in sees what the residuals before it
-// left.
+// it uses the state before it and defines the next, so effects keep their order. An exit leaves the
+// region. It uses every slot and the state, so the code that runs next sees what the residuals
+// before it left.
 //
-// Code from outside a region enters it only at its exposed blocks: its entry and its loop headers.
-// Any other block is entered only from inside its region, and another region reaching it copies it.
-// Every cycle passes through an exposed block, so copying stops there. Each exposed block has a
-// virtual entry before it, which defines every variable as it is on entry and stores it into the
-// block's Phis.
+// Code from outside a region enters it only at its exposed blocks, which are its entry and its loop
+// headers. Only these get JIT labels. Another region sees no code for any other block, so it
+// compiles that block as it would any new one. Every cycle passes through an exposed block, so a
+// region has finitely many blocks. Each exposed block has a virtual entry before it, which defines
+// every variable as it is on entry and stores it into the block's Phis.
 //
 // A guard's side exit is the residual after it. So a block is split into segments at each guard,
 // and dominance is over segments: a value defined past a guard is not available at its side exit.
@@ -43,7 +42,8 @@ use crate::window::{Access, Memory, Slots};
 // rewriting as it goes, so nothing is edited in place and what the walk doesn't reach is gone. A
 // value keeps naming what it named across the copy, so a rewrite must keep each use dominated by
 // its definition: removing an edge always does, and an edge added must reach only what its source
-// dominates or store into the Phis it reaches.
+// dominates or store into the Phis it reaches. Passes hold their rewrites until such a copy applies
+// them all. A guard and its side exit are rewritten together, and nothing goes before a side exit.
 
 /// A variable: a slot of the region's frame, or its state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -95,8 +95,8 @@ pub enum JitResidual {
     Phi(Var),
     /// Stores the value it uses into the shadow variable of `phi`, which it doesn't use.
     Upsilon { phi: Value },
-    /// A bailout to the interpreter at `at`, using every variable: an edge leaving the region, or a
-    /// thunk, whose code its forcing may later link in place of the exit, or a trip.
+    /// Leaves the region at `at`, using every variable. A thunk's exit may later be linked to the
+    /// code its forcing compiles.
     Exit { at: Location, thunk: bool },
     /// Nothing: what a removed instruction is replaced by, which a rebuild drops.
     Nop,
@@ -147,12 +147,11 @@ impl JitResidual {
         matches!(self, JitResidual::Exit { .. }) || self.residual().is_some_and(ends_segment)
     }
 
-    /// Whether it leaves the region, observing every slot's memory: an exit, or a residual that
-    /// bails out (`bails_out`).
+    /// Whether it leaves the region, observing every slot's memory.
     pub fn leaves(&self) -> bool {
         match self {
             JitResidual::Exit { .. } => true,
-            JitResidual::Residual(res) | JitResidual::Bailing { res, .. } => bails_out(res),
+            JitResidual::Residual(res) | JitResidual::Bailing { res, .. } => leaves_region(res),
             _ => false,
         }
     }
@@ -207,7 +206,7 @@ pub enum NodeKind {
     /// The virtual entry of an exposed block.
     Entry(BlockId),
     Ebb(Ebb),
-    /// An edge leaving the region, to the block: a bailout.
+    /// An edge leaving the region, to the block.
     Exit(BlockId),
     /// A block on the edge between two nodes, which code placed on the edge goes in.
     Edge { from: NodeId, to: NodeId },
@@ -249,14 +248,9 @@ pub enum Reach {
     Leaves,
 }
 
-/// Where an edge to a block goes, by whether the block is selected for the region, has code, and
-/// is exposed by its region. A block with code that isn't exposed is copied into this region.
-pub fn reach(selected: bool, compiled: bool, exposed: bool) -> Reach {
-    match (compiled, exposed) {
-        (true, false) => Reach::Inside,
-        (false, _) if selected => Reach::Inside,
-        _ => Reach::Leaves,
-    }
+/// Where an edge to a block goes. It stays in the region only to a selected block with no JIT label.
+pub fn reach(selected: bool, labelled: bool) -> Reach {
+    if selected && !labelled { Reach::Inside } else { Reach::Leaves }
 }
 
 /// The blocks of the region entered at `entry`, with frame offset `offset`: those its edges
@@ -377,7 +371,7 @@ struct Touch {
     /// It may read and write every variable.
     opaque: bool,
     /// It leaves the region, reading every variable.
-    bailout: bool,
+    leaves: bool,
 }
 
 impl Touch {
@@ -403,7 +397,7 @@ impl Touch {
             defs.extend(0..vars);
             return;
         }
-        if self.bailout {
+        if self.leaves {
             uses.extend(0..vars);
             return;
         }
@@ -436,7 +430,7 @@ impl Touch {
 
 /// Whether a residual leaves the region itself: a thunk, a trip, a return, a tail call, or a
 /// patchable jump, which a trip can unlink into an exit (Note [Watched tables]).
-fn bails_out(res: &Residual) -> bool {
+fn leaves_region(res: &Residual) -> bool {
     matches!(res, Residual::Thunk(_) | Residual::Tripped(_) | Residual::Ret(..) | Residual::TailCall { .. } | Residual::PatchableJump(_))
 }
 
@@ -499,9 +493,9 @@ fn touch(res: &Residual, at: usize) -> Touch {
             }
         }
         res if keeps_frame(res) => touch.state = Some(Access::Update),
-        // Each edge leaving the region is a bailout of its own, an exit node.
+        // Each edge leaving the region is an exit node of its own.
         Residual::Jump(_) | Residual::Select(_) | Residual::Branch { .. } => {}
-        res if bails_out(res) => touch.bailout = true,
+        res if leaves_region(res) => touch.leaves = true,
         _ => touch.opaque = true,
     }
     touch
@@ -1291,7 +1285,7 @@ pub(crate) struct Inserted {
 }
 
 /// Rewrites of a graph, held until a rebuild copies the graph applying them all in one walk. See
-/// Note [Region SSA] and docs/jit-ssa-rewriter.md.
+/// Note [Region SSA].
 #[derive(Default)]
 pub struct Rewriter {
     pub(crate) actions: Vec<(InstId, Action)>,
@@ -1647,9 +1641,7 @@ impl Ssa {
         (enter, exit)
     }
 
-    /// The guard rules a rebuild keeps: no residual before a guard's side exit, a guard removed or made
-    /// another op only with its side exit, and nothing made a guard but by inserting it with its
-    /// side exit. See docs/jit-ssa-rewriter.md.
+    /// Asserts the rebuild keeps each guard with its side exit. See Note [Region SSA].
     fn check_guards<'r>(&self, rewriter: &'r Rewriter, action: impl Fn(InstId) -> Option<&'r Action>, before: &(Vec<u32>, Vec<usize>)) {
         let first_residual = |node: NodeId| self.insts_of(node).find(|&inst| self.insts[inst].op.is_residual());
         for node in 0..self.nodes.len() {
@@ -2193,7 +2185,7 @@ impl Ssa {
             };
             let succs = list(&mut self.succs(node).iter().map(|edge| edge.to.to_string()));
             let labels = list(&mut self.succs(node).iter().map(|edge| if edge.label.is_empty() { "-".to_string() } else { edge.label.to_string() }));
-            let bailout = matches!(n.kind, NodeKind::Exit(_))
+            let leaves = matches!(n.kind, NodeKind::Exit(_))
                 || self.insts_of(node).any(|inst| self.insts[inst].op.leaves());
             instant("ssa", "node", &[
                 ("graph", graph.into()),
@@ -2205,7 +2197,7 @@ impl Ssa {
                 ("idom", self.idom[node].into()),
                 ("succs", succs.as_str().into()),
                 ("labels", labels.as_str().into()),
-                ("bailout", (bailout as u64).into()),
+                ("leaves", (leaves as u64).into()),
             ]);
             for (position, inst) in self.insts_of(node).enumerate() {
                 let defs = list(&mut self.defs(inst).map(|(var, value)| format!("{value}:{var}")));
@@ -2475,7 +2467,7 @@ mod tests {
     }
 
     #[test]
-    fn state_orders_effects_and_bailouts() {
+    fn state_orders_effects_and_exits() {
         let residuals = [exec(Store::new(&[0])), exec(Load::new(&[1])), exec(Copy::new(&[1, 2])), thunk()];
         let ssa = build(&[block(0, &residuals)]);
         ssa.verify();
@@ -2535,18 +2527,17 @@ mod tests {
     }
 
     #[test]
-    fn unexposed_code_is_copied() {
+    fn labelled_blocks_leave() {
         let entry = [Residual::Jump(BlockId(1))];
-        let copied = [exec(Copy::new(&[0, 1])), Residual::Jump(BlockId(2))];
-        let exposed = [thunk()];
-        let all = [&entry[..], &copied[..], &exposed[..]];
-        let blocks = discover(BlockId(0), 0, |id| (id.0, all[id.0], Equal::from([])), |id| reach(false, id.0 != 0, id.0 == 2));
+        let selected = [exec(Copy::new(&[0, 1])), Residual::Jump(BlockId(2))];
+        let labelled = [thunk()];
+        let all = [&entry[..], &selected[..], &labelled[..]];
+        let blocks = discover(BlockId(0), 0, |id| (id.0, all[id.0], Equal::from([])), |id| reach(true, id.0 == 2));
         assert_eq!(blocks.iter().map(|b| b.id).collect::<Vec<_>>(), vec![BlockId(0), BlockId(1)]);
         assert_eq!(blocks.iter().map(|b| b.targets.clone()).collect::<Vec<_>>(), vec![vec![Some(1)], vec![None]]);
         let ssa = Ssa::build(&blocks);
         ssa.verify();
-        // The jump into the other region's exposed block is a bailout: an exit node using every
-        // variable, after the jump.
+        // The jump to a labelled block leaves the region through an exit node using every variable.
         let node = segment(&ssa, 1, 0);
         assert!(ssa.uses(residual(&ssa, node, 1)).is_empty());
         let exit = ssa.nodes.iter().position(|n| n.kind == NodeKind::Exit(BlockId(2))).unwrap();
@@ -2555,8 +2546,8 @@ mod tests {
         assert!(matches!(ssa.insts[exit].op, JitResidual::Exit { at: Location(BlockId(2), 0), thunk: false }));
         assert_eq!(ssa.uses(exit).len(), ssa.vars.len());
         assert_eq!(used(&ssa, exit, Var::Slot(1)), defined(&ssa, residual(&ssa, node, 0), Var::Slot(1)));
-        assert_eq!(reach(true, false, false), Reach::Inside);
-        assert_eq!(reach(false, false, false), Reach::Leaves);
+        assert_eq!(reach(true, false), Reach::Inside);
+        assert_eq!(reach(false, false), Reach::Leaves);
     }
 
     /// A block's residual instructions, in order.

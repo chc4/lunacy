@@ -1306,9 +1306,6 @@ pub struct JitContext {
     /// The loop headers of the region being compiled, which start aligned
     /// (`LOOP_ALIGN`) with feature `align_loops`.
     region_headers: std::collections::HashSet<BlockId, FxBuildHasher>,
-    /// The blocks a region exposes, which other regions enter rather than copy. See Note [Region
-    /// SSA].
-    exposed: std::collections::HashSet<BlockId, FxBuildHasher>,
     /// How many regions' SSA has been traced, which numbers the next.
     #[cfg(feature = "tracing")]
     ssa_regions: u64,
@@ -1997,7 +1994,6 @@ impl JitContext {
             frame_sites: HashMap::default(),
             region_frames: Vec::new(),
             region_headers: Default::default(),
-            exposed: Default::default(),
             #[cfg(feature = "tracing")]
             ssa_regions: 0,
             #[cfg(feature = "tracing")]
@@ -2274,7 +2270,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // We may have already JIT this block, if it was jumped to by another block
         // first. In that case we just have to jump to it.
         let mut successor = None;
-        let lowered = if self.jctx.blocks.contains_key(&id) { None } else { self.region_ssa(id, offset) };
+        // A region's SSA is built only to lower it.
+        let lowered = if self.jctx.blocks.contains_key(&id) || !self.jctx.lowers { None } else { self.region_ssa(id, offset) };
         if let Some(block) = self.jctx.blocks.get(&id) {
             debug_assert_eq!((block.depth, block.offset), (depth, offset), "a region entered at another depth than its block's code");
             // Load the window the block is entered with.
@@ -2742,7 +2739,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 });
                 (block.pc, &block.instructions[..], equal)
             },
-            |block| crate::ssa::reach(jctx.region_set.as_ref().is_none_or(|set| set.contains(&block)), jctx.blocks.contains_key(&block), jctx.exposed.contains(&block)),
+            |block| crate::ssa::reach(jctx.region_set.as_ref().is_none_or(|set| set.contains(&block)), jctx.blocks.contains_key(&block)),
         );
         let ssa = crate::ssa::Ssa::build(&region);
         #[cfg(debug_assertions)]
@@ -2750,7 +2747,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         debug!("SSA of the region entered at block {}:\n{ssa}", entry.0);
         #[cfg(feature = "tracing")]
         ssa.trace(traced, "build", line);
-        self.jctx.exposed.extend(ssa.exposed.iter().copied());
         use crate::ssa_passes::{dead_defs, fixpoint, forward_loads, fusions, licm, snapshot_stores, trivial_phis};
         let ssa = fixpoint(ssa, &[trivial_phis, forward_loads, fusions, licm, snapshot_stores, dead_defs], |ssa| {
             #[cfg(debug_assertions)]
@@ -2761,9 +2757,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         });
         #[cfg(feature = "tracing")]
         crate::tracing::end("ssa", "construction", &[("region", traced.into())]);
-        if !self.jctx.lowers {
-            return None;
-        }
         let blocks: Vec<(BlockId, usize)> = region.iter().map(|block| (block.id, block.offset)).collect();
         let lowered = match self.jctx.lowerings.get("lowered") {
             Some(&(regions, _)) if regions >= self.jctx.lowerable => Err("past LUNACY_JIT=ssa:N"),

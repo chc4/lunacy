@@ -143,13 +143,12 @@ The specializer's are also views, one column per argument:
       each SSA graph of a region a pass left (`build` makes the first): the
       graph's number, the region's, the function's line and the region's entry
       block. A region's graphs follow each other in its passes' order.
-  ssa_node(ts, graph, node, kind, block, start, end, idom, succs, labels, bailout)
+  ssa_node(ts, graph, node, kind, block, start, end, idom, succs, labels, leaves)
       each node of a graph: the `start`, a virtual `entry` of an exposed block,
       an `ebb`, the residuals `start..end` of `block`, or an `exit`, an edge
-      leaving the region to `block`, a bailout; its immediate dominator
-      and its successors (space separated), each edge's label as the `graph`
-      feature labels it (`-` for none), and whether it bails out of the region:
-      an exit, or a node with a thunk, trip, return, tail call or patchable jump.
+      leaving the region to `block`; its immediate dominator and its successors
+      (space separated), each edge's label as the `graph` feature labels it
+      (`-` for none), and whether it leaves the region.
   ssa_inst(ts, graph, node, position, defs, op, uses)
       each instruction of a node, at `position` in it: the values it defines, each
       `value:variable`, what it does, and the values it uses. `tools/ssa_graph.py`
@@ -194,7 +193,7 @@ VIEWS = {
     'jit_tier_up': ['block', 'entered_from', 'recent', 'exited', 'forced'],
     'jit_region': ['root', 'reached', 'selected', 'root_weight', 'under_1', 'under_10', 'under_25', 'under_50', 'under_100'],
     'ssa_rebuild': ['graph', 'region', 'pass', 'line', 'entry', 'nodes', 'insts'],
-    'ssa_node': ['graph', 'node', 'kind', 'block', 'start', 'end', 'idom', 'succs', 'labels', 'bailout'],
+    'ssa_node': ['graph', 'node', 'kind', 'block', 'start', 'end', 'idom', 'succs', 'labels', 'leaves'],
     'ssa_inst': ['graph', 'node', 'position', 'defs', 'op', 'uses'],
     'ssa_lowered': ['region', 'line', 'entry', 'blocks', 'lowered', 'why'],
 }

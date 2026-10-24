@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """The SSA graphs of JIT regions, from a trace the `tracing` feature writes
-(`just trace`, working/lunacy.fxt). Each `ssa/rebuild` event starts a graph,
+(`LUNACY_JIT=ssa just trace`, working/lunacy.fxt). Only a run with
+LUNACY_JIT=ssa builds regions' SSA. Each `ssa/rebuild` event starts a graph,
 which the `ssa/node` and `ssa/inst` events after it fill (`ssa_rebuild`,
 `ssa_node` and `ssa_inst` in tools/trace_sql.py). A region's graphs, one per
 pass that rewrote it, are its rewrites in order.
@@ -59,7 +60,7 @@ def load(tp, graph):
         succs = [int(s) for s in (row.succs or '').split()]
         labels = ['' if label == '-' else label for label in (row.labels or '').split()]
         nodes[row.node] = {'kind': row.kind, 'block': row.block, 'start': row.start, 'end': row.end,
-                           'idom': row.idom, 'succs': succs, 'labels': labels, 'bailout': bool(row.bailout), 'insts': []}
+                           'idom': row.idom, 'succs': succs, 'labels': labels, 'leaves': bool(row.leaves), 'insts': []}
     for row in tp.query(f"SELECT * FROM ssa_inst WHERE graph = {graph} ORDER BY node, position"):
         defs = [re.fullmatch(r'(v\d+):(\S+)', d).groups() for d in (row.defs or '').split()]
         op = row.op or ''
@@ -69,7 +70,7 @@ def load(tp, graph):
 
 
 # The ops that leave the region, observing every slot's memory.
-BAILOUTS = {'thunk', 'exit', 'tripped', 'patchable_jump', 'ret', 'tail_call'}
+LEAVING = {'thunk', 'exit', 'tripped', 'patchable_jump', 'ret', 'tail_call'}
 
 # How values are named: a use by its value, a definition by its value and variable.
 NAMING = (lambda value: value), (lambda d: f"{d[0]}:{d[1]}")
@@ -172,9 +173,9 @@ def dot(nodes, naming, before):
     ops_before = {key(n): collections.Counter(i['op'] for i in n['insts']) for n in before.values()} if before else {}
     text = ['digraph ssa {', '  node [shape=box fontname="monospace" fontsize=10 margin=0.05];',
             '  edge [color="#59636e"];']
-    # A side exit, a node that only bails out, sits beside the node branching to it, so the code
-    # going on stays one straight column.
-    side = {node for node, n in nodes.items() if n['bailout'] and not n['succs']}
+    # A node that leaves the region and goes nowhere else is a side exit. It sits beside the node
+    # branching to it, so the code going on stays one straight column.
+    side = {node for node, n in nodes.items() if n['leaves'] and not n['succs']}
     for node, n in nodes.items():
         exits = [succ for succ in n['succs'] if succ in side]
         if exits and node not in side:
@@ -187,7 +188,7 @@ def dot(nodes, naming, before):
         else:
             new_ops = collections.Counter()
         border = ' color="#c8a400" penwidth=2' if before is not None and had is None else ''
-        if n['bailout']:
+        if n['leaves']:
             border = ' color="#cf222e" penwidth=2'
         group = '' if node in side else ' group=main'
         text.append(f'  n{node} [label={label(node, n, naming, new_ops)}{border}{group}];')
@@ -314,7 +315,7 @@ def main():
             counts[3] += 1
             rows = [(row.op or '', row.defs or '', row.uses or '') for row in tp.query(f"SELECT op, defs, uses FROM ssa_inst WHERE graph = {graph}")]
             # A store in a node that leaves the region is a snapshot entry, off the hot path.
-            exits = {row.node for row in tp.query(f"SELECT node FROM ssa_node WHERE graph = {graph} AND bailout = 1")}
+            exits = {row.node for row in tp.query(f"SELECT node FROM ssa_node WHERE graph = {graph} AND leaves = 1")}
             for row in tp.query(f"SELECT node FROM ssa_inst WHERE graph = {graph} AND op LIKE 'store %'"):
                 counts[4 if row.node in exits else 1] += 1
             defined_by = {d.split(':')[0]: op for op, defs, _ in rows for d in defs.split()}
@@ -329,7 +330,7 @@ def main():
             for op, defs, _ in rows:
                 if op.startswith('store '):
                     kinds = readers[defs.split(':')[0]]
-                    stored_for['only bailouts' if kinds and kinds <= BAILOUTS else 'others' if kinds else 'nothing'] += 1
+                    stored_for['only exits' if kinds and kinds <= LEAVING else 'others' if kinds else 'nothing'] += 1
             for op, _, _ in rows:
                 if op.startswith('load '):
                     counts[0] += 1

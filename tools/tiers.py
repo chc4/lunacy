@@ -15,7 +15,8 @@ samples in
   contract     the contraction: finding a version's duplicates, rebuilding
                origins and trimming what they replaced, evicting versions
   ssa          building a region's SSA form and running its passes over it, as
-               a region compiles (`lunacy::ssa`, `lunacy::ssa_passes`)
+               a region compiles with LUNACY_JIT=ssa (`lunacy::ssa`,
+               `lunacy::ssa_passes`)
   jit compile  compiling blocks to machine code (`Specializer::jit_compile`)
   gc           the collector, and `collectgarbage` running a full collection
   other        anything else: startup, loading the chunk, teardown
