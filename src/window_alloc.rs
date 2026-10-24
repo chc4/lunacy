@@ -8,7 +8,6 @@ use smallvec::SmallVec;
 use crate::bitset::BitSet;
 use crate::emitted::Emitted;
 use crate::trace::Slots;
-pub use crate::trace::{Keys, SLOT_KEYS};
 use crate::window::{Access, Window, WINDOW};
 
 // Note [Window allocation]
@@ -57,17 +56,6 @@ use crate::window::{Access, Window, WINDOW};
 // them.
 // The entry stub, for a block entered from the interpreter, loads its window
 // from the stack.
-//
-// A key past a frame's slots names an SSA value, which has no stack home and is
-// never dirty: a load of a slot into one, or a store of one into a slot, is a
-// `Move`, a rename. Planning decides where each goes: an op the planner places
-// that takes the register of an SSA value still live spills it to a spill slot,
-// the lowest free, which the plan records and code generation spills it to,
-// reading it back from there when it is next wanted in a register. A block's
-// entry window has the spill slot of each SSA value live into it that no
-// register holds, which the plan records too. A trace's block whose jump into
-// the next has code after it, a guard's other edge, carries its SSA values into
-// the next from the window at that jump.
 
 // Note [Parallel moves]
 // ~~~~~~~~~~~~~~~~~~~~~
@@ -131,10 +119,6 @@ pub enum Emit {
     /// Store `reg` to `slot`'s stack home, boxing it from its XMM half if
     /// `unboxed`.
     Store { slot: usize, reg: usize, unboxed: bool },
-    /// Load spill slot `spill` into `reg`, unboxing it into its XMM half if `unboxed`.
-    Reload { reg: usize, spill: u16, unboxed: bool },
-    /// Store `reg` to spill slot `spill`, boxing it from its XMM half if `unboxed`.
-    Spill { spill: u16, reg: usize, unboxed: bool },
     /// Copy `src` to `dst`, boxing or unboxing it if their halves differ.
     Move { dst: Loc, src: Loc },
     /// Run the op with its operands at `w[skip..]`.
@@ -160,8 +144,6 @@ impl std::fmt::Display for Emit {
         match *self {
             Emit::Load { reg, slot, unboxed } => write!(f, "{} <- [{slot}]", Loc { reg, unboxed }),
             Emit::Store { slot, reg, unboxed } => write!(f, "[{slot}] <- {}", Loc { reg, unboxed }),
-            Emit::Reload { reg, spill, unboxed } => write!(f, "{} <- s{spill}", Loc { reg, unboxed }),
-            Emit::Spill { spill, reg, unboxed } => write!(f, "s{spill} <- {}", Loc { reg, unboxed }),
             Emit::Move { dst, src } => write!(f, "{dst} <- {src}"),
             Emit::Op { skip } => write!(f, "op at w{skip}"),
             Emit::Emitted => write!(f, "emitted op"),
@@ -172,7 +154,7 @@ impl std::fmt::Display for Emit {
 impl Emit {
     fn cost(self) -> u32 {
         match self {
-            Emit::Load { .. } | Emit::Store { .. } | Emit::Reload { .. } | Emit::Spill { .. } => MEMORY_COST,
+            Emit::Load { .. } | Emit::Store { .. } => MEMORY_COST,
             Emit::Move { dst, src } if dst.unboxed != src.unboxed => CONVERT_COST,
             Emit::Move { .. } => MOVE_COST,
             Emit::Op { .. } | Emit::Emitted => 0,
@@ -193,46 +175,21 @@ fn same(equal: &[Option<u32>], a: usize, b: usize) -> bool {
     a == b || equal.get(a).copied().flatten().is_some_and(|class| equal.get(b).copied().flatten() == Some(class))
 }
 
-/// A `Placement` in two bytes per register, to keep per block, with `u16::MAX` for none.
+/// A `Placement` in a byte per register, to keep per block: a Lua frame has at
+/// most 250 slots, so a slot fits in a byte, with `u8::MAX` for none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Packed([u16; WINDOW]);
+pub struct Packed([u8; WINDOW]);
 
 impl Packed {
     pub fn pack(placement: &Placement) -> Packed {
-        Packed(placement.map(|key| match key {
-            None => u16::MAX,
-            Some(key) => u16::try_from(key).ok().filter(|&key| key != u16::MAX).expect("a key below 65535"),
+        Packed(placement.map(|slot| match slot {
+            None => u8::MAX,
+            Some(slot) => u8::try_from(slot).ok().filter(|&byte| byte != u8::MAX).expect("a frame slot below 255"),
         }))
     }
 
     pub fn unpack(self) -> Placement {
-        self.0.map(|key| (key != u16::MAX).then_some(key as usize))
-    }
-}
-
-/// A set of keys, as the window asks it.
-pub trait KeySet {
-    fn has(&self, key: usize) -> bool;
-}
-
-impl KeySet for Keys {
-    fn has(&self, key: usize) -> bool {
-        self.contains(key)
-    }
-}
-
-impl KeySet for Slots {
-    fn has(&self, key: usize) -> bool {
-        key < SLOT_KEYS && self.contains(key)
-    }
-}
-
-/// Every key past a frame's slots: the SSA values.
-pub struct Values;
-
-impl KeySet for Values {
-    fn has(&self, key: usize) -> bool {
-        key >= SLOT_KEYS
+        self.0.map(|byte| (byte != u8::MAX).then_some(byte as usize))
     }
 }
 
@@ -250,8 +207,6 @@ pub struct Cache {
     names: std::collections::BTreeMap<usize, u32>,
     /// Named slots whose stack home is stale.
     dirty: SmallVec<[usize; WINDOW]>,
-    /// The spill slot of each SSA value spilled. See Note [Window allocation].
-    spilled: std::collections::BTreeMap<usize, u16>,
     /// The id of the next value.
     next: u32,
 }
@@ -268,7 +223,7 @@ impl PartialEq for Cache {
             }).collect();
             let mut dirty = cache.dirty.to_vec();
             dirty.sort_unstable();
-            (regs, cache.unboxed.clone(), dirty, cache.spilled.clone())
+            (regs, cache.unboxed.clone(), dirty)
         };
         shape(self) == shape(other)
     }
@@ -288,10 +243,6 @@ impl std::fmt::Display for Cache {
             write!(f, "{sep}{}=[{}]", self.loc(reg), names.join(","))?;
             sep = " ";
         }
-        for (key, spill) in &self.spilled {
-            write!(f, "{sep}s{spill}=[{key}]")?;
-            sep = " ";
-        }
         write!(f, "}}")
     }
 }
@@ -301,9 +252,7 @@ impl Cache {
     /// slots `equal` says hold its slot's value. A slot is dirty if it is dirty in `from`, the
     /// window of the first jump to the block, or planned dirty in `dirty`. A clean value marked
     /// dirty is only stored again, so any slot can be.
-    ///
-    /// Each SSA value of `spilled` is in its spill slot.
-    pub fn entry(regs: Placement, unboxed: &BitSet, from: &Cache, dirty: &impl KeySet, equal: &[Option<u32>], spilled: &[(usize, u16)]) -> Cache {
+    pub fn entry(regs: Placement, unboxed: &BitSet, from: &Cache, dirty: &Slots, equal: &[Option<u32>]) -> Cache {
         let mut entry = Cache::default();
         entry.hold(&regs, |reg, _| unboxed.contains(reg));
         for reg in 0..WINDOW {
@@ -314,76 +263,8 @@ impl Cache {
                 }
             }
         }
-        entry.dirty = entry.names.keys().copied().filter(|&slot| slot < SLOT_KEYS && (from.dirty.contains(&slot) || dirty.has(slot))).collect();
-        entry.spilled = spilled.iter().copied().collect();
+        entry.dirty = entry.names.keys().copied().filter(|&slot| from.dirty.contains(&slot) || dirty.contains(slot)).collect();
         entry
-    }
-
-    /// The spill slots of a block's entry window, whose registers `regs` place: each SSA value of
-    /// `live` that `from` has and `regs` hold none of keeps its spill slot if `from` spilled it,
-    /// else takes the lowest free one.
-    fn entry_spills(regs: &Placement, from: &Cache, live: &Keys) -> SmallVec<[(usize, u16); 8]> {
-        let held = |key: usize| regs.contains(&Some(key));
-        let mut values: SmallVec<[usize; WINDOW]> = from.names.keys().chain(from.spilled.keys()).copied().filter(|&key| key >= SLOT_KEYS && live.contains(key) && !held(key)).collect();
-        values.sort_unstable();
-        values.dedup();
-        let mut spills: SmallVec<[(usize, u16); 8]> = values.iter().filter_map(|&key| Some((key, *from.spilled.get(&key)?))).collect();
-        for key in values {
-            if spills.iter().all(|&(k, _)| k != key) {
-                let spill = (0..).find(|&spill| spills.iter().all(|&(_, s)| s != spill)).expect("a free spill slot");
-                spills.push((key, spill));
-            }
-        }
-        spills
-    }
-
-    /// Whether the window has `key`'s value: a register holds it, or a spill slot.
-    pub fn has_value(&self, key: usize) -> bool {
-        self.value(key).is_some() || self.spilled.contains_key(&key)
-    }
-
-    /// The spill slot of SSA value `key`, if it is spilled.
-    pub fn spill_slot(&self, key: usize) -> Option<u16> {
-        self.spilled.get(&key).copied()
-    }
-
-    /// The lowest spill slot no SSA value is in.
-    fn free_spill(&self) -> u16 {
-        (0..).find(|spill| !self.spilled.values().any(|s| s == spill)).expect("a free spill slot")
-    }
-
-    /// Where `key`'s value is in memory: a slot's stack home, an SSA value's spill slot.
-    fn memory(&self, key: usize) -> Source {
-        if key < SLOT_KEYS {
-            return Source::Memory(key);
-        }
-        Source::Spill(self.spill_slot(key).unwrap_or_else(|| panic!("SSA value {key} in no register and no spill slot")))
-    }
-
-    /// Spill the SSA values `now` names whose values no register holds in `self`, the window
-    /// after, as `saving` says, each spilled into `saved` with its slot. One already spilled keeps
-    /// its slot.
-    fn save_lost(&mut self, now: &Cache, saving: &Saving, saved: &mut SmallVec<[(usize, u16); 4]>, emits: &mut SmallVec<[Emit; 16]>) {
-        for (reg, names) in now.values() {
-            let Some(value) = now.regs[reg] else { continue };
-            if self.regs.contains(&Some(value)) {
-                continue;
-            }
-            let keys: SmallVec<[usize; WINDOW]> = names.into_iter().filter(|&key| key >= SLOT_KEYS && self.value(key).is_none() && !self.spilled.contains_key(&key)).collect();
-            for key in keys {
-                let spill = match saving {
-                    Saving::Live { dying } if !dying.contains(key) => self.free_spill(),
-                    Saving::Planned(planned) => match planned.iter().find(|&&(k, _)| k == key) {
-                        Some(&(_, spill)) => spill,
-                        None => continue,
-                    },
-                    Saving::Live { .. } => continue,
-                };
-                emits.push(Emit::Spill { spill, reg, unboxed: now.unboxed.contains(reg) });
-                self.spilled.insert(key, spill);
-                saved.push((key, spill));
-            }
-        }
     }
 
     /// For each register, a slot naming the value it holds.
@@ -483,10 +364,9 @@ impl Cache {
     fn write(&mut self, reg: usize, slot: usize, unboxed: bool) {
         let value = self.fresh();
         self.names.insert(slot, value);
-        self.spilled.remove(&slot);
         self.regs[reg] = Some(value);
         self.unboxed.set(reg, unboxed);
-        if slot < SLOT_KEYS && !self.dirty.contains(&slot) {
+        if !self.dirty.contains(&slot) {
             self.dirty.push(slot);
         }
         self.prune();
@@ -526,23 +406,6 @@ struct Plan {
     skip: usize,
     emits: SmallVec<[Emit; 16]>,
     after: Cache,
-    /// The SSA values it spills, with their slots.
-    saved: SmallVec<[(usize, u16); 4]>,
-}
-
-/// Which SSA values the window spills when an op takes their registers: as the planner has it,
-/// all but those the op reads last, each into the lowest free spill slot, or as code generation
-/// has it, those the plan names, into the slots it names. See Note [Window allocation].
-#[derive(Debug, Clone)]
-pub enum Saving {
-    Live { dying: Keys },
-    Planned(SmallVec<[(usize, u16); 4]>),
-}
-
-impl Default for Saving {
-    fn default() -> Self {
-        Saving::Planned(SmallVec::new())
-    }
 }
 
 /// Allocates the window registers of a run of window residuals. See Note
@@ -552,10 +415,6 @@ pub struct WindowAlloc {
     /// Window registers in use: `ALLOCATED`, or fewer to test register pressure.
     width: usize,
     cache: Cache,
-    /// What it spills of the SSA values the next op takes the registers of.
-    saving: Saving,
-    /// What it spilled since last asked, with each spill slot.
-    saved: SmallVec<[(usize, u16); 4]>,
 }
 
 impl Default for WindowAlloc {
@@ -567,22 +426,12 @@ impl Default for WindowAlloc {
 impl WindowAlloc {
     fn with_width(width: usize) -> Self {
         assert!(width <= WINDOW);
-        WindowAlloc { width, cache: Cache::default(), saving: Saving::default(), saved: SmallVec::new() }
+        WindowAlloc { width, cache: Cache::default() }
     }
 
     /// Start a block entered with its window holding `cache`.
     pub fn entering(cache: Cache) -> Self {
         WindowAlloc { cache, ..Self::default() }
-    }
-
-    /// What to spill of the SSA values the next op takes the registers of.
-    pub fn set_saving(&mut self, saving: Saving) {
-        self.saving = saving;
-    }
-
-    /// The SSA values spilled since last asked, with their slots.
-    pub fn take_saved(&mut self) -> SmallVec<[(usize, u16); 4]> {
-        std::mem::take(&mut self.saved)
     }
 
     /// What the window holds now.
@@ -596,51 +445,19 @@ impl WindowAlloc {
     /// that don't take this edge.
     pub fn transfer(&self, to: &Cache) -> SmallVec<[Emit; 16]> {
         let now = &self.cache;
-        let mut emits: SmallVec<[Emit; 16]> = SmallVec::new();
-        // Every spill slot read before any is written: an SSA value the target wants in a register
-        // whose spill slot this transfer overwrites is first copied to one neither window uses,
-        // then values move between spill slots, then into them from registers.
-        let stored: SmallVec<[usize; WINDOW]> = now.dirty.iter().copied().filter(|slot| !to.dirty.contains(slot)).collect();
-        let mut moving: SmallVec<[(u16, u16); 4]> = SmallVec::new();
-        let mut spilling: SmallVec<[Emit; 4]> = SmallVec::new();
-        for (&key, &spill) in &to.spilled {
-            match now.source(key, false) {
-                Some(src) => spilling.push(Emit::Spill { spill, reg: src.reg, unboxed: src.unboxed }),
-                None => match now.spill_slot(key) {
-                    Some(from) if from == spill => {}
-                    Some(from) => moving.push((from, spill)),
-                    None => panic!("SSA value {key} the target has spilled is in no register and no spill slot"),
-                },
-            }
-        }
-        let mut moved: SmallVec<[(usize, u16); 4]> = SmallVec::new();
-        for key in to.regs().iter().flatten().copied().filter(|&key| key >= SLOT_KEYS && now.value(key).is_none()) {
-            let Some(from) = now.spill_slot(key).filter(|from| to.spilled.values().any(|s| s == from)) else { continue };
-            if moved.iter().any(|&(k, _)| k == key) {
-                continue;
-            }
-            let taken = |spill: u16| now.spilled.values().chain(to.spilled.values()).any(|&s| s == spill) || moved.iter().any(|&(_, s)| s == spill);
-            let spill = (0..).find(|&spill| !taken(spill)).expect("a free spill slot");
-            emits.push(Emit::Reload { reg: SCRATCH, spill: from, unboxed: false });
-            emits.push(Emit::Spill { spill, reg: SCRATCH, unboxed: false });
-            moved.push((key, spill));
-        }
-        while !moving.is_empty() {
-            let at = moving.iter().position(|&(_, to)| moving.iter().all(|&(from, _)| from != to)).expect("no cycle of spill slots");
-            let (from, spill) = moving.remove(at);
-            emits.push(Emit::Reload { reg: SCRATCH, spill: from, unboxed: false });
-            emits.push(Emit::Spill { spill, reg: SCRATCH, unboxed: false });
-        }
-        emits.extend(spilling);
-        emits.extend(stored.iter().map(|&slot| now.store(slot)));
+        let mut emits: SmallVec<[Emit; 16]> = now
+            .dirty
+            .iter()
+            .filter(|slot| !to.dirty.contains(slot))
+            .map(|&slot| now.store(slot))
+            .collect();
         let mut moves: SmallVec<[(Loc, Source); 8]> = SmallVec::new();
         let mut copies: SmallVec<[(Loc, Loc); WINDOW]> = SmallVec::new();
         for (reg, slot) in to.regs().iter().enumerate() {
             let Some(slot) = *slot else { continue };
             let dst = to.loc(reg);
             let src = if now.has(reg, slot) { Some(now.loc(reg)) } else { now.source(slot, dst.unboxed) };
-            let memory = || moved.iter().find(|&&(key, _)| key == slot).map_or_else(|| now.memory(slot), |&(_, spill)| Source::Spill(spill));
-            fill(&mut moves, &mut copies, dst, src, memory);
+            fill(&mut moves, &mut copies, dst, slot, src);
         }
         parallel_move(&mut moves, &mut emits);
         emits.extend(copies.into_iter().map(|(dst, src)| Emit::Move { dst, src }));
@@ -663,7 +480,6 @@ impl WindowAlloc {
             .map(|skip| self.plan(slots, accesses, &op.op.doubles(), &op.run(skip), Some(skip)))
             .min_by_key(|plan| (plan.cost, plan.overwritten, plan.skip))?;
         self.cache = plan.after;
-        self.saved.extend(plan.saved);
         Some(plan.emits)
     }
 
@@ -711,7 +527,6 @@ impl WindowAlloc {
         );
         let plan = self.plan(op.slots(), op.op.accesses(), &op.op.doubles(), regs, None);
         self.cache = plan.after;
-        self.saved.extend(plan.saved);
         plan.emits
     }
 
@@ -731,15 +546,12 @@ impl WindowAlloc {
         };
         let mut after = now.clone();
         after.hold(want, form);
-        let lost: SmallVec<[usize; WINDOW]> = now
+        let mut emits: SmallVec<[Emit; 16]> = now
             .dirty
             .iter()
-            .copied()
-            .filter(|&slot| now.value(slot).is_some_and(|value| !after.regs.contains(&Some(value))) && !rewritten(slot))
+            .filter(|&&slot| now.value(slot).is_some_and(|value| !after.regs.contains(&Some(value))) && !rewritten(slot))
+            .map(|&slot| now.store(slot))
             .collect();
-        let mut emits: SmallVec<[Emit; 16]> = lost.iter().map(|&slot| now.store(slot)).collect();
-        let mut saved = SmallVec::new();
-        after.save_lost(now, &self.saving, &mut saved, &mut emits);
         let mut moves: SmallVec<[(Loc, Source); 8]> = SmallVec::new();
         let mut copies: SmallVec<[(Loc, Loc); WINDOW]> = SmallVec::new();
         for (reg, &slot) in want.iter().enumerate() {
@@ -748,14 +560,13 @@ impl WindowAlloc {
             if now.holds(reg, slot, dst.unboxed) {
                 continue;
             }
-            fill(&mut moves, &mut copies, dst, now.source(slot, dst.unboxed), || after.memory(slot));
+            fill(&mut moves, &mut copies, dst, slot, now.source(slot, dst.unboxed));
         }
         parallel_move(&mut moves, &mut emits);
         emits.extend(copies.into_iter().map(|(dst, src)| Emit::Move { dst, src }));
         let named: SmallVec<[usize; WINDOW]> = after.names.keys().copied().collect();
         after.dirty.retain(|slot| named.contains(slot));
         self.cache = after;
-        self.saved.extend(saved);
         emits
     }
 
@@ -781,8 +592,7 @@ impl WindowAlloc {
         }
         if src != dst {
             self.cache.names.insert(dst, value);
-            self.cache.spilled.remove(&dst);
-            if dst < SLOT_KEYS && !self.cache.dirty.contains(&dst) {
+            if !self.cache.dirty.contains(&dst) {
                 self.cache.dirty.push(dst);
             }
             self.cache.prune();
@@ -791,17 +601,16 @@ impl WindowAlloc {
     }
 
     /// Store the dirty values of `slots`, which their registers keep, clean.
-    pub fn clean(&mut self, slots: &impl KeySet) -> SmallVec<[Emit; WINDOW]> {
-        let stores = self.cache.dirty.iter().filter(|&&slot| slots.has(slot)).map(|&slot| self.cache.store(slot)).collect();
-        self.cache.dirty.retain(|slot| !slots.has(*slot));
+    pub fn clean(&mut self, slots: &Slots) -> SmallVec<[Emit; WINDOW]> {
+        let stores = self.cache.dirty.iter().filter(|&&slot| slots.contains(slot)).map(|&slot| self.cache.store(slot)).collect();
+        self.cache.dirty.retain(|slot| !slots.contains(*slot));
         stores
     }
 
     /// Drop `slots` from the window without storing them: their values are dead.
-    pub fn forget(&mut self, slots: &impl KeySet) {
-        self.cache.names.retain(|&slot, _| !slots.has(slot));
-        self.cache.dirty.retain(|slot| !slots.has(*slot));
-        self.cache.spilled.retain(|&key, _| !slots.has(key));
+    pub fn forget(&mut self, slots: &Slots) {
+        self.cache.names.retain(|&slot, _| !slots.contains(slot));
+        self.cache.dirty.retain(|slot| !slots.contains(*slot));
         self.cache.prune();
     }
 
@@ -834,7 +643,7 @@ impl WindowAlloc {
         }
 
         // A displaced value no other register keeps has its dirty names stored, unless the op
-        // rewrites them, and its SSA values spilled as `saving` says.
+        // rewrites them.
         let mut emits = SmallVec::new();
         let mut overwritten = 0;
         for reg in regs.iter().copied().filter(|&reg| now.regs[reg].is_some()) {
@@ -851,8 +660,6 @@ impl WindowAlloc {
                 }
             }
         }
-        let mut saved = SmallVec::new();
-        after.save_lost(now, &self.saving, &mut saved, &mut emits);
 
         // Inputs into their registers in the forms the op takes them, as one parallel move; a
         // repeated input in another register copies its first use afterwards.
@@ -866,7 +673,7 @@ impl WindowAlloc {
             match (0..i).find(|&j| accesses[j].reads() && slots[j] == slot) {
                 Some(first) if regs[first] == regs[i] => {}
                 Some(first) => copies.push((dst, Loc { reg: regs[first], unboxed: doubles.contains(first) })),
-                None => moves.push((dst, now.source(slot, dst.unboxed).map_or_else(|| after.memory(slot), Source::Reg))),
+                None => moves.push((dst, now.source(slot, dst.unboxed).map_or(Source::Memory(slot), Source::Reg))),
             }
         }
         parallel_move(&mut moves, &mut emits);
@@ -878,15 +685,12 @@ impl WindowAlloc {
                 after.dirty.retain(|s| s != slot);
             }
         }
-        for (key, _) in slots.iter().zip(accesses).filter(|(_, a)| a.writes()) {
-            after.spilled.remove(key);
-        }
         let named: SmallVec<[usize; WINDOW]> = after.names.keys().copied().collect();
         for slot in &after.dirty {
             assert!(named.contains(slot), "dirty slot {slot} dropped without a store");
         }
         let cost = emits.iter().map(|&emit| emit.cost()).sum();
-        Plan { cost, overwritten, skip: skip.unwrap_or(0), emits, after, saved }
+        Plan { cost, overwritten, skip: skip.unwrap_or(0), emits, after }
     }
 }
 
@@ -1034,10 +838,10 @@ impl<'a> Framed<'a> {
 /// A step of a trace, for [`plan_trace`]: its blocks' residuals, as planning
 /// sees them.
 pub enum Step<'a> {
-    /// A block's start, continuing the trace from the step before it: its `Rise` if the edge into
-    /// it enters more frequent code, the classes of its slots' values, what is live into it, and
-    /// the step the block before leaves into it at if code after its jump comes first.
-    Start { rise: Option<Rise>, equal: Equal, live: Keys, entered: Option<usize> },
+    /// A block's start, continuing the trace from the step before it, with
+    /// its `Rise` if the edge into it enters more frequent code, and the
+    /// classes of its slots' values.
+    Start(Option<Rise>, Equal),
     /// A window op, and the `SKIP`s it can run at.
     Op(Framed<'a>, SmallVec<[usize; WINDOW]>),
     /// An inline guard testing `slot` in its register, if the window has one.
@@ -1046,21 +850,18 @@ pub enum Step<'a> {
     Flush,
     /// Slots whose dirty values are stored, kept in their registers: an op's memory may be their
     /// stack homes. See Note [Window memory].
-    Store(Keys),
+    Store(Slots),
     /// Slots whose values die, which the window drops without storing them: an inlined callee's
     /// frame past its arguments, its caller's dead temporaries, which it nils. See Note [Inlined
     /// calls].
-    Kill(Keys),
-    /// SSA values that die on the block's path after the jump its trace goes on through: the
-    /// window drops them, but they aren't dead on the trace, which reads on into the next block.
-    Forget(Keys),
+    Kill(Slots),
     /// A jump to the block starting at step `start`, earlier in the trace:
     /// an edge into it, reading its entry window.
     Back(usize),
     /// An edge leaving the trace into a block `reads` are live into, or that
     /// is entered with them: the trace's own continuation if `hot`, else a
     /// side exit (with none, into a block that never ran).
-    Exit { hot: bool, reads: Keys },
+    Exit { hot: bool, reads: Slots },
     /// A thunk the trace may leave through, storing the window: the code it lays out may read
     /// any slot.
     Leave,
@@ -1070,8 +871,8 @@ pub enum Step<'a> {
 /// block it enters that the more frequent code reads, and those that code
 /// writes. See Note [Trace allocation].
 pub struct Rise {
-    pub reads: Keys,
-    pub writes: Keys,
+    pub reads: Slots,
+    pub writes: Slots,
 }
 
 /// A planned trace. See Note [Trace allocation].
@@ -1083,11 +884,7 @@ pub struct TracePlan {
     /// Per block start, the registers its entry window has unboxed.
     pub unboxed: Vec<BitSet>,
     /// Per block start, the slots its entry window has dirty.
-    pub dirty: Vec<Keys>,
-    /// Per block start, the spill slots of its entry window's SSA values.
-    pub spilled: Vec<SmallVec<[(usize, u16); 8]>>,
-    /// Per op, the SSA values it spills, with their spill slots.
-    pub saves: Vec<SmallVec<[(usize, u16); 4]>>,
+    pub dirty: Vec<Slots>,
     /// Per `Exit`, the window the trace leaves along it.
     pub exits: Vec<Option<Cache>>,
     /// Whether it is a trivial trace, its blocks entered with the hint as it is.
@@ -1112,33 +909,10 @@ struct Ahead {
 }
 
 impl Ahead {
-    /// What lies ahead of each of `steps`, whose window is entered from `hint`.
-    fn new(steps: &[Step], hint: &Cache) -> Ahead {
-        // Every key a step or the hint names.
-        let keys = steps
-            .iter()
-            .filter_map(|s| match s {
-                Step::Op(op, _) => op.slots().iter().copied().max(),
-                Step::Read(key) => Some(*key),
-                Step::Exit { reads: keys, .. } | Step::Store(keys) | Step::Kill(keys) | Step::Forget(keys) => keys.last(),
-                Step::Start { rise, live, .. } => rise.as_ref().and_then(|rise| rise.reads.last().max(rise.writes.last())).max(live.last()),
-                _ => None,
-            })
-            .chain(hint.names.keys().copied())
-            .max()
-            .map_or(SLOT_KEYS, |last| (last + 1).max(SLOT_KEYS));
-        let mut ahead = Ahead { events: vec![Vec::new(); keys], forms: vec![Vec::new(); keys], leaves: vec![Vec::new(); keys], flushes: Vec::new(), backs: Vec::new(), blind: Vec::new() };
-        let mut renames: Vec<(usize, usize, usize)> = Vec::new();
+    fn new(steps: &[Step]) -> Ahead {
+        let mut ahead = Ahead { events: vec![Vec::new(); 256], forms: vec![Vec::new(); 256], leaves: vec![Vec::new(); 256], flushes: Vec::new(), backs: Vec::new(), blind: Vec::new() };
         for (step, s) in steps.iter().enumerate() {
             match s {
-                Step::Op(op, _) if is_move(op.op) && op.slots().iter().any(|&key| key >= SLOT_KEYS) => {
-                    // A rename between a slot and an SSA value: the form it reads in is its
-                    // destination's next, filled in once that is known.
-                    let (src, dst) = (op.slots()[0], op.slots()[1]);
-                    ahead.events[src].push((step, true));
-                    ahead.events[dst].push((step, false));
-                    renames.push((step, src, dst));
-                }
                 Step::Op(op, _) => {
                     if op.op.blind() {
                         ahead.blind.push(step);
@@ -1166,16 +940,8 @@ impl Ahead {
                 Step::Flush => ahead.flushes.push(step),
                 Step::Store(slots) => slots.iter().for_each(|slot| ahead.events[slot].push((step, true))),
                 Step::Kill(slots) => slots.iter().for_each(|slot| ahead.events[slot].push((step, false))),
-                Step::Forget(_) => {}
                 Step::Back(start) => ahead.backs.push((step, *start)),
-                Step::Start { .. } => {}
-            }
-        }
-        // Last first, so a chain of renames takes the form its last name is read in.
-        for &(step, src, dst) in renames.iter().rev() {
-            if let Some(unboxed) = ahead.next_form(dst, step) {
-                let forms = &mut ahead.forms[src];
-                forms.insert(forms.partition_point(|f| f.0 < step), (step, unboxed));
+                Step::Start(..) => {}
             }
         }
         ahead
@@ -1266,35 +1032,24 @@ fn worths(ahead: &Ahead, cache: &Cache, at: usize) -> String {
 pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> TracePlan {
     let _ = trace;
     assert!(width <= WINDOW);
-    let mut ahead = Ahead::new(steps, hint);
-    let trivial = steps.iter().all(|s| matches!(s, Step::Start { .. } | Step::Back(_) | Step::Exit { .. } | Step::Leave));
+    let mut ahead = Ahead::new(steps);
+    let trivial = steps.iter().all(|s| matches!(s, Step::Start(..) | Step::Back(_) | Step::Exit { .. } | Step::Leave));
     let mut plan = TracePlan {
         windows: vec![[None; WINDOW]; steps.len()],
         skips: vec![0; steps.len()],
         unboxed: vec![BitSet::default(); steps.len()],
-        dirty: vec![Keys::default(); steps.len()],
-        spilled: vec![SmallVec::new(); steps.len()],
-        saves: vec![SmallVec::new(); steps.len()],
+        dirty: vec![Slots::default(); steps.len()],
         exits: vec![None; steps.len()],
         trivial,
     };
-    let mut alloc = WindowAlloc { width, cache: hint.clone(), saving: Saving::default(), saved: SmallVec::new() };
-    // The steps a block's jump into the next comes before code after it, and the window there.
-    let leaves_at: Vec<usize> = steps.iter().filter_map(|s| match s {
-        Step::Start { entered, .. } => *entered,
-        _ => None,
-    }).collect();
-    let mut entered: Option<Cache> = None;
+    let mut alloc = WindowAlloc { width, cache: hint.clone() };
     for (step, s) in steps.iter().enumerate() {
-        if leaves_at.contains(&step) {
-            entered = Some(alloc.cache().clone());
-        }
         match s {
-            Step::Start { rise, equal, live, .. } => {
+            Step::Start(rise, equal) => {
                 let now = alloc.cache();
                 let worth = |slot: usize| ahead.worth(slot, step, now.dirty.contains(&slot));
                 let mut regs = [None; WINDOW];
-                let mut dirty = Keys::default();
+                let mut dirty = Slots::default();
                 // An entry window names one slot per register. Each value keeps its register under
                 // its first slot, and its other names take free registers. A name left without one
                 // is stored on the edge if dirty.
@@ -1307,7 +1062,7 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
                 };
                 // A slot the context knows holds a placed slot's value is named in its register.
                 let implied = |regs: &Placement, slot: usize| regs.iter().flatten().any(|&placed| placed != slot && same(equal, placed, slot));
-                let place = |regs: &mut Placement, dirty: &mut Keys, names: &[(usize, usize)]| {
+                let place = |regs: &mut Placement, dirty: &mut Slots, names: &[(usize, usize)]| {
                     let mut aliases: SmallVec<[usize; 16]> = SmallVec::new();
                     for &(reg, slot) in names {
                         if implied(regs, slot) {
@@ -1348,7 +1103,7 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
                         values.truncate(width);
                         let names: SmallVec<[(usize, usize); 16]> = values.iter().filter_map(|&(_, slot)| Some((now.position(slot)?, slot))).collect();
                         // Only the slots the entered code writes are dirty on entry.
-                        place(&mut regs, &mut Keys::default(), &names);
+                        place(&mut regs, &mut Slots::default(), &names);
                         for &(_, slot) in &values {
                             if now.position(slot).is_none() && !implied(&regs, slot) {
                                 put(&mut regs, slot, None);
@@ -1376,10 +1131,7 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
                     let form = if trivial { now.unboxed.contains(reg) } else { ahead.next_form(slot, step).unwrap_or(has) };
                     unboxed.set(reg, form);
                 }
-                // SSA values from the window of the edge into the block. See Note [Window allocation].
-                let spills = Cache::entry_spills(&regs, entered.take().as_ref().unwrap_or(now), live);
-                let entry = Cache::entry(regs, &unboxed, &Cache::default(), &dirty, equal, &spills);
-                plan.spilled[step] = spills;
+                let entry = Cache::entry(regs, &unboxed, &Cache::default(), &dirty, equal);
                 #[cfg(feature = "tracing")]
                 crate::tracing::instant("alloc", "start", &[
                     ("trace", trace.into()),
@@ -1389,23 +1141,59 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
                     ("worth", worths(&ahead, now, step).as_str().into()),
                     ("entry", format!("{entry}").as_str().into()),
                 ]);
-                alloc = WindowAlloc { width, cache: entry, saving: Saving::default(), saved: SmallVec::new() };
+                alloc = WindowAlloc { width, cache: entry };
                 ahead.entered(step, &regs, &unboxed);
                 plan.windows[step] = regs;
                 plan.unboxed[step] = unboxed;
                 plan.dirty[step] = dirty;
             }
-            Step::Op(..) => {
-                // Kills drop dead SSA values from the window, so each it has is live, but for those
-                // the op reads last, which the kill after it names.
-                let dying = match steps.get(step + 1) {
-                    Some(Step::Kill(dying)) => dying.clone(),
-                    _ => Keys::default(),
+            Step::Op(op, usable) if let Some(store) = renames(&alloc, op) => {
+                let emits = alloc.rename(op.slots()[0], op.slots()[1], store);
+                #[cfg(feature = "tracing")]
+                crate::tracing::instant("alloc", "op", &[
+                    ("trace", trace.into()),
+                    ("step", step.into()),
+                    ("name", "Move renamed".into()),
+                    ("emits", emits.iter().map(|emit| emit.to_string()).collect::<Vec<_>>().join("; ").as_str().into()),
+                    ("after", format!("{}", alloc.cache()).as_str().into()),
+                ]);
+                let _ = (emits, usable);
+                plan.windows[step] = alloc.cache().regs();
+                plan.skips[step] = if store { RENAME_STORE } else { RENAME };
+            }
+            Step::Op(op, usable) => {
+                // An emitted op's `skip` is its output's register. See Note [Emitted ops].
+                let (want, skip, regs) = match op.op {
+                    Op::Window(_) => {
+                        let (want, skip) = place(&alloc, &ahead, step, op, usable);
+                        (want, skip, op.run(skip))
+                    }
+                    Op::Emitted(_) => {
+                        let (want, out) = place_free(&alloc, &ahead, step, op);
+                        (want, out, op.placed(&want, out))
+                    }
                 };
-                alloc.set_saving(Saving::Live { dying });
-                plan_op(&mut alloc, &ahead, &mut plan, step, s, trace);
-                alloc.set_saving(Saving::default());
-                plan.saves[step] = alloc.take_saved();
+                #[cfg(feature = "tracing")]
+                let (before, worth) = (format!("{}", alloc.cache()), worths(&ahead, alloc.cache(), step));
+                let mut emits = alloc.reconcile(&want, op, &regs);
+                emits.extend(match op.op {
+                    Op::Window(_) => alloc.op(op, [skip]).expect("a placed op runs at its SKIP"),
+                    Op::Emitted(_) => alloc.emitted(op, &regs),
+                });
+                #[cfg(feature = "tracing")]
+                crate::tracing::instant("alloc", "op", &[
+                    ("trace", trace.into()),
+                    ("step", step.into()),
+                    ("name", op.op.name().into()),
+                    ("before", before.as_str().into()),
+                    ("worth", worth.as_str().into()),
+                    ("skip", skip.into()),
+                    ("emits", emits.iter().map(|emit| emit.to_string()).collect::<Vec<_>>().join("; ").as_str().into()),
+                    ("after", format!("{}", alloc.cache()).as_str().into()),
+                ]);
+                let _ = emits;
+                plan.windows[step] = want;
+                plan.skips[step] = skip;
             }
             Step::Flush => {
                 #[cfg(feature = "tracing")]
@@ -1415,17 +1203,7 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
             Step::Store(slots) => {
                 alloc.clean(slots);
             }
-            Step::Kill(slots) => {
-                #[cfg(feature = "tracing")]
-                crate::tracing::instant("alloc", "kill", &[
-                    ("trace", trace.into()),
-                    ("step", step.into()),
-                    ("keys", format!("{:?}", slots.iter().collect::<Vec<_>>()).as_str().into()),
-                    ("window", format!("{}", alloc.cache()).as_str().into()),
-                ]);
-                alloc.forget(slots);
-            }
-            Step::Forget(keys) => alloc.forget(keys),
+            Step::Kill(slots) => alloc.forget(slots),
             Step::Exit { hot, .. } => {
                 #[cfg(feature = "tracing")]
                 crate::tracing::instant("alloc", "exit", &[
@@ -1441,62 +1219,6 @@ pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> Tra
         }
     }
     plan
-}
-
-/// Plan the op at `step` of a trace: a `Move` done as a rename, or an op placed as `place` says.
-fn plan_op(alloc: &mut WindowAlloc, ahead: &Ahead, plan: &mut TracePlan, step: usize, s: &Step, trace: u64) {
-    let _ = trace;
-    match s {
-        Step::Op(op, usable) if let Some(store) = renames(alloc, op) => {
-            let emits = alloc.rename(op.slots()[0], op.slots()[1], store);
-            #[cfg(feature = "tracing")]
-            crate::tracing::instant("alloc", "op", &[
-                ("trace", trace.into()),
-                ("step", step.into()),
-                ("name", "Move renamed".into()),
-                ("emits", emits.iter().map(|emit| emit.to_string()).collect::<Vec<_>>().join("; ").as_str().into()),
-                ("after", format!("{}", alloc.cache()).as_str().into()),
-            ]);
-            let _ = (emits, usable);
-            plan.windows[step] = alloc.cache().regs();
-            plan.skips[step] = if store { RENAME_STORE } else { RENAME };
-        }
-        Step::Op(op, usable) => {
-            // An emitted op's `skip` is its output's register. See Note [Emitted ops].
-            let (want, skip, regs) = match op.op {
-                Op::Window(_) => {
-                    let (want, skip) = place(alloc, ahead, step, op, usable);
-                    (want, skip, op.run(skip))
-                }
-                Op::Emitted(_) => {
-                    let (want, out) = place_free(alloc, ahead, step, op);
-                    (want, out, op.placed(&want, out))
-                }
-            };
-            #[cfg(feature = "tracing")]
-            let (before, worth) = (format!("{}", alloc.cache()), worths(ahead, alloc.cache(), step));
-            let mut emits = alloc.reconcile(&want, op, &regs);
-            emits.extend(match op.op {
-                Op::Window(_) => alloc.op(op, [skip]).expect("a placed op runs at its SKIP"),
-                Op::Emitted(_) => alloc.emitted(op, &regs),
-            });
-            #[cfg(feature = "tracing")]
-            crate::tracing::instant("alloc", "op", &[
-                ("trace", trace.into()),
-                ("step", step.into()),
-                ("name", op.op.name().into()),
-                ("before", before.as_str().into()),
-                ("worth", worth.as_str().into()),
-                ("skip", skip.into()),
-                ("emits", emits.iter().map(|emit| emit.to_string()).collect::<Vec<_>>().join("; ").as_str().into()),
-                ("after", format!("{}", alloc.cache()).as_str().into()),
-            ]);
-            let _ = emits;
-            plan.windows[step] = want;
-            plan.skips[step] = skip;
-        }
-        _ => unreachable!("an op's step"),
-    }
 }
 
 /// Whether the op is a `Move` done as a rename, and if so whether its source is stored first. A
@@ -1640,22 +1362,18 @@ fn place_free(alloc: &WindowAlloc, ahead: &Ahead, step: usize, op: &Framed) -> (
 enum Source {
     Reg(Loc),
     Memory(usize),
-    Spill(u16),
 }
 
 /// Add filling `dst` with `slot`'s value, from `src` if a register has it, to
 /// `moves`; else from its stack home, or, if another destination already loads
 /// it, to `copies`, to copy from that one after the parallel move.
-fn fill(moves: &mut SmallVec<[(Loc, Source); 8]>, copies: &mut SmallVec<[(Loc, Loc); WINDOW]>, dst: Loc, src: Option<Loc>, memory: impl FnOnce() -> Source) {
+fn fill(moves: &mut SmallVec<[(Loc, Source); 8]>, copies: &mut SmallVec<[(Loc, Loc); WINDOW]>, dst: Loc, slot: usize, src: Option<Loc>) {
     match src {
         Some(src) => moves.push((dst, Source::Reg(src))),
-        None => {
-            let memory = memory();
-            match moves.iter().find(|(_, src)| *src == memory) {
-                Some(&(first, _)) => copies.push((dst, first)),
-                None => moves.push((dst, memory)),
-            }
-        }
+        None => match moves.iter().find(|(_, src)| *src == Source::Memory(slot)) {
+            Some(&(first, _)) => copies.push((dst, first)),
+            None => moves.push((dst, Source::Memory(slot))),
+        },
     }
 }
 
@@ -1673,7 +1391,6 @@ fn parallel_move(moves: &mut SmallVec<[(Loc, Source); 8]>, emits: &mut SmallVec<
                 emits.push(match src {
                     Source::Reg(src) => Emit::Move { dst, src },
                     Source::Memory(slot) => Emit::Load { reg: dst.reg, slot, unboxed: dst.unboxed },
-                    Source::Spill(spill) => Emit::Reload { reg: dst.reg, spill, unboxed: dst.unboxed },
                 });
             }
             None => {
@@ -1807,8 +1524,6 @@ mod tests {
     #[derive(Debug, Default, Clone)]
     struct Machine {
         memory: HashMap<usize, u64>,
-        /// Each spill slot's value.
-        spills: HashMap<u16, u64>,
         current: HashMap<usize, u64>,
         regs: [Option<u64>; WINDOW + 1],
         xregs: [Option<u64>; WINDOW + 1],
@@ -1854,13 +1569,6 @@ mod tests {
                 }
                 Emit::Move { dst, src } => {
                     *self.half(dst) = *self.half(src);
-                }
-                Emit::Reload { reg, spill, unboxed } => {
-                    *self.half(Loc { reg, unboxed }) = Some(*self.spills.get(&spill).unwrap_or_else(|| panic!("reload of spill slot {spill}, never stored")));
-                }
-                Emit::Spill { spill, reg, unboxed } => {
-                    let value = self.half(Loc { reg, unboxed }).expect("a spill of an empty register");
-                    self.spills.insert(spill, value);
                 }
                 Emit::Op { .. } | Emit::Emitted => {
                     let op = op.expect("an op");
@@ -1979,7 +1687,7 @@ mod tests {
     /// window of `width` registers.
     fn run_planned(width: usize, ops: &[TestOp], doubles: impl Fn(usize) -> BitSet, emitted: bool) {
         let built = built(ops, doubles, emitted);
-        let steps: Vec<Step> = std::iter::once(Step::Start { rise: None, equal: Equal::default(), live: Keys::default(), entered: None }).chain(built.iter().map(|b| Step::Op(b.framed(), usable(b)))).collect();
+        let steps: Vec<Step> = std::iter::once(Step::Start(None, Equal::default())).chain(built.iter().map(|b| Step::Op(b.framed(), usable(b)))).collect();
         let plan = plan_trace(&steps, width, &Cache::default(), 0);
         let mut alloc = WindowAlloc::with_width(width);
         let mut machine = Machine::default();
@@ -2147,17 +1855,17 @@ mod tests {
                 (0..rng.below(4)).for_each(|_| slots.insert(rng.below(6)));
                 slots
             };
-            let steps: Vec<Step> = std::iter::once(Step::Start { rise: None, equal: Equal::default(), live: Keys::default(), entered: None })
+            let steps: Vec<Step> = std::iter::once(Step::Start(None, Equal::default()))
                 .chain(kinds.iter().map(|&(kind, arg)| match kind {
                     0 => {
                         let b = next_op.next().unwrap();
                         Step::Op(b.framed(), usable(b))
                     }
-                    1 => Step::Start { rise: None, equal: Equal::default(), live: Keys::default(), entered: None },
+                    1 => Step::Start(None, Equal::default()),
                     2 => Step::Flush,
-                    3 => Step::Exit { hot: rng.below(2) == 0, reads: some_slots(&mut rng).into() },
+                    3 => Step::Exit { hot: rng.below(2) == 0, reads: some_slots(&mut rng) },
                     4 => Step::Read(arg),
-                    5 => Step::Start { rise: Some(Rise { reads: some_slots(&mut rng).into(), writes: some_slots(&mut rng).into() }), equal: Equal::default(), live: Keys::default(), entered: None },
+                    5 => Step::Start(Some(Rise { reads: some_slots(&mut rng), writes: some_slots(&mut rng) }), Equal::default()),
                     7 => Step::Leave,
                     _ => Step::Back(arg),
                 }))
@@ -2187,18 +1895,18 @@ mod tests {
                     machine.current.insert(slot, value);
                 }
                 machine.holding(&hint);
-                let mut alloc = WindowAlloc { width, cache: hint, saving: Saving::default(), saved: SmallVec::new() };
+                let mut alloc = WindowAlloc { width, cache: hint };
                 let mut entries = HashMap::new();
                 for (step, s) in steps.iter().enumerate() {
                     match s {
-                        Step::Start { rise, equal, .. } => {
+                        Step::Start(rise, equal) => {
                             let from = if rise.is_some() { Cache::default() } else { alloc.cache().clone() };
-                            let entry = Cache::entry(plan.windows[step], &plan.unboxed[step], &from, &plan.dirty[step], equal, &[]);
+                            let entry = Cache::entry(plan.windows[step], &plan.unboxed[step], &from, &plan.dirty[step], equal);
                             for emit in alloc.transfer(&entry) {
                                 machine.exec(emit, None, &[]);
                             }
                             entries.insert(step, entry.clone());
-                            alloc = WindowAlloc { width, cache: entry, saving: Saving::default(), saved: SmallVec::new() };
+                            alloc = WindowAlloc { width, cache: entry };
                         }
                         // A move planned as a rename: its source's register holds the
                         // destination's new value.
@@ -2249,13 +1957,13 @@ mod tests {
                             // planned from the window the plan leaves here: its
                             // thunk's exit, and the thunk linked into a block
                             // entered with any window, lose no write.
-                            let trivial = plan_trace(&[Step::Start { rise: None, equal: Equal::default(), live: Keys::default(), entered: None }], width, plan.exits[step].as_ref().unwrap(), 0);
-                            let entry = Cache::entry(trivial.windows[0], &trivial.unboxed[0], alloc.cache(), &trivial.dirty[0], &[], &[]);
+                            let trivial = plan_trace(&[Step::Start(None, Equal::default())], width, plan.exits[step].as_ref().unwrap(), 0);
+                            let entry = Cache::entry(trivial.windows[0], &trivial.unboxed[0], alloc.cache(), &trivial.dirty[0], &[]);
                             let mut linked = machine.clone();
                             for emit in alloc.transfer(&entry) {
                                 linked.exec(emit, None, &[]);
                             }
-                            let thunk = WindowAlloc { width, cache: entry, saving: Saving::default(), saved: SmallVec::new() };
+                            let thunk = WindowAlloc { width, cache: entry };
                             let mut exited = linked.clone();
                             for emit in thunk.stores() {
                                 exited.exec(emit, None, &[]);
@@ -2273,7 +1981,7 @@ mod tests {
                             }
                         }
                         Step::Read(_) => {}
-                        Step::Kill(_) | Step::Forget(_) => unreachable!("a test trace kills no slot"),
+                        Step::Kill(_) => unreachable!("a test trace kills no slot"),
                         Step::Store(_) => unreachable!("a test trace stores no slot"),
                     }
                 }
@@ -2281,215 +1989,6 @@ mod tests {
             }));
             if let Err(panic) = replayed {
                 eprintln!("failing trace: {case}");
-                std::panic::resume_unwind(panic);
-            }
-        }
-    }
-
-    /// Each SSA value of `live` in `alloc`'s window holds its current value: in a register naming
-    /// it, or in its spill slot.
-    fn check_values(machine: &mut Machine, alloc: &WindowAlloc, live: &Keys, what: &str) {
-        machine.check(alloc.cache(), what);
-        for key in live.iter() {
-            let current = Machine::version(&machine.current, key);
-            if alloc.cache().value(key).is_some() {
-                continue;
-            }
-            let spill = alloc.cache().spill_slot(key).unwrap_or_else(|| panic!("{what}: SSA value {key} in no register and no spill slot in {}", alloc.cache()));
-            let held = *machine.spills.get(&spill).unwrap_or_else(|| panic!("{what}: SSA value {key} in spill slot {spill}, never stored"));
-            assert_eq!(held, current, "{what}: SSA value {key} in spill slot {spill} in {}", alloc.cache());
-        }
-    }
-
-    /// Random traces as the SSA backend's lowered code gives them: SSA values past the slots, each
-    /// defined once, by an op or a load (a `Move` from a slot), stored back by a `Move` into a
-    /// slot, killed after their last use, and live across no flush; block starts carrying the SSA
-    /// values live into them. Run as the JIT runs a planned trace, every live SSA value holds its
-    /// current value after every step, in a register or at its home, every op reads current values,
-    /// and every exit leaves the stack current.
-    #[test]
-    fn random_ssa_traces() {
-        #[derive(Clone, Copy, Debug)]
-        enum Item {
-            Op(usize),
-            Start,
-            Flush,
-            Exit,
-            Read(usize),
-            Leave,
-        }
-        let mut rng = Rng(0x9e3779b97f4a7c15);
-        for _ in 0..3000 {
-            let width = 4 + rng.below(WINDOW - 3);
-            let mut ops = Vec::new();
-            let mut items = Vec::new();
-            let mut values: Vec<usize> = Vec::new();
-            for _ in 0..1 + rng.below(30) {
-                let k = rng.below(14);
-                let mut any = |rng: &mut Rng| if !values.is_empty() && rng.below(2) == 0 { values[rng.below(values.len())] } else { rng.below(6) };
-                let fresh = SLOT_KEYS + values.len();
-                match k {
-                    0 => items.push(Item::Start),
-                    1 => items.push(Item::Flush),
-                    2 => items.push(Item::Exit),
-                    3 => {
-                        let key = any(&mut rng);
-                        items.push(Item::Read(key));
-                    }
-                    4 => items.push(Item::Leave),
-                    k => {
-                        let op = match k {
-                            5 | 6 => {
-                                let (a, b) = (any(&mut rng), any(&mut rng));
-                                values.push(fresh);
-                                B(a, b, fresh)
-                            }
-                            7 => {
-                                let a = any(&mut rng);
-                                values.push(fresh);
-                                G(a, fresh)
-                            }
-                            // A load.
-                            8 | 9 => {
-                                values.push(fresh);
-                                TestOp::Move(rng.below(6), fresh)
-                            }
-                            // A store.
-                            10 | 11 => {
-                                let a = any(&mut rng);
-                                TestOp::Move(a, rng.below(6))
-                            }
-                            12 => {
-                                let (a, b) = (any(&mut rng), any(&mut rng));
-                                B(a, b, rng.below(6))
-                            }
-                            _ => {
-                                values.push(fresh);
-                                U(fresh)
-                            }
-                        };
-                        items.push(Item::Op(ops.len()));
-                        ops.push(op);
-                    }
-                }
-            }
-            // Each SSA value's last use, by item.
-            let uses = |op: &TestOp| -> SmallVec<[usize; 4]> {
-                match *op {
-                    TestOp::Bin(a, b, _) => [a, b].into_iter().collect(),
-                    TestOp::Get(a, _) | TestOp::Move(a, _) => [a].into_iter().collect(),
-                    _ => SmallVec::new(),
-                }
-            };
-            let mut last: HashMap<usize, usize> = HashMap::new();
-            for (at, item) in items.iter().enumerate() {
-                match *item {
-                    Item::Op(i) => uses(&ops[i]).into_iter().filter(|&key| key >= SLOT_KEYS).for_each(|key| _ = last.insert(key, at)),
-                    Item::Read(key) if key >= SLOT_KEYS => _ = last.insert(key, at),
-                    _ => {}
-                }
-            }
-            let defined = |items: &[Item], at: usize| -> Keys {
-                let mut keys = Keys::default();
-                for item in &items[..at] {
-                    if let Item::Op(i) = *item
-                        && let TestOp::Bin(_, _, d) | TestOp::Get(_, d) | TestOp::Move(_, d) | TestOp::Out(d) = ops[i]
-                        && d >= SLOT_KEYS
-                    {
-                        keys.insert(d);
-                    }
-                }
-                keys
-            };
-            // Live before item `at`: defined before it, used at or after it.
-            let live = |items: &[Item], at: usize| -> Keys {
-                let mut keys = Keys::default();
-                defined(items, at).iter().filter(|key| last.get(key).is_some_and(|&l| l >= at)).for_each(|key| keys.insert(key));
-                keys
-            };
-            // No SSA value lives past a flush.
-            for at in 0..items.len() {
-                if matches!(items[at], Item::Flush) && !live(&items, at).is_empty() {
-                    items[at] = Item::Read(rng.below(6));
-                }
-            }
-            let masks: Vec<BitSet> = ops.iter().map(|_| if rng.below(2) == 0 { (0..4).filter(|_| rng.below(2) == 0).collect() } else { BitSet::default() }).collect();
-            let emitted = rng.below(2) == 0;
-            let built = built(&ops, |i| masks[i].clone(), emitted);
-            // The steps, each SSA value killed after its last use, and the live SSA values before each.
-            let mut steps: Vec<Step> = vec![Step::Start { rise: None, equal: Equal::default(), live: Keys::default(), entered: None }];
-            let mut lives: Vec<Keys> = vec![Keys::default()];
-            for (at, item) in items.iter().enumerate() {
-                lives.push(live(&items, at));
-                steps.push(match *item {
-                    Item::Op(i) => Step::Op(built[i].framed(), usable(&built[i])),
-                    Item::Start => Step::Start { rise: None, equal: Equal::default(), live: live(&items, at), entered: None },
-                    Item::Flush => Step::Flush,
-                    Item::Exit => Step::Exit { hot: false, reads: Keys::default() },
-                    Item::Read(key) => Step::Read(key),
-                    Item::Leave => Step::Leave,
-                });
-                let mut dying = Keys::default();
-                last.iter().filter(|&(_, &l)| l == at).for_each(|(&key, _)| dying.insert(key));
-                if !dying.is_empty() {
-                    lives.push(live(&items, at + 1));
-                    steps.push(Step::Kill(dying));
-                }
-            }
-            let case = format!("{ops:?}{}, items {items:?}, width {width}", if emitted { " emitted" } else { "" });
-            // A failure is replayed printing each step's code and the window after it.
-            let replay = |verbose: bool| {
-                let plan = plan_trace(&steps, width, &Cache::default(), 0);
-                let mut machine = Machine::default();
-                let mut alloc = WindowAlloc { width, cache: Cache::default(), saving: Saving::default(), saved: SmallVec::new() };
-                for (step, s) in steps.iter().enumerate() {
-                    // As code generation does: spill what the plan does, where it does.
-                    alloc.set_saving(Saving::Planned(plan.saves[step].clone()));
-                    match s {
-                        Step::Start { equal, .. } => {
-                            let from = alloc.cache().clone();
-                            let entry = Cache::entry(plan.windows[step], &plan.unboxed[step], &from, &plan.dirty[step], equal, &plan.spilled[step]);
-                            for emit in alloc.transfer(&entry) {
-                                machine.exec(emit, None, &[]);
-                            }
-                            alloc = WindowAlloc { width, cache: entry, saving: Saving::default(), saved: SmallVec::new() };
-                        }
-                        Step::Op(op, _) if plan.skips[step] >= RENAME => {
-                            let (src, dst) = (op.slots()[0], op.slots()[1]);
-                            for emit in alloc.rename(src, dst, plan.skips[step] == RENAME_STORE) {
-                                machine.exec(emit, None, &[]);
-                            }
-                            let value = Machine::version(&machine.current, src);
-                            machine.current.insert(dst, value);
-                        }
-                        Step::Op(op, _) => planned(&mut alloc, &mut machine, &plan, step, op),
-                        Step::Leave | Step::Exit { .. } => {
-                            let mut taken = machine.clone();
-                            for emit in alloc.stores() {
-                                taken.exec(emit, None, &[]);
-                            }
-                            for (&slot, &version) in taken.current.iter().filter(|&(&slot, _)| slot < SLOT_KEYS) {
-                                assert_eq!(Machine::version(&taken.memory, slot), version, "slot {slot} stale at the exit at step {step}");
-                            }
-                        }
-                        Step::Flush => {
-                            for emit in alloc.flush() {
-                                machine.exec(emit, None, &[]);
-                            }
-                        }
-                        Step::Kill(keys) => alloc.forget(keys),
-                        Step::Read(_) => {}
-                        Step::Forget(_) | Step::Store(_) | Step::Back(_) => unreachable!("an SSA test trace has none"),
-                    }
-                    if verbose {
-                        eprintln!("step {step}: window {}", alloc.cache());
-                    }
-                    check_values(&mut machine, &alloc, lives.get(step + 1).unwrap_or(&Keys::default()), &format!("after step {step}"));
-                }
-            };
-            if let Err(panic) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(false))) {
-                eprintln!("failing trace: {case}");
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| replay(true)));
                 std::panic::resume_unwind(panic);
             }
         }
@@ -2555,8 +2054,8 @@ mod tests {
         hint.set(1, Some(4), true);
         hint.set(3, Some(2), false);
         hint.dirty.push(2);
-        let rise = || Some(Rise { reads: Keys::default(), writes: Keys::default() });
-        for steps in [vec![Step::Start { rise: None, equal: Equal::default(), live: Keys::default(), entered: None }], vec![Step::Start { rise: rise(), equal: Equal::default(), live: Keys::default(), entered: None }], vec![Step::Start { rise: None, equal: Equal::default(), live: Keys::default(), entered: None }, Step::Exit { hot: true, reads: Keys::default() }]] {
+        let rise = || Some(Rise { reads: Slots::default(), writes: Slots::default() });
+        for steps in [vec![Step::Start(None, Equal::default())], vec![Step::Start(rise(), Equal::default())], vec![Step::Start(None, Equal::default()), Step::Exit { hot: true, reads: Slots::default() }]] {
             let plan = plan_trace(&steps, WINDOW, &hint, 0);
             assert!(plan.trivial);
             assert_eq!(plan.windows[0], hint.regs());
@@ -2594,16 +2093,16 @@ mod tests {
         let all = || (0..WINDOW).collect();
         let equal: Equal = [None, Some(0), Some(0)].into_iter().collect();
         let steps = [
-            Step::Start { rise: None, equal: Equal::default(), live: Keys::default(), entered: None },
+            Step::Start(None, Equal::default()),
             Step::Op(Framed::new(&get, 0), all()),
             Step::Op(Framed::new(&mov, 0), all()),
-            Step::Start { rise: None, equal: equal.clone(), live: Keys::default(), entered: None },
+            Step::Start(None, equal.clone()),
             Step::Op(Framed::new(&bin, 0), all()),
         ];
         let plan = plan_trace(&steps, WINDOW, &Cache::default(), 0);
         assert!(plan.skips[2] >= RENAME, "the move is a rename");
         assert_eq!(plan.windows[3].iter().flatten().filter(|&&slot| slot == 1 || slot == 2).count(), 1, "one register for both slots");
-        let entry = Cache::entry(plan.windows[3], &plan.unboxed[3], &Cache::default(), &plan.dirty[3], &equal, &[]);
+        let entry = Cache::entry(plan.windows[3], &plan.unboxed[3], &Cache::default(), &plan.dirty[3], &equal);
         let reg = entry.position(1).expect("slot 1 in a register");
         assert_eq!(entry.position(2), Some(reg), "slot 2 named in slot 1's register");
     }
@@ -2638,7 +2137,6 @@ mod tests {
                 let want = match src {
                     Source::Reg(src) => *before.clone().half(src),
                     Source::Memory(slot) => Some(slot as u64),
-                    Source::Spill(_) => unreachable!("no case spills"),
                 };
                 assert_eq!(*machine.half(dst), want, "{case:?}");
             }

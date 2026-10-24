@@ -56,12 +56,12 @@ PAGE = 'working/history.html'
 # dirty.
 BUILD_PATHS = ['src', 'Cargo.toml', 'Cargo.lock', 'build.rs']
 # Builds of this project, in the order reports list them.
-BUILDS = ['unsafe', 'unsafe ssa', 'unsafe padded', 'release', 'interpreter']
+BUILDS = ['unsafe', 'unsafe padded', 'release', 'interpreter']
 # The builds a chart is scaled to and draws across commits; the rest (the
 # interpreter, other Luas), an order of magnitude apart, as reference lines of
 # their latest times where they fit.
-CHARTED = ['unsafe', 'unsafe ssa', 'unsafe padded', 'release']
-COLORS = {'unsafe': '#d62728', 'unsafe ssa': '#637939', 'unsafe padded': '#ff9896', 'release': '#1f77b4', 'interpreter': '#7f7f7f',
+CHARTED = ['unsafe', 'unsafe padded', 'release']
+COLORS = {'unsafe': '#d62728', 'unsafe padded': '#ff9896', 'release': '#1f77b4', 'interpreter': '#7f7f7f',
           'lua5.1': '#2ca02c', 'lua5.5': '#17becf', 'luau': '#bcbd22', 'luau --codegen': '#e377c2', 'tcvm': '#ff7f0e', 'luajit -joff': '#9467bd', 'luajit': '#8c564b'}
 
 
@@ -581,7 +581,7 @@ table {{ border-collapse: collapse; margin: 8px 0 24px; }} td, th {{ padding: 2p
 .bad {{ color: var(--bad); font-weight: 600; }} .size {{ fill: {SIZE_COLOR}; }}
 </style></head><body>
 <h1>Benchmark history</h1>
-<p>Each commit's runs of the unsafe build, the unsafe build lowering regions from SSA (<code>LUNACY_JIT=ssa</code>), and the release build, in commit order, and of the unsafe build over JIT paddings (its runs at every <code>LUNACY_JIT_PADDING</code> pooled, so its spread is what the code's placement alone does): the box spans the quartiles, the bar in it is the median, and the whiskers reach the furthest runs within 1.5 interquartile ranges (runs past them are left out, and counted in the tooltip); a line joins the medians. The hollow box is HEAD with uncommitted changes. Unsafe is the build that matters. The interpreter and other Luas are dashed lines of their latest medians, or in the legend alone, marked ↑ or ↓, off the chart's scale. The orange points, on the right axis, are each commit's JIT code size for the benchmark (the hollow one HEAD with uncommitted changes).</p>
+<p>Each commit's runs of the unsafe and release builds, in commit order, and of the unsafe build over JIT paddings (its runs at every <code>LUNACY_JIT_PADDING</code> pooled, so its spread is what the code's placement alone does): the box spans the quartiles, the bar in it is the median, and the whiskers reach the furthest runs within 1.5 interquartile ranges (runs past them are left out, and counted in the tooltip); a line joins the medians. The hollow box is HEAD with uncommitted changes. Unsafe is the build that matters. The interpreter and other Luas are dashed lines of their latest medians, or in the legend alone, marked ↑ or ↓, off the chart's scale. The orange points, on the right axis, are each commit's JIT code size for the benchmark (the hollow one HEAD with uncommitted changes).</p>
 {"".join(sections)}
 </body></html>
 '''

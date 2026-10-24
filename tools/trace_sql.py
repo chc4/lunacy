@@ -82,12 +82,6 @@ The specializer's are also views, one column per argument:
   alloc_exit(trace, step, hot, window)
       each exit planned: whether it is hot, and the window it leaves with,
       whose dirty values (`*`) it stores.
-  alloc_kill(trace, step, keys, window)
-      each kill planned: the keys whose values die, and the window before it.
-  ssa_lowered(ts, region, line, entry, blocks, lowered, why)
-      each region whose SSA was built with `LUNACY_JIT=ssa`: its function's
-      line, its entry block, how many blocks it has, whether its code was
-      lowered from its SSA, and if not why not.
   contractible(ts, line, pc, duplicates, origins, context, theirs)
       each version about to be compiled at `pc` for `context` while versions
       (`duplicates`) differ from it only in facts no code relied on, or in a
@@ -170,7 +164,6 @@ VIEWS = {
     'alloc_op': ['trace', 'step', 'name', 'before', 'worth', 'skip', 'emits', 'after'],
     'alloc_flush': ['trace', 'step', 'window'],
     'alloc_exit': ['trace', 'step', 'hot', 'window'],
-    'alloc_kill': ['trace', 'step', 'keys', 'window'],
     'contractible': ['line', 'pc', 'duplicates', 'origins', 'context', 'theirs'],
     'contract': ['line', 'origins', 'how', 'offsets', 'forgotten'],
     'contract_deferred': ['line', 'origins', 'at'],
@@ -195,11 +188,10 @@ VIEWS = {
     'ssa_rebuild': ['graph', 'region', 'pass', 'line', 'entry', 'nodes', 'insts'],
     'ssa_node': ['graph', 'node', 'kind', 'block', 'start', 'end', 'idom', 'succs', 'labels', 'leaves'],
     'ssa_inst': ['graph', 'node', 'position', 'defs', 'op', 'uses'],
-    'ssa_lowered': ['region', 'line', 'entry', 'blocks', 'lowered', 'why'],
 }
 EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 'block_summary': ('spec', 'block_summary'),
           'alloc_step': ('alloc', 'step'), 'alloc_start': ('alloc', 'start'), 'alloc_op': ('alloc', 'op'),
-          'alloc_flush': ('alloc', 'flush'), 'alloc_exit': ('alloc', 'exit'), 'alloc_kill': ('alloc', 'kill'),
+          'alloc_flush': ('alloc', 'flush'), 'alloc_exit': ('alloc', 'exit'),
           'contractible': ('spec', 'contractible'), 'contract': ('spec', 'contract'),
           'contract_deferred': ('spec', 'contract_deferred'), 'contract_refused': ('spec', 'contract_refused'),
           'unreachable': ('spec', 'unreachable'), 'encoding': ('spec', 'encoding'),
@@ -212,8 +204,7 @@ EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 
           'spec_subblock': ('spec', 'subblock'),
           'jit_bailout': ('jit', 'bailout'), 'jit_compile': ('jit', 'compile'),
           'jit_region': ('jit', 'region'), 'jit_tier_up': ('jit', 'tier_up'),
-          'ssa_rebuild': ('ssa', 'rebuild'), 'ssa_node': ('ssa', 'node'), 'ssa_inst': ('ssa', 'inst'),
-          'ssa_lowered': ('ssa', 'lowered')}
+          'ssa_rebuild': ('ssa', 'rebuild'), 'ssa_node': ('ssa', 'node'), 'ssa_inst': ('ssa', 'inst')}
 
 
 def connect(trace):

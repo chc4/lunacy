@@ -23,11 +23,10 @@ import sys
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from bench_history import box, series, ordered, COLORS  # noqa: E402
 
-ORDER = ['lua5.1', 'lua5.5', 'luau', 'luau --codegen', 'tcvm', 'luajit -joff', 'luajit', 'interpreter', 'release', 'unsafe', 'unsafe ssa']
+ORDER = ['lua5.1', 'lua5.5', 'luau', 'luau --codegen', 'tcvm', 'luajit -joff', 'luajit', 'interpreter', 'release', 'unsafe']
 LABELS = {'luajit -joff': 'LuaJIT (interpreter)', 'luajit': 'LuaJIT', 'lua5.1': 'Lua 5.1', 'lua5.5': 'Lua 5.5',
           'luau': 'Luau', 'luau --codegen': 'Luau (codegen)', 'tcvm': 'tcvm',
-          'interpreter': 'lunacy interpreter', 'release': 'lunacy release', 'unsafe': 'lunacy unsafe',
-          'unsafe ssa': 'lunacy unsafe (SSA)'}
+          'interpreter': 'lunacy interpreter', 'release': 'lunacy release', 'unsafe': 'lunacy unsafe'}
 
 
 def latest(runs, info):

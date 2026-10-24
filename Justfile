@@ -95,25 +95,6 @@ trace benchmark times='10' features='unsafe':
     cd working && {{SHARED}} ../target/tracing/unsafe/bench {{benchmark}}.bin {{times}} > /dev/null
     python3 tools/perfetto_summary.py working/lunacy.fxt
 
-# How many regions of each HYPERFINES run, in the release build with LUNACY_JIT=ssa, were
-# lowered from their SSA, and why the rest weren't, as regions and their blocks: a run that fails
-# is listed failed, its output in working/ssa-lowering/<benchmark>-<times>.log.
-ssa-lowering:
-    #!/usr/bin/env bash
-    set -uo pipefail
-    {{SHARED}} cargo build --release --bin bench
-    mkdir -p working/ssa-lowering
-    for run in {{HYPERFINES}}; do
-        benchmark=${run%:*}; times=${run#*:}
-        just _luac $benchmark > /dev/null 2>&1
-        log=working/ssa-lowering/$benchmark-$times.log
-        if LUNACY_JIT=ssa {{SHARED}} ./target/release/bench working/$benchmark.bin $times > $log 2>&1; then
-            echo "$benchmark $times: $(grep -o 'ssa lowering .*' $log | tail -1 | cut -d' ' -f3-)"
-        else
-            echo "$benchmark $times: failed (exit $?)"
-        fi
-    done
-
 # `trace` of revision `ref` (as for `hyperfine-vs`), from its compare worktree,
 # its trace in working/lunacy-<ref>.fxt.
 trace-rev ref benchmark times='10' features='unsafe':
@@ -890,8 +871,7 @@ _hyperfine benchmark times bins:
         -n "luajit -joff" "luajit -joff bench.lua -- working/{{benchmark}}.luajit.bin {{times}}" \
         -n luajit "luajit bench.lua -- working/{{benchmark}}.luajit.bin {{times}}" \
         -n release "./{{bins}}/release/bench working/{{benchmark}}.bin {{times}}" \
-        -n unsafe "./{{bins}}/unsafe/bench working/{{benchmark}}.bin {{times}}" \
-        -n "unsafe ssa" "env LUNACY_JIT=ssa ./{{bins}}/unsafe/bench working/{{benchmark}}.bin {{times}}"
+        -n unsafe "./{{bins}}/unsafe/bench working/{{benchmark}}.bin {{times}}"
     python3 tools/bench_history.py record working/hyperfine-{{benchmark}}-{{times}}.json --benchmark {{benchmark}} --arg {{times}}
 
 # `hyperfine`, with lunacy's interpreter (no JIT), Lua 5.1, Lua 5.5, and Luau
@@ -918,8 +898,7 @@ hyperfine-full benchmark times='10': unsafe-compile interpreter-compile
         -n luajit "luajit bench.lua -- working/{{benchmark}}.luajit.bin {{times}}" \
         -n interpreter "./target/interpreter/release/bench working/{{benchmark}}.bin {{times}}" \
         -n release "./target/release/bench working/{{benchmark}}.bin {{times}}" \
-        -n unsafe "./target/unsafe/bench working/{{benchmark}}.bin {{times}}" \
-        -n "unsafe ssa" "env LUNACY_JIT=ssa ./target/unsafe/bench working/{{benchmark}}.bin {{times}}"
+        -n unsafe "./target/unsafe/bench working/{{benchmark}}.bin {{times}}"
     python3 tools/bench_history.py record working/hyperfine-{{benchmark}}-{{times}}.json --benchmark {{benchmark}} --arg {{times}}
 # Raven (https://github.com/mkeeter/raven), Matt Keeter's Uxn and Varvara
 # emulator, at RAVEN_REV in target/raven: its CLI, with each of its backends,
@@ -1322,7 +1301,7 @@ bench-blockers *benchmarks:
 # working/bars.html (tools/bench_bars.py): `builds`, the implementations, in bar
 # order, and `clamp`, those whose bars don't set a row's scale past 1.5 times
 # the rest's highest (comma separated).
-bench-bars builds='lua5.1,lua5.5,luau,luau --codegen,tcvm,luajit -joff,luajit,interpreter,release,unsafe,unsafe ssa' clamp='lua5.1,lua5.5,interpreter' per_row='5':
+bench-bars builds='lua5.1,lua5.5,luau,luau --codegen,tcvm,luajit -joff,luajit,interpreter,release,unsafe' clamp='lua5.1,lua5.5,interpreter' per_row='5':
     python3 tools/bench_bars.py --builds "{{builds}}" --clamp "{{clamp}}" --per-row {{per_row}}
 # Hardware counters (`perf stat`) for this checkout's build of `profile`
 # (`release` or `unsafe`) and revision `ref`'s (built as `_build-vs` builds
