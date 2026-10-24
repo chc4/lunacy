@@ -28,6 +28,15 @@ SAMPLED := "flock " + BENCH_LOCK + " " + CAP
 # measuring: the lock shared, so that any number run together, but none while a
 # timed or sampled run holds it, nor one while they do. It is under the memory cap too.
 SHARED := "flock -s " + BENCH_LOCK + " " + CAP
+# Where each set of cargo features builds. A set in a directory of its own never waits on another
+# set's build, and never rebuilds what another set left there.
+FEATURE_TARGETS := "target/features"
+
+# Runs `cargo command` with `features` and `args` in the features' directory under FEATURE_TARGETS.
+# It holds the lock shared. Name a set of features in sorted order, so each set has one directory.
+[positional-arguments]
+_cargo command features *args:
+    {{SHARED}} cargo "$1" --features "$2" --target-dir {{FEATURE_TARGETS}}/{{ if trim(features) == "" { "default" } else { replace(trim(features), " ", "+") } }} "${@:3}"
 
 # Every test: `test`, then `test-stencils`.
 tests: test test-stencils
@@ -35,7 +44,7 @@ tests: test test-stencils
 # The library's unit tests whose names contain `filter`, as `test` runs them:
 # quicker than the whole suite while iterating.
 unit filter:
-    {{SHARED}} cargo test --features "gc_sanitize" --lib {{filter}}
+    just _cargo test "gc_sanitize" --lib {{filter}}
 
 # Run lunacy against the golden testcases
 [env("RUST_BACKTRACE","1")]
@@ -43,16 +52,16 @@ test:
     # The interpreter-only build, without the JIT, as `interpreter-compile` builds it, compiles
     {{SHARED}} cargo check --no-default-features --features "{{INTERPRETER_FEATURES}}" --bin bench --bin lunacy --target-dir ./target/interpreter
     # GC correctness tests
-    {{SHARED}} cargo test "gc::" --features "gc_test,gc_sanitize" -- --test-threads 1
+    just _cargo test "gc_sanitize gc_test" "gc::" -- --test-threads 1
     # Normal interpreter tests
-    {{SHARED}} cargo test --features "gc_sanitize"
+    just _cargo test "gc_sanitize"
     # Interpreter GC stress test
-    {{SHARED}} cargo test --features "gc_stress gc_sanitize"
+    just _cargo test "gc_sanitize gc_stress"
     just golden-watchpoints
     # Heap reset frees (no leak); needs the real finalizer, so runs without gc_sanitize
-    {{SHARED}} cargo test --test gc_reset_frees
+    just _cargo test "" --test gc_reset_frees
     # mimalloc's heap visitor, with mimalloc checking its own heap as it goes
-    {{SHARED}} cargo test --test mimalloc_heap_visit --features alloc_debug
+    just _cargo test "alloc_debug" --test mimalloc_heap_visit
     # The golden tests with random gas, a new seed each time, which a failure prints to
     # rerun it with (`just golden-gas <seed>`)
     just golden-gas
@@ -72,8 +81,8 @@ test:
 STENCIL_OPT := "--release"
 [env("RUST_BACKTRACE","1")]
 test-stencils:
-    {{SHARED}} cargo test --features check_windows --lib window:: {{STENCIL_OPT}}
-    {{SHARED}} cargo test --features check_windows --test golden_tests {{STENCIL_OPT}}
+    just _cargo test "check_windows" --lib window:: {{STENCIL_OPT}}
+    just _cargo test "check_windows" --test golden_tests {{STENCIL_OPT}}
 
 # A benchmark's run traced (feature `tracing`) to working/lunacy.fxt, a
 # Perfetto trace (https://ui.perfetto.dev opens it), and summarized with
@@ -137,7 +146,7 @@ hash-keys-vs ref features='unsafe':
 # `features`, to working/lunacy.fxt, then summarized. A failing run still
 # leaves its trace.
 trace-golden name features='check_windows':
-    -LUNACY_GOLDEN={{name}} {{SHARED}} cargo test --release --features "{{features}} tracing" --test golden_tests test_golden
+    -LUNACY_GOLDEN={{name}} just _cargo test "{{features}} tracing" --release --test golden_tests test_golden
     mv lunacy.fxt working/lunacy.fxt
     python3 tools/perfetto_summary.py working/lunacy.fxt
 
@@ -215,16 +224,16 @@ golden-versions-rev ref +names:
 # the whole suite while iterating.
 # The watchpoint tests, which need their feature (Note [Watched tables]).
 golden-watchpoints:
-    LUNACY_GOLDEN=watch,frozen,frozen_alias,unwatched {{SHARED}} cargo test --features "gc_sanitize watchpoints" --test golden_tests test_golden
+    LUNACY_GOLDEN=watch,frozen,frozen_alias,unwatched just _cargo test "gc_sanitize watchpoints" --test golden_tests test_golden
 
 golden +names:
-    LUNACY_GOLDEN={{replace(names, " ", ",")}} {{SHARED}} cargo test --features gc_sanitize --test golden_tests test_golden
+    LUNACY_GOLDEN={{replace(names, " ", ",")}} just _cargo test "gc_sanitize" --test golden_tests test_golden
 
 # `golden` built optimized, with the features `GOLDEN_FEATURES` names (`just GOLDEN_FEATURES=gas
 # golden-release ...`): JIT code from release stencils, which a debug run doesn't copy.
 GOLDEN_FEATURES := ""
 golden-release +names:
-    LUNACY_GOLDEN={{replace(names, " ", ",")}} {{SHARED}} cargo test --release --features "{{GOLDEN_FEATURES}}" --test golden_tests test_golden
+    LUNACY_GOLDEN={{replace(names, " ", ",")}} just _cargo test "{{GOLDEN_FEATURES}}" --release --test golden_tests test_golden
 
 # Each golden test run on its own as `golden-release` runs them, for a failure that aborts the
 # whole suite without naming its test (a panic in JIT code can't unwind): the tests that fail,
@@ -236,7 +245,7 @@ golden-each:
     : > working/golden-each.txt
     for test in lua_tests/*.lua; do
         name=$(basename "$test" .lua)
-        LUNACY_GOLDEN=$name {{SHARED}} cargo test --release --features "{{GOLDEN_FEATURES}}" --test golden_tests test_golden > "working/golden-each/$name.log" 2>&1 || echo "$name" >> working/golden-each.txt
+        LUNACY_GOLDEN=$name just _cargo test "{{GOLDEN_FEATURES}}" --release --test golden_tests test_golden > "working/golden-each/$name.log" 2>&1 || echo "$name" >> working/golden-each.txt
     done
     echo "$(wc -l < working/golden-each.txt) failed:"
     cat working/golden-each.txt
@@ -252,7 +261,7 @@ golden-gas seed='':
     [ -n "$seed" ] || seed=$RANDOM$RANDOM
     echo "seed $seed"
     status=0
-    LUNACY_GOLDEN_GAS_SEED=$seed {{SHARED}} cargo test --features "gc_sanitize gas" --test golden_tests test_golden -- --nocapture > working/golden-gas.log 2>&1 || status=$?
+    LUNACY_GOLDEN_GAS_SEED=$seed just _cargo test "gas gc_sanitize" --test golden_tests test_golden -- --nocapture > working/golden-gas.log 2>&1 || status=$?
     grep -E "panicked|ran past|test result|mismatch" -B1 working/golden-gas.log | grep -v "^--" | tail -n 20
     exit $status
 
@@ -267,14 +276,14 @@ golden-conservative seed='' profile='dev':
     [ -n "$seed" ] || seed=$RANDOM$RANDOM
     echo "seed $seed"
     status=0
-    LUNACY_GOLDEN_EFFECT_SEED=$seed {{SHARED}} cargo test --profile {{profile}} --features "gc_sanitize conservative_information" --test golden_tests test_golden -- --nocapture > working/golden-conservative.log 2>&1 || status=$?
+    LUNACY_GOLDEN_EFFECT_SEED=$seed just _cargo test "conservative_information gc_sanitize" --profile {{profile}} --test golden_tests test_golden -- --nocapture > working/golden-conservative.log 2>&1 || status=$?
     grep -E "panicked|ran past|test result|mismatch" -B1 working/golden-conservative.log | grep -v "^--" | tail -n 20
     exit $status
 
 # Golden tests `names`, each run with an effect at each of its specializer's yields in turn,
 # failing with how many of those runs fail. See Note [Conservative information].
 golden-conservative-every +names:
-    LUNACY_GOLDEN={{replace(names, " ", ",")}} LUNACY_GOLDEN_EFFECT_EVERY=1 {{SHARED}} cargo test --features "gc_sanitize conservative_information" --test golden_tests test_golden -- --nocapture 2>&1 | grep -E "yields fail|panicked|test result"
+    LUNACY_GOLDEN={{replace(names, " ", ",")}} LUNACY_GOLDEN_EFFECT_EVERY=1 just _cargo test "conservative_information gc_sanitize" --test golden_tests test_golden -- --nocapture 2>&1 | grep -E "yields fail|panicked|test result"
 
 # Golden tests, each against its expected output, under the default build,
 # immediate_jit, no_dynamic_guards and both (tools/golden_builds.py).
@@ -498,7 +507,7 @@ window-dump-stats *dumps='bench/window_dumps/*.txt':
 [env("RUST_LOG", "debug")]
 [env("RUST_BACKTRACE","1")]
 test-debug:
-    {{SHARED}} cargo test --features "gc_sanitize" -- --nocapture
+    just _cargo test "gc_sanitize" -- --nocapture
 
 watch:
     cargo watch -- cargo test
@@ -637,7 +646,7 @@ graph name:
 # (with its globals, such as `make_userdata`), in working/graphs/<name>.
 graph-golden name:
     mkdir -p working/graphs/{{name}}
-    LUNACY_GOLDEN={{name}} LUNACY_GRAPH_DIR=$PWD/working/graphs/{{name}} {{SHARED}} cargo test --features graph --test golden_tests test_golden
+    LUNACY_GOLDEN={{name}} LUNACY_GRAPH_DIR=$PWD/working/graphs/{{name}} just _cargo test "graph" --test golden_tests test_golden
 # `graph-golden`'s graphs of lua_tests/<name>.lua with `env` (an assignment, such as
 # `LUNACY_NO_FUSION=1`) and without, side by side in working/graphs/<name>-vs/index.html
 # (tools/graph_compare.py): searchable, over the residuals whose counts differ.

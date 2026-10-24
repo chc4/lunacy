@@ -94,6 +94,11 @@ required-features = ["varvara_ui"]
 name = "demangle"
 required-features = ["jit_disasm"]
 
+# Debug and test builds keep only what backtraces need, as every feature set the tests build is a
+# copy of the whole library.
+[profile.dev]
+debug = "line-tables-only"
+
 [profile.release]
 codegen-units = 1
 panic = "abort"
