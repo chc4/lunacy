@@ -2707,6 +2707,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     Residual::Enter(_) | Residual::Leave(_) => {}
                     Residual::GuardWitness { .. } => {}
                     Residual::Jump(_) | Residual::PatchableJump(_) | Residual::Select(_) | Residual::Branch { .. } => {
+                        if Some(off) == flow {
+                            steps.push(Step::Continue);
+                        }
                         for target in jump_targets(res) {
                             if Some(off) == flow && Some(target) == next {
                                 continue;
