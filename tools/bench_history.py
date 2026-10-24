@@ -435,7 +435,7 @@ def table(args):
     """Every commit's time for one build, a column per benchmark, in commit
     order, the dirty times last."""
     data, info = series()
-    keys = sorted(k for k in data if args.build in data[k])
+    keys = sorted(k for k in data if args.build in data[k] and (not args.benchmark or k[0] in args.benchmark))
     commits = ordered({c for k in keys for c in data[k][args.build] if c != 'dirty'}, info)
     if any('dirty' in data[k][args.build] for k in keys):
         commits.append('dirty')
@@ -632,6 +632,7 @@ def main():
     a.set_defaults(func=attach_times)
     t = sub.add_parser('table', help="every commit's time for one build, a column per benchmark")
     t.add_argument('--build', default='unsafe')
+    t.add_argument('--benchmark', action='append', help='only this benchmark, repeatable')
     t.set_defaults(func=table)
     g = sub.add_parser('plot', help='write the history as an HTML page of charts')
     g.add_argument('--out', default=PAGE)
