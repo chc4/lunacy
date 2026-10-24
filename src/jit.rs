@@ -1221,7 +1221,8 @@ pub struct JitContext {
     size: usize,
     /// The shared code of an exit through a snapshot. See Note [Snapshots].
     exit_snapshot: usize,
-    pub perf_map: Option<std::cell::RefCell<std::fs::File>>,
+    /// Written for perf to read after the run, so it is buffered unless `perf_sync` syncs it.
+    pub perf_map: Option<std::cell::RefCell<std::io::BufWriter<std::fs::File>>>,
     pub window_dump: Option<std::cell::RefCell<std::fs::File>>,
     /// How often each counted piece of allocator code ran (`window_count!`).
     #[cfg(feature = "window_dump")]
@@ -1638,7 +1639,7 @@ impl JitContext {
             perf_map = {
                 let pid = std::process::id();
                 let path = format!("/tmp/perf-{}.map", pid);
-                std::fs::File::create(path).ok().map(|f| std::cell::RefCell::new(f))
+                std::fs::File::create(path).ok().map(|f| std::cell::RefCell::new(std::io::BufWriter::new(f)))
             };
         }
         let mut window_dump = None;
@@ -2224,7 +2225,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             if buf.len() > at {
                 self.jctx.add_to_perf_map(unsafe { slab.add(at) } as usize, buf.len() - at, &format!("jit_region_{} {}:{}", id.0, source, line));
             }
-            self.jctx.perf_map.as_mut().map(|mut map| map.get_mut().sync_all());
+            // A crash in the region's code then still finds it in the map.
+            #[cfg(feature = "perf_sync")]
+            if let Some(map) = self.jctx.perf_map.as_mut().map(|map| map.get_mut()) {
+                map.flush().and_then(|_| map.get_ref().sync_all()).ok();
+            }
         }
 
         self.blocks[id.0 as usize].jit_info.entry = Some(entrypoint);

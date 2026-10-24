@@ -30,11 +30,12 @@ A sample whose chain returns to the interpreter where JIT code does is JIT
 time, though no frame of it names the JIT code (one on the `ret` of a function
 it called). `perf script -F ip,sym` shows where a tier's samples are.
 
-    tools/tiers.py [--freq HZ] perf-a.data [perf-b.data ...]
+    tools/tiers.py [--freq HZ] [--top TIER] perf-a.data [perf-b.data ...]
 
 With `--freq`, the frequency the profiles were recorded at (`perf record -F`),
 each tier's time too: its samples over the frequency, as the program runs on
-one thread.
+one thread. With `--top`, each profile's hottest functions in that tier, by
+their own samples and by the samples of everything they called.
 
 (`perf` must be on PATH, as in `nix develop`.)
 """
@@ -116,13 +117,39 @@ def tier(frames, returns=frozenset()):
     return 'other'
 
 
+def top(path, name, count=25):
+    """The hottest functions of the samples in tier `name`."""
+    returns = jit_returns(path)
+    own, within, total = Counter(), Counter(), 0
+    for frames in samples(path):
+        if tier(frames, returns) != name:
+            continue
+        total += 1
+        user = [sym for ip, sym in frames if ip < KERNEL]
+        own[user[0]] += 1
+        within.update(set(user))
+    print(f'== {path}: {total} samples in {name}')
+    for title, counts in (('own', own), ('with callees', within)):
+        print(f'  {title}')
+        for sym, n in counts.most_common(count):
+            print(f'  {100 * n / total:>6.1f}%  {sym[:150]}')
+
+
 def main():
     args = sys.argv[1:]
-    freq = None
-    if args[:1] == ['--freq']:
-        freq, args = float(args[1]), args[2:]
+    freq, only = None, None
+    while args[:1] in (['--freq'], ['--top']):
+        if args[0] == '--freq':
+            freq = float(args[1])
+        else:
+            only = args[1]
+        args = args[2:]
     if not args:
         sys.exit(__doc__)
+    if only:
+        for path in args:
+            top(path, only)
+        return
     width = max(len(p) for p in args)
     print(f"{'profile':<{width}}  {'samples':>7}  " + '  '.join(f'{t:>13}' for t in TIERS + ['kernel']))
     times = []
