@@ -17,7 +17,7 @@ use std::{error::Error, ops::Deref};
 use std::io::Write;
 
 use internment::ArenaIntern;
-use indexmap::IndexMap;
+use crate::hash_part::HashPart;
 
 use qcell::{LCell, LCellOwner};
 use crate::{TLCell, TlcOwner, Owner};
@@ -31,6 +31,27 @@ pub struct BlockId(pub usize);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct HashRef(pub u8);
 
+/// A hash key and the index its init expects the key at, in one word for a window op's hole.
+#[derive(Debug, Clone, Copy)]
+#[repr(transparent)]
+pub struct PackedHref(u64);
+
+impl PackedHref {
+    pub fn pack(href: HashRef, index: usize) -> Self {
+        PackedHref((index as u64) << 8 | href.0 as u64)
+    }
+
+    #[inline(always)]
+    pub fn href(self) -> HashRef {
+        HashRef(self.0 as u8)
+    }
+
+    #[inline(always)]
+    pub fn index(self) -> usize {
+        (self.0 >> 8) as usize
+    }
+}
+
 /// Where the table a hash key's field is in comes from. See Note [Table
 /// metatables].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -38,7 +59,7 @@ pub enum Place {
     /// The hash key's register's: a table's own, or a userdata's `__index`
     /// table.
     Register,
-    /// The metatable of the table hash key `h`'s witness found.
+    /// The metatable of the table at hash key `h`'s place.
     Metatable(HashRef),
     /// The table in hash key `h`'s field, through its witness: an `__index`.
     Index(HashRef),
@@ -47,26 +68,6 @@ pub enum Place {
 }
 
 impl Place {
-    /// As a JIT helper takes it.
-    pub fn bits(self) -> u16 {
-        match self {
-            Place::Register => 0,
-            Place::Metatable(h) => 1 << 8 | h.0 as u16,
-            Place::Index(h) => 2 << 8 | h.0 as u16,
-            Place::UserdataMetatable => 3 << 8,
-        }
-    }
-
-    pub fn from_bits(bits: u16) -> Self {
-        let h = HashRef(bits as u8);
-        match bits >> 8 {
-            0 => Place::Register,
-            1 => Place::Metatable(h),
-            2 => Place::Index(h),
-            _ => Place::UserdataMetatable,
-        }
-    }
-
     /// Whether the table is found from the hash key's own register, which its hash keys live with.
     pub fn own_register(self) -> bool {
         matches!(self, Place::Register | Place::UserdataMetatable)
@@ -501,7 +502,7 @@ pub struct Table<'src, 'intern> {
     pub array: FVec<LBoxed<'src, 'intern>>,
     /// Inserted into and cleared only through `insert_hash` and `clear_hash`,
     /// which count its entries' moves if it's `cached`.
-    pub hash: IndexMap<LCanon<'src, 'intern>, LBoxed<'src, 'intern>, InternedHasher>,
+    pub hash: HashPart<'src, 'intern>,
     pub epoch: usize,
     /// Whether caches hold its entries' addresses, which moving its entries
     /// invalidates: the global environment's, and the strings' table's. See
@@ -588,7 +589,7 @@ impl<'src, 'intern> Table<'src, 'intern> {
             None => {
                 let at = match (self.hash.get_index(hint), key.unbox()) {
                     (Some((held, _)), _) if held.boxed().bits() == key.bits() => Some(hint),
-                    (_, LValue::OwnedString(g)) => self.hash.get_index_of(&StringBytes(g.as_slice())),
+                    (_, LValue::OwnedString(g)) => string_index(&self.hash, g.as_slice()),
                     (_, LValue::Integer(i)) => self.hash.get_index_of(&LCanon::number(i as f64)),
                     (_, LValue::Double(n)) => self.hash.get_index_of(&LCanon::number(n.0)),
                     _ => self.hash.get_index_of(&LCanon(key)),
@@ -602,7 +603,7 @@ impl<'src, 'intern> Table<'src, 'intern> {
     pub fn new(array: usize, hash: usize) -> Self {
         Self {
             array: Vec::with_capacity(array).into(),
-            hash: IndexMap::with_capacity_and_hasher(hash, InternedHasher::default()),
+            hash: HashPart::with_capacity(hash),
             epoch: 0,
             cached: false,
             kind: 0,
@@ -794,7 +795,8 @@ impl<'src, 'intern> Tc<Table<'src, 'intern>> {
     }
 
     pub fn get_string(&self, owner: &Owner, bytes: &[u8]) -> LBoxed<'src, 'intern> {
-        self.ro(owner).hash.get(&StringBytes(bytes)).copied().unwrap_or(LBoxed::NIL)
+        let hash = &self.ro(owner).hash;
+        string_index(hash, bytes).and_then(|at| hash.get_index(at)).map_or(LBoxed::NIL, |(_, value)| *value)
     }
 
     /// Look up a number key, which needs no intern arena to canonicalize.
@@ -1018,10 +1020,10 @@ impl Hash for StringBytes<'_> {
     }
 }
 
-impl<'src, 'intern> indexmap::Equivalent<LCanon<'src, 'intern>> for StringBytes<'_> {
-    fn equivalent(&self, key: &LCanon<'src, 'intern>) -> bool {
-        matches!(key.boxed().unbox(), LValue::InternedString(s) if s.as_bytes() == self.0)
-    }
+/// The index of the string key with bytes `bytes` in `hash`. It needs no intern arena, since the
+/// bytes hash as their interned string does. See Note [Canonical values].
+fn string_index(hash: &HashPart<'_, '_>, bytes: &[u8]) -> Option<usize> {
+    hash.find(hash.hasher().hash_one(StringBytes(bytes)),|key| matches!(key.boxed().unbox(), LValue::InternedString(s) if s.as_bytes() == bytes))
 }
 
 /// An `LBoxed` in canonical form, giving owner-free `Hash`/`Eq`. See Note [Canonical values].
@@ -2568,37 +2570,6 @@ impl<'src, 'intern> RunState<'src, 'intern> {
         }
     }
 
-    /// The table at `place`, for a hash key of `slot`: the one a key found
-    /// down a table's `__index` chain is in comes from the witnesses of the
-    /// hash keys before it, which hold. See Note [Table metatables].
-    pub fn place_table(&self, owner: &Owner, slot: usize, place: Place) -> Option<Tc<Table<'src, 'intern>>> {
-        match place {
-            Place::Register => self.hash_part_at(owner, slot),
-            Place::Metatable(h) => {
-                let witness = self.hash_witnesses[self.witness_base + h.0 as usize];
-                // Its witness holds, so its table is alive.
-                let tab: Tc<Table<'src, 'intern>> = Tc(unsafe { Gc::from_addr(witness.table) });
-                tab.ro(owner).metatable.clone()
-            },
-            Place::Index(h) => {
-                let witness = self.hash_witnesses[self.witness_base + h.0 as usize];
-                unsafe { *witness.value.cast::<LBoxed<'src, 'intern>>() }.as_table()
-            },
-            Place::UserdataMetatable => match self.vals[self.base + slot].unbox() {
-                LValue::Userdata(u) => u.ro(owner).metatable().cloned(),
-                _ => None,
-            },
-        }
-    }
-
-    /// Whether the frame's witness for `href`, a hash key of `slot` at
-    /// `place`, still holds: its table is the one it saw, at the epoch it saw.
-    /// See Note [Hash witnesses].
-    pub fn witness_holds(&self, owner: &Owner, slot: usize, place: Place, href: u8) -> bool {
-        let witness = self.hash_witnesses[self.witness_base + href as usize];
-        self.place_table(owner, slot, place).is_some_and(|tab| witness.table == tab.0.to_addr() && witness.epoch == tab.ro(owner).epoch)
-    }
-
     /// Whether the entry at the index of the frame's witness for `href`, a
     /// hash key of `slot`, still has `key`, with a value of type `expected`,
     /// in the table `slot` reaches now.
@@ -2680,7 +2651,7 @@ impl<'src, 'intern> Vm<'src, 'intern> {
         let os = (InternString::intern(intern, "os"), LValue::Table(Tc::new(os_tab)));
         let _g = Tc::new(Table {
             array: vec![].into(),
-            hash: IndexMap::<_, _, InternedHasher>::from_iter(
+            hash: HashPart::from_iter(
                 vec![
                 (InternString::intern(intern, "_VERSION"), LValue::InternedString(intern_bytes(intern, b"Lua 5.1"))),
                 (InternString::intern(intern, "print"), LValue::NClosure(NClosure::pure(|seq, args, _returns, owner| {
