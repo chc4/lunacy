@@ -33,6 +33,11 @@ tests: test test-stencils
 unit filter:
     {{SHARED}} cargo test --features "gc_sanitize" --lib {{filter}}
 
+# Use the repository's git hooks (tools/git-hooks) in every worktree. The pre-commit hook runs
+# `golden-release`.
+install-hooks:
+    git config core.hooksPath tools/git-hooks
+
 # Run lunacy against the golden testcases
 [env("RUST_BACKTRACE","1")]
 test:
@@ -190,11 +195,12 @@ golden-watchpoints:
 golden +names:
     LUNACY_GOLDEN={{replace(names, " ", ",")}} {{SHARED}} cargo test --features gc_sanitize --test golden_tests test_golden
 
-# `golden` built optimized, with the features `GOLDEN_FEATURES` names (`just GOLDEN_FEATURES=gas
-# golden-release ...`): JIT code from release stencils, which a debug run doesn't copy.
+# `golden` built optimized, which runs the JIT's copied stencils as a debug build doesn't. With no
+# `names` it runs every golden test. `GOLDEN_FEATURES` names features to build with, as in
+# `just GOLDEN_FEATURES=gas golden-release <name>`. The pre-commit hook runs it.
 GOLDEN_FEATURES := ""
-golden-release +names:
-    LUNACY_GOLDEN={{replace(names, " ", ",")}} {{SHARED}} cargo test --release --features "{{GOLDEN_FEATURES}}" --test golden_tests test_golden
+golden-release *names:
+    {{ if names == "" { "" } else { "LUNACY_GOLDEN=" + replace(names, " ", ",") } }} {{SHARED}} cargo test --release --features "{{GOLDEN_FEATURES}}" --test golden_tests test_golden
 
 # The golden tests, each with random gas (`LUNACY_GOLDEN_GAS_SEED`, from `seed`, else
 # a random one, printed): JIT code stopped anywhere must leave a test's output as it
@@ -230,11 +236,6 @@ golden-conservative seed='' profile='dev':
 # failing with how many of those runs fail. See Note [Conservative information].
 golden-conservative-every +names:
     LUNACY_GOLDEN={{replace(names, " ", ",")}} LUNACY_GOLDEN_EFFECT_EVERY=1 {{SHARED}} cargo test --features "gc_sanitize conservative_information" --test golden_tests test_golden -- --nocapture 2>&1 | grep -E "yields fail|panicked|test result"
-
-# Golden tests, each against its expected output, under the default build,
-# immediate_jit, no_dynamic_guards and both (tools/golden_builds.py).
-golden-builds +tests:
-    python3 tools/golden_builds.py {{tests}}
 
 # Runs of window residuals in a benchmark (docs/jit-register-cache.md): run it on
 # the LBBV interpreter tier (every block entry counted, none hidden by the JIT)
