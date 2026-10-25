@@ -270,11 +270,17 @@ impl<T> Gc<T> {
             alive: AtomicBool::new(true),
 
             #[cfg(not(feature = "gc_sanitize"))]
-            finalize: |ptr| unsafe { drop(Box::from_raw(ptr.cast::<GcInner<T>>())) },
+            finalize: |ptr| unsafe {
+                core::ptr::drop_in_place(ptr.cast::<GcInner<T>>());
+                mimalloc::Heap::free(ptr.cast());
+            },
             val
         };
-        let ptr = Box::leak(Box::new(inner)) as *mut GcInner<T>;
-        unsafe { link(ptr.cast()) };
+        let ptr = allocate(std::alloc::Layout::new::<GcInner<T>>()).cast::<GcInner<T>>();
+        unsafe {
+            ptr.write(inner);
+            link(ptr.cast());
+        }
         Self { ptr: unsafe { core::ptr::NonNull::new_unchecked(ptr) } }
     }
 
@@ -390,6 +396,23 @@ impl<T> GcInner<T> {
     };
 }
 
+// Note [Cell heap]
+// ~~~~~~~~~~~~~~~~
+// Cells are allocated from a mimalloc heap of the thread's own, apart from every other allocation
+// of the VM. The Lua program's objects then share pages only with each other, not with the
+// specializer's and the JIT's allocations, so the objects it uses together are near each other.
+// A cell may be freed from any thread, but only allocated on the thread whose heap it is.
+
+/// Memory for a cell of `layout`, from the thread's cell heap. See Note [Cell heap].
+fn allocate(layout: std::alloc::Layout) -> *mut u8 {
+    // SAFETY: the heap is the thread's own, and a cell is never empty.
+    let ptr = unsafe { (*hp()).cells.get_or_insert_with(mimalloc::Heap::new).alloc(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    ptr
+}
+
 /// Put a new cell on the heap's list of every cell, and charge the heap its `size`.
 /// Only accounts for the allocation; stepping happens at safepoints, which have the
 /// roots. See Note [GC roots].
@@ -459,10 +482,7 @@ impl Gc<LStr> {
         let layout = Self::layout(len);
         // A cell's size fits its header's.
         let size = u32::try_from(layout.size()).expect("string too long");
-        let cell = unsafe { std::alloc::alloc(layout) }.cast::<GcInner<LStr>>();
-        if cell.is_null() {
-            std::alloc::handle_alloc_error(layout);
-        }
+        let cell = allocate(layout).cast::<GcInner<LStr>>();
         unsafe {
             cell.write(GcInner {
                 kind: <LStr as CellKind>::cell_kind(),
@@ -477,11 +497,7 @@ impl Gc<LStr> {
                 #[cfg(feature = "gc_sanitize")]
                 alive: AtomicBool::new(true),
                 #[cfg(not(feature = "gc_sanitize"))]
-                finalize: |ptr| {
-                    let layout = std::alloc::Layout::from_size_align_unchecked(
-                        (*ptr).size as usize, core::mem::align_of::<GcInner<LStr>>());
-                    std::alloc::dealloc(ptr.cast(), layout)
-                },
+                finalize: |ptr| mimalloc::Heap::free(ptr.cast()),
                 val: LStr { len, bytes: [] },
             });
             let mut writer = LStrWriter { at: (&raw mut (*cell).val.bytes).cast(), left: len };
@@ -646,11 +662,14 @@ pub struct Heap {
     current_white: u8,
     state_root: Option<RootRef>,
     spec_root: Option<RootRef>,
+    /// The heap cells are allocated from, made on the first allocation. See Note [Cell heap].
+    cells: Option<mimalloc::Heap>,
 }
 
 impl Heap {
     const fn new() -> Self {
         Self {
+            cells: None,
             top: AtomicPtr::new(core::ptr::null_mut()),
             roots: BTreeMap::new(),
             gray: Vec::new(),

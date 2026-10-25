@@ -29,6 +29,8 @@ extern crate libmimalloc_sys as ffi;
 
 #[cfg(feature = "extended")]
 mod extended;
+#[cfg(feature = "extended")]
+pub use extended::Heap;
 
 use core::alloc::{GlobalAlloc, Layout};
 use core::ffi::c_void;

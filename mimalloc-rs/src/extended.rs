@@ -1,5 +1,45 @@
 use crate::MiMalloc;
+use core::alloc::Layout;
 use core::ffi::c_void;
+
+/// A mimalloc heap of its own, whose blocks are on pages no other heap allocates from. Only the
+/// thread that made it may allocate from it, and its blocks may be freed from any thread. When it
+/// is dropped, the blocks still allocated from it go to the thread's default heap.
+pub struct Heap(*mut ffi::mi_heap_t);
+
+impl Heap {
+    pub fn new() -> Self {
+        Heap(unsafe { ffi::mi_heap_new() })
+    }
+
+    /// A block for `layout`, or null if there is no memory for one.
+    ///
+    /// # Safety
+    /// The calling thread must be the one that made the heap, and `layout` must have a nonzero size.
+    #[inline]
+    pub unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
+        if crate::plain(layout.size(), layout.align()) {
+            ffi::mi_heap_malloc(self.0, layout.size()) as *mut u8
+        } else {
+            ffi::mi_heap_malloc_aligned(self.0, layout.size(), layout.align()) as *mut u8
+        }
+    }
+
+    /// Free a block of any heap.
+    ///
+    /// # Safety
+    /// `ptr` must be a live block of a mimalloc heap.
+    #[inline]
+    pub unsafe fn free(ptr: *mut u8) {
+        ffi::mi_free(ptr as *mut c_void);
+    }
+}
+
+impl Drop for Heap {
+    fn drop(&mut self) {
+        unsafe { ffi::mi_heap_delete(self.0) }
+    }
+}
 #[cfg(not(feature = "v2"))]
 use core::ffi::{c_char, CStr};
 
