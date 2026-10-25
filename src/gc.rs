@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::cell::{Cell, UnsafeCell};
 use std::marker::PhantomData;
 use std::collections::BTreeMap;
-use std::sync::atomic::{Ordering, AtomicBool};
+use std::sync::atomic::{Ordering, AtomicBool, AtomicPtr};
 use crate::vm::{Tc, LValue, LBoxed, LCanon, LClosure, NClosure, Table, Upvalue, Userdata};
 use crate::vm::FVec;
 use crate::{TLCell, TlcOwner, Owner};
@@ -257,6 +257,7 @@ impl<T> Gc<T> {
     pub fn new(val: T) -> Self where T: CellKind {
         let inner = GcInner {
             kind: <T as CellKind>::cell_kind(),
+            next: AtomicPtr::new(core::ptr::null_mut()),
             // Born white; swept next cycle unless reached. See Note [Incremental GC].
             color: Cell::new(white()),
             size: GcInner::<T>::SIZE,
@@ -278,7 +279,7 @@ impl<T> Gc<T> {
         let ptr = allocate(std::alloc::Layout::new::<GcInner<T>>()).cast::<GcInner<T>>();
         unsafe {
             ptr.write(inner);
-            charge(ptr.cast());
+            link(ptr.cast());
         }
         Self { ptr: unsafe { core::ptr::NonNull::new_unchecked(ptr) } }
     }
@@ -380,6 +381,7 @@ pub(crate) struct GcInner<T: ?Sized> {
     alive: AtomicBool,
     /// The cell's size in bytes, which every cell's fits.
     size: u32,
+    next: AtomicPtr<GcInner<()>>,
     finalize: fn(*mut GcInner<()>),
     // `pub(crate)` so the JIT can address a cell's payload with dynasm's typed
     // offset (`offset_of!(GcInner<_>, val)`).
@@ -400,10 +402,6 @@ impl<T> GcInner<T> {
 // of the VM. The Lua program's objects then share pages only with each other, not with the
 // specializer's and the JIT's allocations, so the objects it uses together are near each other.
 // A cell may be freed from any thread, but only allocated on the thread whose heap it is.
-//
-// The collector finds every cell by visiting the heap's blocks. A visit can't free a block of the
-// heap it visits, so a sweep collects the dead cells it finds and frees them once the visit is
-// done.
 
 /// Memory for a cell of `layout`, from the thread's cell heap. See Note [Cell heap].
 fn allocate(layout: std::alloc::Layout) -> *mut u8 {
@@ -415,25 +413,24 @@ fn allocate(layout: std::alloc::Layout) -> *mut u8 {
     ptr
 }
 
-/// Charge the heap a new cell's `size`. Only accounts for the allocation; stepping happens at
-/// safepoints, which have the roots. See Note [GC roots].
+/// Put a new cell on the heap's list of every cell, and charge the heap its `size`.
+/// Only accounts for the allocation; stepping happens at safepoints, which have the
+/// roots. See Note [GC roots].
 ///
 /// # Safety
-/// `cell` must be a new, initialized cell.
-unsafe fn charge(cell: *mut GcInner<()>) {
-    unsafe { (*hp()).total_bytes += (*cell).size as usize };
-}
-
-/// Whether `cell`'s finalizer ran already. With `gc_sanitize` a finalized cell stays allocated,
-/// so a visit of the heap finds it again.
-#[inline]
-unsafe fn finalized(cell: *const GcInner<()>) -> bool {
-    #[cfg(feature = "gc_sanitize")]
-    return unsafe { !(*cell).alive.load(Ordering::Acquire) };
-    #[cfg(not(feature = "gc_sanitize"))]
-    {
-        let _ = cell;
-        false
+/// `cell` must be a new, initialized cell, on no list yet.
+unsafe fn link(cell: *mut GcInner<()>) {
+    let heap = hp();
+    unsafe {
+        let mut top = (*heap).top.load(Ordering::Acquire);
+        loop {
+            (*cell).next.store(top, Ordering::Release);
+            match (*heap).top.compare_exchange(top, cell, Ordering::Acquire, Ordering::Relaxed) {
+                Ok(_) => break,
+                Err(new_top) => top = new_top,
+            }
+        }
+        (*heap).total_bytes += (*cell).size as usize;
     }
 }
 
@@ -489,6 +486,7 @@ impl Gc<LStr> {
         unsafe {
             cell.write(GcInner {
                 kind: <LStr as CellKind>::cell_kind(),
+                next: AtomicPtr::new(core::ptr::null_mut()),
                 // Born white; swept next cycle unless reached. See Note [Incremental GC].
                 color: Cell::new(white()),
                 size,
@@ -505,7 +503,7 @@ impl Gc<LStr> {
             let mut writer = LStrWriter { at: (&raw mut (*cell).val.bytes).cast(), left: len };
             fill(&mut writer);
             assert!(writer.left == 0, "string written short of its length");
-            charge(cell.cast());
+            link(cell.cast());
             Self { ptr: core::ptr::NonNull::new_unchecked(cell) }
         }
     }
@@ -646,6 +644,7 @@ fn push_grayagain<T: Mark>(ptr: *const GcInner<T>) {
 }
 
 pub struct Heap {
+    top: AtomicPtr<GcInner<()>>,
     roots: BTreeMap<*const (), (Box<dyn Mark>, usize)>,
     /// Gray objects awaiting scanning, each with its scan thunk.
     gray: Vec<(*const GcInner<()>, ScanFn)>,
@@ -665,15 +664,13 @@ pub struct Heap {
     spec_root: Option<RootRef>,
     /// The heap cells are allocated from, made on the first allocation. See Note [Cell heap].
     cells: Option<mimalloc::Heap>,
-    /// The dead cells a sweep found, kept for the next sweep's. See Note [Cell heap].
-    dead: Vec<*mut GcInner<()>>,
 }
 
 impl Heap {
     const fn new() -> Self {
         Self {
             cells: None,
-            dead: Vec::new(),
+            top: AtomicPtr::new(core::ptr::null_mut()),
             roots: BTreeMap::new(),
             gray: Vec::new(),
             grayagain: Vec::new(),
@@ -766,29 +763,26 @@ impl Heap {
     ///   * All GC objects which will be used after must have been marked.
     unsafe fn sweep_free(_owner: &Owner) {
         let heap = hp();
-        let white = white();
-        unsafe {
-            // The dead are freed after the visit that finds them. See Note [Cell heap].
-            let mut dead = core::mem::take(&mut (*heap).dead);
-            if let Some(cells) = &(*heap).cells {
-                cells.visit(|block| {
-                    let cell = block.cast::<GcInner<()>>();
-                    if (*cell).color.get() == white && !finalized(cell) {
-                        dead.push(cell);
-                    }
-                });
+        let dead = white();
+        let mut prev: *mut AtomicPtr<GcInner<()>> = unsafe { &raw mut (*heap).top };
+        let mut current = unsafe { (*heap).top.load(Ordering::Acquire) };
+        while current != core::ptr::null_mut() {
+            let next_ptr = unsafe { (*current).next.load(Ordering::Acquire) };
+            if unsafe { (*current).color.get() } == dead {
+                debug!("freeing {current:p}");
+                unsafe {
+                    (*prev).store(next_ptr, Ordering::Release);
+                    (*heap).total_bytes = (*heap).total_bytes.saturating_sub((*current).size as usize);
+                    ((*current).finalize)(current.cast());
+                }
+            } else {
+                prev = unsafe { &raw mut (*current).next };
             }
-            for &cell in &dead {
-                debug!("freeing {cell:p}");
-                (*heap).total_bytes = (*heap).total_bytes.saturating_sub((*cell).size as usize);
-                ((*cell).finalize)(cell);
-            }
-            dead.clear();
-            (*heap).dead = dead;
-            // Survivors are black; flipping makes them the new white. New black == old dead,
-            // which no live object holds.
-            (*heap).current_white = white ^ 1;
+            current = next_ptr;
         }
+        // Survivors are black; flipping makes them the new white. New black == old dead,
+        // which no live object holds.
+        unsafe { (*heap).current_white = dead ^ 1; }
     }
 
     /// Atomic tail of a cycle: fold in grayagain, re-scan the roots, drain, sweep, and
@@ -1029,15 +1023,12 @@ impl<'lua> GcCtx<'lua> {
 
 impl Drop for Heap {
     fn drop(&mut self) {
-        let Some(cells) = &self.cells else { return };
-        // Cells are freed after the visit that finds them. See Note [Cell heap].
-        let mut all = Vec::new();
-        cells.visit(|block| all.push(block.cast::<GcInner<()>>()));
-        for cell in all {
+        let mut current = self.top.load(Ordering::Acquire);
+        while current != core::ptr::null_mut() {
             unsafe {
-                if !finalized(cell) {
-                    ((*cell).finalize)(cell);
-                }
+                let next = (*current).next.load(Ordering::Acquire);
+                ((*current).finalize)(current.cast());
+                current = next;
             }
         }
     }

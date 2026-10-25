@@ -12,28 +12,17 @@ impl Heap {
         Heap(unsafe { ffi::mi_heap_new() })
     }
 
-    /// A block for `layout` that starts at the address returned, or null if there is no memory for
-    /// one. An aligned allocation's address may be inside its block, and `visit` reports a block by
-    /// its start. So `layout` must be one mimalloc's plain allocation aligns.
+    /// A block for `layout`, or null if there is no memory for one.
     ///
     /// # Safety
     /// The calling thread must be the one that made the heap, and `layout` must have a nonzero size.
     #[inline]
     pub unsafe fn alloc(&self, layout: Layout) -> *mut u8 {
-        assert!(crate::plain(layout.size(), layout.align()), "a layout mimalloc's plain allocation aligns");
-        ffi::mi_heap_malloc(self.0, layout.size()) as *mut u8
-    }
-
-    /// Call `found` with the start of every block allocated from the heap. `found` must not free a
-    /// block of the heap, since mimalloc checks that the blocks it visits are each page's used ones.
-    pub fn visit<F: FnMut(*mut u8)>(&self, mut found: F) {
-        unsafe extern "C" fn each<F: FnMut(*mut u8)>(_: *const ffi::mi_heap_t, _: *const ffi::mi_heap_area_t, block: *mut c_void, _: usize, found: *mut c_void) -> bool {
-            if !block.is_null() {
-                unsafe { (*found.cast::<F>())(block.cast()) };
-            }
-            true
+        if crate::plain(layout.size(), layout.align()) {
+            ffi::mi_heap_malloc(self.0, layout.size()) as *mut u8
+        } else {
+            ffi::mi_heap_malloc_aligned(self.0, layout.size(), layout.align()) as *mut u8
         }
-        unsafe { ffi::mi_heap_visit_blocks(self.0, true, Some(each::<F>), (&raw mut found).cast()) };
     }
 
     /// Free a block of any heap.
