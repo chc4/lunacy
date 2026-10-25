@@ -60,18 +60,23 @@ use crate::window::{Access, Window, WINDOW};
 
 // Note [Parallel moves]
 // ~~~~~~~~~~~~~~~~~~~~~
-// A parallel move fills distinct destination registers all at once, from
-// registers or stack homes. Destinations being distinct, each component of its
-// location transfer graph is a "windmill": at most one cycle (the axle), with
-// trees (the blades) hanging off it (Rideau, Serpette & Leroy, "Tilting at
-// windmills with Coq"; https://compiler.club/parallel-moves/). It is
-// sequentialized by peeling blades: a move whose destination no remaining move
-// reads is emitted and removed, which may free another. When every remaining
-// destination is still read only axles are left: one register of a cycle is
-// saved to `SCRATCH` and its readers redirected there, turning the cycle into a
-// blade. Loads read no register, so they are never on an axle. `SCRATCH` holds
-// one value at a time: peeling doesn't stall again until a cycle broken through
-// it has peeled completely.
+// A parallel move fills distinct destination registers all at once, each with a
+// value: one that registers hold, or a slot's stack home. A value may be held
+// by several registers and wanted by several destinations. The destinations
+// wanting one value are a class, and one of them is its representative: one
+// already holding the value if there is one.
+//
+// The representatives are filled first, each from any location still holding
+// its value, preferring one in the form it wants. One waits while it holds the
+// last copy of a value whose own representative isn't filled yet. When every
+// one waits, what is left is cycles (Rideau, Serpette & Leroy, "Tilting at
+// windmills with Coq"; https://compiler.club/parallel-moves/), and one is broken
+// by copying such a last copy aside: into another destination of its own value,
+// which wants it anyway, or failing one into `SCRATCH`. Loads read no
+// register, so they are never on a cycle. Then every other destination is
+// copied from a location holding its value, register to register. `SCRATCH`
+// holds one value at a time: filling doesn't stall again until a cycle broken
+// through it has been filled completely.
 
 // Note [Unboxed doubles]
 // ~~~~~~~~~~~~~~~~~~~~~~
@@ -270,6 +275,16 @@ impl Cache {
         entry
     }
 
+    /// Each register half holding a value, with the value.
+    fn holding(&self) -> SmallVec<[(Loc, u32); WINDOW]> {
+        (0..WINDOW).filter_map(|reg| Some((self.loc(reg), self.regs[reg]?))).collect()
+    }
+
+    /// What a destination wanting `slot`'s current value is filled with.
+    fn wanted(&self, slot: usize) -> Wanted {
+        self.value(slot).map_or(Wanted::Memory(slot), Wanted::Held)
+    }
+
     /// For each register, a slot naming the value it holds.
     pub fn regs(&self) -> Placement {
         self.regs.map(|value| value.and_then(|value| self.named(value).next()))
@@ -322,11 +337,6 @@ impl Cache {
     /// value: taking `reg` loses nothing.
     fn copied(&self, reg: usize, keeps: impl Fn(usize) -> bool) -> bool {
         self.regs[reg].is_some_and(|value| (0..WINDOW).any(|other| other != reg && self.regs[other] == Some(value) && keeps(other)))
-    }
-
-    /// Whether `reg` holds `slot`'s value in the form `unboxed` asks for.
-    fn holds(&self, reg: usize, slot: usize, unboxed: bool) -> bool {
-        self.has(reg, slot) && self.unboxed.contains(reg) == unboxed
     }
 
     /// The store bringing dirty `slot`'s stack home up to date.
@@ -460,23 +470,16 @@ impl WindowAlloc {
             .filter(|&&slot| !to.dirty.contains(&slot) && live.contains(slot))
             .map(|&slot| now.store(slot))
             .collect();
-        let mut moves: SmallVec<[(Loc, Source); 8]> = SmallVec::new();
-        let mut copies: SmallVec<[(Loc, Loc); WINDOW]> = SmallVec::new();
+        let mut wants: SmallVec<[(Loc, Wanted); WINDOW]> = SmallVec::new();
         for reg in 0..WINDOW {
             let Some(value) = to.regs[reg] else { continue };
-            let dst = to.loc(reg);
             // The names of a target register's value hold one value, so any of them is its source.
             // A slot no register names is current on the stack.
             let names = || to.named(value);
-            let src = names()
-                .find(|&slot| now.has(reg, slot))
-                .map(|_| now.loc(reg))
-                .or_else(|| names().find_map(|slot| now.source(slot, dst.unboxed)));
-            let slot = names().next().expect("a held value has a name");
-            fill(&mut moves, &mut copies, dst, slot, src);
+            let held = names().find(|&slot| now.has(reg, slot)).or_else(|| names().find(|&slot| now.value(slot).is_some())).map(|slot| now.wanted(slot));
+            wants.push((to.loc(reg), held.unwrap_or_else(|| Wanted::Memory(names().next().expect("a held value has a name")))));
         }
-        parallel_move(&mut moves, &mut emits);
-        emits.extend(copies.into_iter().map(|(dst, src)| Emit::Move { dst, src }));
+        parallel_move(&wants, &now.holding(), &mut emits);
         emits
     }
 
@@ -569,18 +572,8 @@ impl WindowAlloc {
             .filter(|&&slot| now.value(slot).is_some_and(|value| !after.regs.contains(&Some(value))) && !rewritten(slot))
             .map(|&slot| now.store(slot))
             .collect();
-        let mut moves: SmallVec<[(Loc, Source); 8]> = SmallVec::new();
-        let mut copies: SmallVec<[(Loc, Loc); WINDOW]> = SmallVec::new();
-        for (reg, &slot) in want.iter().enumerate() {
-            let Some(slot) = slot else { continue };
-            let dst = after.loc(reg);
-            if now.holds(reg, slot, dst.unboxed) {
-                continue;
-            }
-            fill(&mut moves, &mut copies, dst, slot, now.source(slot, dst.unboxed));
-        }
-        parallel_move(&mut moves, &mut emits);
-        emits.extend(copies.into_iter().map(|(dst, src)| Emit::Move { dst, src }));
+        let wants: SmallVec<[(Loc, Wanted); WINDOW]> = want.iter().enumerate().filter_map(|(reg, &slot)| Some((after.loc(reg), now.wanted(slot?)))).collect();
+        parallel_move(&wants, &now.holding(), &mut emits);
         let named: SmallVec<[usize; WINDOW]> = after.names.keys().copied().collect();
         after.dirty.retain(|slot| named.contains(slot));
         self.cache = after;
@@ -678,23 +671,15 @@ impl WindowAlloc {
             }
         }
 
-        // Inputs into their registers in the forms the op takes them, as one parallel move; a
-        // repeated input in another register copies its first use afterwards.
-        let mut moves: SmallVec<[(Loc, Source); 8]> = SmallVec::new();
-        let mut copies: SmallVec<[(Loc, Loc); WINDOW]> = SmallVec::new();
+        // Inputs into their registers in the forms the op takes them, as one parallel move.
+        let mut wants: SmallVec<[(Loc, Wanted); WINDOW]> = SmallVec::new();
         for (i, (&slot, &access)) in slots.iter().zip(accesses).enumerate() {
             let dst = Loc { reg: regs[i], unboxed: doubles.contains(i) };
-            if access == Access::Write || now.holds(dst.reg, slot, dst.unboxed) {
-                continue;
-            }
-            match (0..i).find(|&j| accesses[j].reads() && slots[j] == slot) {
-                Some(first) if regs[first] == regs[i] => {}
-                Some(first) => copies.push((dst, Loc { reg: regs[first], unboxed: doubles.contains(first) })),
-                None => moves.push((dst, now.source(slot, dst.unboxed).map_or(Source::Memory(slot), Source::Reg))),
+            if access.reads() && !wants.iter().any(|&(at, _)| at == dst) {
+                wants.push((dst, now.wanted(slot)));
             }
         }
-        parallel_move(&mut moves, &mut emits);
-        emits.extend(copies.into_iter().map(|(dst, src)| Emit::Move { dst, src }));
+        parallel_move(&wants, &now.holding(), &mut emits);
         emits.push(skip.map_or(Emit::Emitted, |skip| Emit::Op { skip }));
 
         for emit in &emits {
@@ -1407,51 +1392,94 @@ fn place_free(alloc: &WindowAlloc, ahead: &Ahead, step: usize, op: &Framed) -> (
     (want, out)
 }
 
+/// What a destination of a parallel move is filled with: a value registers hold, by its id in
+/// the window, or a slot's stack home.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Source {
-    Reg(Loc),
+enum Wanted {
+    Held(u32),
     Memory(usize),
 }
 
-/// Add filling `dst` with `slot`'s value, from `src` if a register has it, to
-/// `moves`; else from its stack home, or, if another destination already loads
-/// it, to `copies`, to copy from that one after the parallel move.
-fn fill(moves: &mut SmallVec<[(Loc, Source); 8]>, copies: &mut SmallVec<[(Loc, Loc); WINDOW]>, dst: Loc, slot: usize, src: Option<Loc>) {
-    match src {
-        Some(src) => moves.push((dst, Source::Reg(src))),
-        None => match moves.iter().find(|(_, src)| *src == Source::Memory(slot)) {
-            Some(&(first, _)) => copies.push((dst, first)),
-            None => moves.push((dst, Source::Memory(slot))),
-        },
-    }
+/// The destinations of a parallel move wanting one value, and the one filled first.
+struct Class {
+    wanted: Wanted,
+    dsts: SmallVec<[Loc; 4]>,
+    rep: Loc,
+    filled: bool,
 }
 
-/// Emit the parallel move `moves` (distinct destinations) as a sequence of
-/// moves and loads. A register's halves are distinct locations, and an axle
-/// is broken through the scratch of its destination's half. See Note
-/// [Parallel moves].
-fn parallel_move(moves: &mut SmallVec<[(Loc, Source); 8]>, emits: &mut SmallVec<[Emit; 16]>) {
-    moves.retain(|(dst, src)| *src != Source::Reg(*dst));
-    while !moves.is_empty() {
-        let read = |loc: Loc, moves: &[(Loc, Source)]| moves.iter().any(|(_, src)| *src == Source::Reg(loc));
-        match moves.iter().position(|&(dst, _)| !read(dst, moves)) {
-            Some(i) => {
-                let (dst, src) = moves.remove(i);
-                emits.push(match src {
-                    Source::Reg(src) => Emit::Move { dst, src },
-                    Source::Memory(slot) => Emit::Load { reg: dst.reg, slot, unboxed: dst.unboxed },
-                });
-            }
-            None => {
-                // Every destination is still read: an axle. Save one in SCRATCH.
-                let (dst, _) = moves[0];
-                let scratch = Loc { reg: SCRATCH, unboxed: dst.unboxed };
-                emits.push(Emit::Move { dst: scratch, src: dst });
-                for (_, src) in moves.iter_mut() {
-                    if *src == Source::Reg(dst) {
-                        *src = Source::Reg(scratch);
-                    }
-                }
+/// Emit the moves and loads filling each destination of `wants` with its value. The destinations
+/// are distinct, and `holding` says what each location holds now. A register's halves are distinct
+/// locations. See Note [Parallel moves].
+fn parallel_move(wants: &[(Loc, Wanted)], holding: &[(Loc, u32)], emits: &mut SmallVec<[Emit; 16]>) {
+    let mut contents: SmallVec<[(Loc, Wanted); 24]> = holding.iter().map(|&(loc, value)| (loc, Wanted::Held(value))).collect();
+    let mut classes: SmallVec<[Class; 8]> = SmallVec::new();
+    for &(dst, wanted) in wants {
+        match classes.iter_mut().find(|class| class.wanted == wanted) {
+            Some(class) => class.dsts.push(dst),
+            None => classes.push(Class { wanted, dsts: SmallVec::from_slice(&[dst]), rep: dst, filled: false }),
+        }
+    }
+    for class in &mut classes {
+        if let Some(&dst) = class.dsts.iter().find(|&&dst| contents.contains(&(dst, class.wanted))) {
+            class.rep = dst;
+            class.filled = true;
+        }
+    }
+    let content = |contents: &[(Loc, Wanted)], loc: Loc| contents.iter().find(|&&(at, _)| at == loc).map(|&(_, wanted)| wanted);
+    // A location holding `wanted`, preferring one in the form `dst` wants.
+    let source = |contents: &[(Loc, Wanted)], wanted: Wanted, dst: Loc| {
+        let holders = || contents.iter().filter(move |&&(_, w)| w == wanted).map(|&(loc, _)| loc);
+        holders().find(|loc| loc.unboxed == dst.unboxed).or_else(|| holders().next())
+    };
+    // Whether `loc` can be overwritten: it isn't a filled representative, or the last copy of a
+    // value whose representative isn't filled.
+    let safe = |contents: &[(Loc, Wanted)], classes: &[Class], loc: Loc| {
+        let last = content(contents, loc).is_some_and(|held| {
+            classes.iter().any(|class| class.wanted == held && !class.filled) && contents.iter().filter(|&&(_, w)| w == held).count() == 1
+        });
+        !last && !classes.iter().any(|class| class.filled && class.rep == loc)
+    };
+    let set = |contents: &mut SmallVec<[(Loc, Wanted); 24]>, loc: Loc, wanted: Wanted| {
+        contents.retain(|&mut (at, _)| at != loc);
+        contents.push((loc, wanted));
+    };
+    loop {
+        let pending: SmallVec<[usize; 8]> = (0..classes.len()).filter(|&i| !classes[i].filled).collect();
+        let Some(&first) = pending.first() else { break };
+        if let Some(&i) = pending.iter().find(|&&i| safe(&contents, &classes, classes[i].rep)) {
+            let (dst, wanted) = (classes[i].rep, classes[i].wanted);
+            emits.push(match wanted {
+                Wanted::Held(_) => Emit::Move { dst, src: source(&contents, wanted, dst).expect("a held value in some location") },
+                Wanted::Memory(slot) => Emit::Load { reg: dst.reg, slot, unboxed: dst.unboxed },
+            });
+            set(&mut contents, dst, wanted);
+            classes[i].filled = true;
+            continue;
+        }
+        // Every pending representative holds the last copy of a value still wanted: copy one
+        // aside, into another destination of that value if one can be overwritten.
+        let aside = pending.iter().find_map(|&i| {
+            let at = classes[i].rep;
+            let held = content(&contents, at)?;
+            let owner = classes.iter().find(|class| class.wanted == held)?;
+            owner.dsts.iter().copied().find(|&dst| dst != owner.rep && dst != at && safe(&contents, &classes, dst)).map(|dst| (at, dst))
+        });
+        let (at, dst) = aside.unwrap_or_else(|| {
+            let at = classes[first].rep;
+            let scratch = Loc { reg: SCRATCH, unboxed: at.unboxed };
+            assert!(safe(&contents, &classes, scratch), "SCRATCH holds one value at a time");
+            (at, scratch)
+        });
+        let held = content(&contents, at).expect("a waiting representative holds a value");
+        emits.push(Emit::Move { dst, src: at });
+        set(&mut contents, dst, held);
+    }
+    for class in &classes {
+        for &dst in class.dsts.iter().filter(|&&dst| dst != class.rep) {
+            if content(&contents, dst) != Some(class.wanted) {
+                emits.push(Emit::Move { dst, src: source(&contents, class.wanted, dst).expect("a filled value in some location") });
+                set(&mut contents, dst, class.wanted);
             }
         }
     }
@@ -2288,39 +2316,57 @@ mod tests {
         assert_eq!((want[1], want[2], want[3]), (Some(1), Some(5), None), "slot 5 over the copy of slot 1, not over slot 3");
     }
 
-    /// Cycles are broken through the scratch of a half: between general
-    /// registers, between XMM registers, and between the halves of two
-    /// registers, unboxing one into the other while boxing it back.
+    /// Run the parallel move filling `wants` from `holding` on a machine whose every half holds a
+    /// value of its own, and check each destination gets its value. Returns how many moves went
+    /// through `SCRATCH` and how many moves and loads there were.
+    fn check_parallel_move(wants: &[(Loc, Wanted)], holding: &[(Loc, u32)]) -> (usize, usize) {
+        let mut emits = SmallVec::new();
+        parallel_move(wants, holding, &mut emits);
+        let mut machine = Machine::default();
+        for &(loc, value) in holding {
+            *machine.half(loc) = Some(1000 + value as u64);
+        }
+        for emit in &emits {
+            machine.exec(*emit, None, &[]);
+        }
+        for &(dst, wanted) in wants {
+            let value = match wanted {
+                Wanted::Held(value) => 1000 + value as u64,
+                Wanted::Memory(slot) => slot as u64,
+            };
+            assert_eq!(*machine.half(dst), Some(value), "{dst} of {wants:?} from {holding:?}: {emits:?}");
+        }
+        let scratch = emits.iter().filter(|e| matches!(e, Emit::Move { dst: Loc { reg: SCRATCH, .. }, .. })).count();
+        (scratch, emits.len())
+    }
+
+    /// A cycle with no other destination of its values to copy one aside into goes through the
+    /// scratch of a half: between general registers, between XMM registers, and between the halves
+    /// of two registers, unboxing one into the other while boxing it back.
     #[test]
     fn parallel_move_cycle() {
         let w = |reg| Loc { reg, unboxed: false };
         let x = |reg| Loc { reg, unboxed: true };
-        let cases: [&[(Loc, Source)]; 3] = [
-            &[(w(0), Source::Reg(w(1))), (w(1), Source::Reg(w(0))), (w(2), Source::Memory(7))],
-            &[(x(0), Source::Reg(x(1))), (x(1), Source::Reg(x(0)))],
-            &[(x(0), Source::Reg(w(1))), (w(1), Source::Reg(x(0)))],
+        let cases: [(&[(Loc, Wanted)], &[(Loc, u32)]); 3] = [
+            (&[(w(0), Wanted::Held(1)), (w(1), Wanted::Held(0)), (w(2), Wanted::Memory(7))], &[(w(0), 0), (w(1), 1)]),
+            (&[(x(0), Wanted::Held(1)), (x(1), Wanted::Held(0))], &[(x(0), 0), (x(1), 1)]),
+            (&[(x(0), Wanted::Held(1)), (w(1), Wanted::Held(0))], &[(x(0), 0), (w(1), 1)]),
         ];
-        for case in cases {
-            let mut moves: SmallVec<[(Loc, Source); 8]> = SmallVec::from_slice(case);
-            let mut emits = SmallVec::new();
-            parallel_move(&mut moves, &mut emits);
-            assert_eq!(emits.iter().filter(|e| matches!(e, Emit::Move { dst: Loc { reg: SCRATCH, .. }, .. })).count(), 1, "{case:?}");
-            let mut machine = Machine::default();
-            for reg in 0..WINDOW {
-                machine.regs[reg] = Some(100 + reg as u64);
-                machine.xregs[reg] = Some(200 + reg as u64);
-            }
-            let before = machine.clone();
-            for emit in emits {
-                machine.exec(emit, None, &[]);
-            }
-            for &(dst, src) in case {
-                let want = match src {
-                    Source::Reg(src) => *before.clone().half(src),
-                    Source::Memory(slot) => Some(slot as u64),
-                };
-                assert_eq!(*machine.half(dst), want, "{case:?}");
-            }
+        for (wants, holding) in cases {
+            assert_eq!(check_parallel_move(wants, holding).0, 1, "{wants:?}");
         }
+    }
+
+    /// A value held twice is a source wherever it is, and a value wanted twice is moved once and
+    /// then copied: a cycle breaks through another destination of its value, not `SCRATCH`.
+    #[test]
+    fn parallel_move_aliases() {
+        let w = |reg| Loc { reg, unboxed: false };
+        // Value 0 in w0 and w1: w0 takes value 1 with w1 still holding value 0.
+        assert_eq!(check_parallel_move(&[(w(0), Wanted::Held(1)), (w(2), Wanted::Held(0))], &[(w(0), 0), (w(1), 0), (w(2), 1)]), (0, 2));
+        // A swap whose value 0 is also wanted in w3: w3 takes it first, breaking the cycle.
+        assert_eq!(check_parallel_move(&[(w(0), Wanted::Held(1)), (w(1), Wanted::Held(0)), (w(3), Wanted::Held(0))], &[(w(0), 0), (w(1), 1)]), (0, 3));
+        // One load, then copies.
+        assert_eq!(check_parallel_move(&[(w(0), Wanted::Memory(4)), (w(1), Wanted::Memory(4)), (w(2), Wanted::Memory(4))], &[]), (0, 3));
     }
 }
