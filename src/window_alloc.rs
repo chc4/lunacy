@@ -318,6 +318,12 @@ impl Cache {
         regs().find(|&reg| self.unboxed.contains(reg) == unboxed).or_else(|| regs().next()).map(|reg| self.loc(reg))
     }
 
+    /// Whether a register other than `reg`, of those `keeps` says keep their values, holds `reg`'s
+    /// value: taking `reg` loses nothing.
+    fn copied(&self, reg: usize, keeps: impl Fn(usize) -> bool) -> bool {
+        self.regs[reg].is_some_and(|value| (0..WINDOW).any(|other| other != reg && self.regs[other] == Some(value) && keeps(other)))
+    }
+
     /// Whether `reg` holds `slot`'s value in the form `unboxed` asks for.
     fn holds(&self, reg: usize, slot: usize, unboxed: bool) -> bool {
         self.has(reg, slot) && self.unboxed.contains(reg) == unboxed
@@ -506,6 +512,7 @@ impl WindowAlloc {
                 .filter(|reg| !taken.contains(reg))
                 .min_by_key(|&reg| match now.regs[reg] {
                     None => 0,
+                    Some(_) if now.copied(reg, |other| !taken.contains(&other)) => 0,
                     Some(value) if now.named(value).all(|slot| !now.dirty.contains(&slot)) => 1,
                     Some(_) => 2,
                 })
@@ -1310,13 +1317,18 @@ fn place(alloc: &WindowAlloc, ahead: &Ahead, step: usize, op: &Framed, usable: &
             want[reg] = Some(slot);
         }
     }
-    // A kept value only in the run moves out, to an empty register if there
-    // is one, else over a clean value, else over a dirty one, which is stored.
-    let dirty = |reg: usize| now.regs[reg].map(|value| 1 + usize::from(now.named(value).any(|slot| now.dirty.contains(&slot))));
+    // A kept value only in the run moves out, to an empty register or one whose value another
+    // register keeps if there is one, else over a clean value, else over a dirty one, which is
+    // stored.
+    let cost = |reg: usize, want: &Placement| match now.regs[reg] {
+        None => 0,
+        Some(_) if now.copied(reg, |other| !run.contains(&other) && want[other].is_none_or(|slot| now.value(slot) == now.regs[other])) => 0,
+        Some(value) => 1 + usize::from(now.named(value).any(|slot| now.dirty.contains(&slot))),
+    };
     for &(_, slot) in kept.iter().filter(|&&(_, slot)| outside(slot, &run).is_none()) {
         let reg = (0..width)
             .filter(|&reg| !run.contains(&reg) && want[reg].is_none())
-            .min_by_key(|&reg| (dirty(reg), reg))
+            .min_by_key(|&reg| (cost(reg, &want), reg))
             .expect("room outside the run");
         want[reg] = Some(slot);
     }
@@ -1337,14 +1349,16 @@ fn place_free(alloc: &WindowAlloc, ahead: &Ahead, step: usize, op: &Framed) -> (
     let worth = |value: u32| now.named(value).filter_map(|slot| ahead.worth(slot, step, now.dirty.contains(&slot))).min();
     let dirty = |value: u32| now.named(value).any(|slot| now.dirty.contains(&slot));
     let mut want: Placement = [None; WINDOW];
-    // The cheapest register to take: an empty one, then one holding a worthless value, then the
-    // least valuable. A clean value goes before a dirty one worth as much.
+    // The cheapest register to take: an empty one or one whose value another register keeps, then
+    // one holding a worthless value, then the least valuable. A clean value goes before a dirty one
+    // worth as much.
     let free = |want: &Placement, taken: &[usize]| {
         (0..width)
             .filter(|reg| want[*reg].is_none() && !taken.contains(reg))
             .min_by_key(|&reg| match now.regs[reg] {
                 None => (0, (false, 0), false),
                 Some(value) if now.named(value).any(|slot| slots.contains(&slot)) => (3, (false, 0), false),
+                Some(_) if now.copied(reg, |other| want[other].map_or(!taken.contains(&other), |slot| now.value(slot) == now.regs[other])) => (0, (false, 0), false),
                 Some(value) => match worth(value) {
                     None => (1, (false, 0), dirty(value)),
                     Some((exit, far)) => (2, (!exit, usize::MAX - far), dirty(value)),
@@ -2250,6 +2264,28 @@ mod tests {
         let mut alloc = WindowAlloc::entering(entry);
         planned(&mut alloc, &mut machine, &plan, 5, &Framed::new(&*w[2], 0));
         finish(alloc, machine, &ops);
+    }
+
+    /// A value moving out of an op's run takes a register holding a copy of a value another
+    /// register keeps, dirty or not, before one holding a value no other register has.
+    #[test]
+    fn a_copy_is_given_up_first() {
+        let w = windows(&[TestOp::Out(4)], |_| BitSet::default());
+        let mut reads = Slots::default();
+        reads.insert(5);
+        reads.insert(1);
+        let steps = [start(None, Equal::default()), Step::Op(Framed::new(&*w[0], 0), [0].into_iter().collect()), Step::Exit { hot: true, reads }];
+        let mut cache = Cache::default();
+        cache.set(0, Some(5), false);
+        cache.set(1, Some(1), false);
+        cache.set(2, Some(1), false);
+        cache.dirty.push(1);
+        cache.set(3, Some(3), false);
+        let alloc = WindowAlloc { width: 4, cache };
+        let Step::Op(op, usable) = &steps[1] else { unreachable!() };
+        let (want, skip) = place(&alloc, &Ahead::new(&steps), 1, op, usable);
+        assert_eq!(skip, 0);
+        assert_eq!((want[1], want[2], want[3]), (Some(1), Some(5), None), "slot 5 over the copy of slot 1, not over slot 3");
     }
 
     /// Cycles are broken through the scratch of a half: between general
