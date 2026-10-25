@@ -12,8 +12,8 @@ that never ran, and growing slowly enough that the hottest edge doesn't
 swamp the rest. With `--blocks`, it lists each hot block's counts in
 every dump side by side instead (every block's, with `--all`), where they
 differ. With `--kinds`, it totals the code by what emitted it in each dump. A
-jump to the block after its own in a trace counts apart from the other jumps,
-by the dump's `traces` lines. With `--ops`,
+jump to the block after its own in a trace, and a jump back to a block of its
+own trace, count apart from the other jumps, by the dump's `traces` lines. With `--ops`,
 it lists how often each window op ran (a residual `window(Op, ...)` or
 `guard_dynamic(Op, ...)`, counted by its `op at` line) in each dump side by
 side, most changed first. With `--residuals`, it lists each kind of residual
@@ -73,37 +73,39 @@ def counted(path):
     return [(block, code, runs.get(id, 0), [n * weight(runs.get(id, 0)) for n in emits(code)]) for block, id, code in lines]
 
 
-def successors(path):
-    """{block: the block after it in its trace} over the dump at `path`."""
-    found = {}
+def positions(path):
+    """{block: (its trace, its place in it)} over the dump at `path`."""
+    found, traces = {}, 0
     for line in open(path):
         m = TRACES.match(line)
         if m:
             for trace in m.group(1).split(' | '):
-                blocks = [int(b) for b in trace.split()]
-                found.update(zip(blocks, blocks[1:]))
+                for at, block in enumerate(trace.split()):
+                    found[int(block)] = (traces, at)
+                traces += 1
     return found
 
 
-def kind(code, successor):
-    """What emitted a counted line of allocator code, in a block followed by
-    `successor` in its trace."""
+def kind(code, block, places):
+    """What emitted a counted line of allocator code in `block`. `places` says
+    where each block is in its trace."""
     code = code.strip()
     if code.startswith('region entry'):
         return 'region entry'
     if 'compiled' in code:
         return 'into compiled'
     jump = JUMP.match(code)
-    if jump and successor is not None and int(jump.group(1)) == successor:
-        return 'in trace'
     if jump:
+        here, there = places.get(block), places.get(int(jump.group(1)))
+        if here and there and here[0] == there[0]:
+            return 'in trace' if there[1] == here[1] + 1 else 'back edge' if there[1] <= here[1] else 'jump'
         return 'jump'
     if code.startswith('exit'):
         return 'exit'
     return 'op'
 
 
-KINDS = ['region entry', 'into compiled', 'in trace', 'jump', 'exit', 'op']
+KINDS = ['region entry', 'into compiled', 'in trace', 'back edge', 'jump', 'exit', 'op']
 
 
 def residuals(path):
@@ -279,9 +281,9 @@ def main():
         per = []
         for path in args.dumps:
             totals = {k: [0, 0, 0] for k in KINDS}
-            follows = successors(path)
+            places = positions(path)
             for block, code, _, counts in counted(path):
-                k = kind(code, follows.get(block))
+                k = kind(code, block, places)
                 totals[k] = [a + b for a, b in zip(totals[k], counts)]
             per.append(totals)
         for k in KINDS:
