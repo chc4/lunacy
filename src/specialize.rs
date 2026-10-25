@@ -1137,21 +1137,17 @@ struct TailSite {
     effects: *const Cell<Effects>,
 }
 
-/// Where a call continues when nothing specializes its continuation: a block,
-/// or the version of a pc for a context, found (and compiled) only when a
-/// layout jumps to it. See Note [Call continuations].
+/// Where a call continues when nothing specializes its continuation: the code after it for
+/// `ctx`, found (and compiled) only when a layout jumps to it. See Note [Call continuations].
 #[derive(Clone)]
-enum After {
-    Block(BlockId),
-    Version(Pc, Rc<Context>),
+struct After {
+    rest: Rest,
+    ctx: Rc<Context>,
 }
 
 impl After {
     fn block(&self, vm: &mut Specializer, owner: &mut Owner) -> BlockId {
-        match self {
-            After::Block(block) => *block,
-            After::Version(pc, ctx) => vm.version(owner, *pc, ctx.clone()),
-        }
+        self.rest.block(vm, owner, self.ctx.clone())
     }
 }
 
@@ -1909,7 +1905,7 @@ fn seal(ctx: &Context) -> Option<Rc<Cell<Option<isize>>>> {
     let frame = ctx.inline.last().filter(|frame| *SEALS && !frame.continuation.is_null() && ctx.top.is_none())?;
     // SAFETY: an inlined call's continuation lives as long as the code.
     let continuation = unsafe { &*frame.continuation };
-    (continuation.sealed.get().is_some() && matches!(continuation.after, After::Version(..))).then(|| continuation.sealed.clone())
+    (continuation.sealed.get().is_some() && matches!(continuation.after.rest, Rest::Next(_))).then(|| continuation.sealed.clone())
 }
 
 /// Whether `ctx` is the code of a sealed inlined call past its budget, which leaves for its
@@ -6026,14 +6022,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         self.blocks[block.0].proto = self.blocks[at.0.0].proto;
                         let mut ctx = (*site.ctx).clone();
                         ctx.effect(Effect::Trip);
-                        let after = match site.after {
-                            After::Version(pc, ctx) => {
-                                let mut ctx = (*ctx).clone();
-                                ctx.effect(Effect::Trip);
-                                After::Version(pc, Rc::new(ctx))
-                            },
-                            after => after,
-                        };
+                        let mut tripped = (*site.after.ctx).clone();
+                        tripped.effect(Effect::Trip);
+                        let after = After { rest: site.after.rest, ctx: Rc::new(tripped) };
                         let thunk = self.make_continuation_thunk(block, Rc::new(ctx), site.captured, site.rest, site.a, site.c, after, None, 0, true);
                         self.blocks[block.0].instructions.push(Residual::Thunk(thunk));
                         Return::To(Location(block, 0))
@@ -6585,10 +6576,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             Rc::new(ctx)
         };
         let continuation = continuation.as_ref().map(|(before, captured, rest)| (remade(before), captured.clone(), rest.clone()));
-        let after = match after {
-            After::Version(next, ctx) => After::Version(*next, remade(ctx)),
-            After::Block(_) => unreachable!("a call whose frames weren't made continuing at a block"),
-        };
+        let after = After { rest: after.rest.clone(), ctx: remade(&after.ctx) };
         (block, made, continuation, after)
     }
 
@@ -6670,12 +6658,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     layout.push(next(vm, block));
                     // Past the guard, a native with a generator is compiled by it, as an opcode is,
                     // and the code after the call is a version. See Note [Native generators].
-                    if let (Some(generator), After::Version(..)) = (nf.generator(), &after) {
+                    if let (Some(generator), Rest::Next(_)) = (nf.generator(), &after.rest) {
                         vm.blocks[block.0].instructions.extend(layout);
                         let compiled = vm.compile_one(owner, pc, calling.clone(), generator(nf, a, b, c), ResumeArg::Start, block);
                         if let Some((next, ctx, _, block)) = compiled {
                             let ctx = vm.jumping(owner, ctx, next);
-                            let version = After::Version(next, ctx).block(vm, owner);
+                            let version = vm.version(owner, next, ctx);
                             vm.blocks[block.0].instructions.push(Residual::Jump(version));
                         }
                         return;
@@ -6715,7 +6703,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         let after = match rest {
                             Rest::Next(pc) => {
                                 let known = vm.jumping(owner, Rc::new(known), pc);
-                                After::Version(pc, known).block(vm, owner)
+                                vm.version(owner, pc, known)
                             },
                             rest => rest.block(vm, owner, Rc::new(known)),
                         };
@@ -7057,10 +7045,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             Rc::new(ctx)
         };
         let caller = made(&continuation.caller);
-        let after = match &continuation.after {
-            After::Version(next, ctx) => After::Version(*next, made(ctx)),
-            After::Block(_) => unreachable!("a sealed call continuing at a block"),
-        };
+        let after = After { rest: continuation.after.rest.clone(), ctx: made(&continuation.after.ctx) };
         let (captured, rest, a, c) = (continuation.captured.clone(), continuation.rest.clone(), continuation.a as usize, continuation.c as usize);
         let off = self.blocks[block.0].instructions.len();
         let thunk = self.make_continuation_thunk(block, caller.clone(), captured.clone(), rest.clone(), a, c, after.clone(), None, 0, true);
@@ -8696,15 +8681,15 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                 let rest = Rest::Resume(at, Rc::new(move |vm: &mut Specializer, owner: &mut Owner, ctx: Rc<Context>| {
                                     vm.subblock(owner, at, ctx, suspended.clone(), ResumeArg::Start)
                                 }));
-                                let continuation = before.filter(|_| INLINE_RESUMES).map(|(before, captured)| (before, captured, rest));
-                                (After::Block(self.subblock(owner, at, ctx, coro.clone(), ResumeArg::Start)), continuation)
+                                let continuation = before.filter(|_| INLINE_RESUMES).map(|(before, captured)| (before, captured, rest.clone()));
+                                (After { rest, ctx }, continuation)
                             } else {
                                 // A Lua callee's return also chooses a version of its own. See
                                 // Note [Call continuations].
                                 let continuation = before.map(|(before, captured)| (before, captured, Rest::Next(pc.0 + 1)));
                                 // Not `jumping`: the call overwrote only its frame, and the
                                 // temporaries below it are often the next call's operands.
-                                (After::Version(pc.0 + 1, ctx), continuation)
+                                (After { rest: Rest::Next(pc.0 + 1), ctx }, continuation)
                             };
                             self.end_block(call_block);
                             let thunk = self.make_call_thunk(call_block, calling, pc, a, b, c, after, continuation, 0, true);

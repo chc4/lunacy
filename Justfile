@@ -123,6 +123,15 @@ trace-golden name features='check_windows':
     mv lunacy.fxt working/lunacy.fxt
     python3 tools/perfetto_summary.py working/lunacy.fxt
 
+# Profile lua_tests/<name>.lua as the golden harness runs it, built in release. The profile goes to
+# working/perf-golden-<name>.data, and its hottest symbols are printed.
+profile-golden name freq='997':
+    #!/usr/bin/env bash
+    set -euo pipefail
+    bin=$({{SHARED}} cargo test --release --test golden_tests --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "golden_tests" and .executable != null) | .executable')
+    LUNACY_GOLDEN={{name}} {{SAMPLED}} perf record -F {{freq}} --call-graph fp -g -o working/perf-golden-{{name}}.data -- $bin test_golden > /dev/null 2>&1 || true
+    perf report -i working/perf-golden-{{name}}.data --no-children -g none --sort sym --stdio 2>/dev/null | grep '%' | head -n 30
+
 # `trace-golden` of this checkout's lua_tests/<name>.lua at revision `ref`, from
 # its compare worktree (as for `hyperfine-vs`): its trace in
 # working/lunacy-golden-<name>-<ref>.fxt, its test output in
@@ -190,7 +199,7 @@ golden-versions-rev ref +names:
 # the whole suite while iterating.
 # The watchpoint tests, which need their feature (Note [Watched tables]).
 golden-watchpoints:
-    LUNACY_GOLDEN=watch,frozen,frozen_alias,unwatched {{SHARED}} cargo test --features "gc_sanitize watchpoints" --test golden_tests test_golden
+    LUNACY_GOLDEN=watch,frozen,frozen_alias,unwatched,resume_trip {{SHARED}} cargo test --features "gc_sanitize watchpoints" --test golden_tests test_golden
 
 golden +names:
     LUNACY_GOLDEN={{replace(names, " ", ",")}} {{SHARED}} cargo test --features gc_sanitize --test golden_tests test_golden
