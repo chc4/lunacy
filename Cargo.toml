@@ -5,7 +5,8 @@ version = "0.1.0"
 edition = "2024"
 
 [features]
-default = ["counters", "jit", "magic"]
+# `hpet_host` is on while the benchmark host's clocksource is HPET.
+default = ["counters", "jit", "magic", "hpet_host"]
 skip_rc = []
 skip_vec = []
 counters = []
@@ -43,7 +44,7 @@ varvara_ui = ["dep:imgui", "dep:imgui-glow-renderer", "dep:imgui-sdl2-support", 
 gc_sanitize = []
 gc_stress = []
 gc_test = []
-unsafe = ["jit", "skip_vec", "unreachable"]
+unsafe = ["jit", "skip_vec", "unreachable", "hpet_host"]
 sonic = ["unsafe", "skip_rc"]
 
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
