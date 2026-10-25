@@ -127,6 +127,11 @@ The specializer's are also views, one column per argument:
   inline_return(ts, line, callee, after, block, context)
       the code after an inlined call, of the function at `line` at pc `after`,
       for a return in the inlined callee's code: its block and context.
+  hkey_new(ts, origin, line, pc, block, key, inline)
+      each hash key made, for the access at `pc`, numbered by `origin`.
+  hkey_reuse(ts, origin, line, pc, block)
+      each later access compiled through hash key `origin`. An origin with none
+      served only the access it was made for.
 
     tools/trace_sql.py [--trace working/lunacy.fxt] QUERY
 (in the devshell, whose `trace_processor_shell` it runs; `just trace-sql`)
@@ -163,6 +168,8 @@ VIEWS = {
     'jit_compile': ['block_id', 'source', 'line'],
     'jit_tier_up': ['block', 'entered_from', 'recent', 'exited', 'forced'],
     'jit_region': ['root', 'reached', 'selected', 'root_weight', 'under_1', 'under_10', 'under_25', 'under_50', 'under_100'],
+    'hkey_new': ['origin', 'line', 'pc', 'block', 'key', 'inline'],
+    'hkey_reuse': ['origin', 'line', 'pc', 'block'],
 }
 EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 'block_summary': ('spec', 'block_summary'),
           'alloc_step': ('alloc', 'step'), 'alloc_start': ('alloc', 'start'), 'alloc_op': ('alloc', 'op'),
@@ -177,7 +184,8 @@ EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 
           'destination': ('spec', 'destination'),
           'spec_subblock': ('spec', 'subblock'),
           'jit_bailout': ('jit', 'bailout'), 'jit_compile': ('jit', 'compile'),
-          'jit_region': ('jit', 'region'), 'jit_tier_up': ('jit', 'tier_up')}
+          'jit_region': ('jit', 'region'), 'jit_tier_up': ('jit', 'tier_up'),
+          'hkey_new': ('spec', 'hkey_new'), 'hkey_reuse': ('spec', 'hkey_reuse')}
 
 
 def connect(trace):

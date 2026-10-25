@@ -506,6 +506,10 @@ pub struct HashKey<'src, 'intern> {
     /// Its table was found without the key. It has no witness, so it is checked by looking for
     /// the key again. See Note [Table metatables].
     pub missing: bool,
+    /// The number of the hash key's creation, which the trace names its uses by. It isn't part of
+    /// what a version knows.
+    #[cfg(feature = "tracing")]
+    pub origin: u64,
     /// Where an integer field type was found, which a store making the field a double
     /// contracts. See Note [Field types].
     pub origins: FieldOrigins,
@@ -568,7 +572,11 @@ impl<'src, 'intern> HashKey<'src, 'intern> {
 
     /// A new hash key, its index reserved until its href thunk finds its type.
     fn new(idx: usize, key: LConstant<'src, 'intern>) -> Self {
-        HashKey { idx, key, known_type: None, hazards: Default::default(), place: Place::Register, chain: None, missing: false, origins: FieldOrigins::default() }
+        HashKey {
+            idx, key, known_type: None, hazards: Default::default(), place: Place::Register, chain: None, missing: false, origins: FieldOrigins::default(),
+            #[cfg(feature = "tracing")]
+            origin: 0,
+        }
     }
 
     /// Whether access through slot `at` needs no epoch check.
@@ -594,7 +602,11 @@ impl<'src, 'intern> HashKey<'src, 'intern> {
     /// A free index, as every free index is: what the hash key there was tells nothing. See
     /// Note [Version compatibility].
     fn free() -> Self {
-        HashKey { idx: OUTER, key: crate::chunk::Constant::Nil, known_type: None, hazards: SlotSet::default(), place: Place::Register, chain: None, missing: false, origins: FieldOrigins::default() }
+        HashKey {
+            idx: OUTER, key: crate::chunk::Constant::Nil, known_type: None, hazards: SlotSet::default(), place: Place::Register, chain: None, missing: false, origins: FieldOrigins::default(),
+            #[cfg(feature = "tracing")]
+            origin: 0,
+        }
     }
 
     /// Whether blocks compiled knowing `self` are correct for a context with
@@ -7751,6 +7763,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // A field's: a shape also holds the hash keys of its userdata's metatable.
                     if let Some(cached) = existing.into_iter().find(|cached| ctx.hkeys[cached.0 as usize].place == Place::Register && &ctx.hkeys[cached.0 as usize].key == k_val) {
                         debug!("using cached href {:?}", cached);
+                        #[cfg(feature = "tracing")]
+                        crate::tracing::instant("spec", "hkey_reuse", &[
+                            ("origin", ctx.hkeys[cached.0 as usize].origin.into()),
+                            ("line", self.traced_line(owner).into()),
+                            ("pc", pc.0.into()),
+                            ("block", block_id.0.into()),
+                        ]);
                         let chain = ctx.chain_of(cached);
                         let tail = *chain.last().unwrap();
                         let tail_type = ctx.hkeys[tail.0 as usize].known_type.clone().expect("a live hash key");
@@ -7832,6 +7851,25 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         #[cfg(debug_assertions)]
                         assert_eq!(ctx.hkeys.iter().filter(|exist| **exist == hkey).next(), None);
                         Rc::make_mut(&mut Rc::make_mut(&mut ctx).hkeys).push(hkey);
+                    }
+                    #[cfg(feature = "tracing")]
+                    {
+                        static ORIGINS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+                        let origin = ORIGINS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        Rc::make_mut(&mut Rc::make_mut(&mut ctx).hkeys)[href.0 as usize].origin = origin;
+                        let inline = self.traced_inline(&ctx);
+                        let key = match k_val {
+                            crate::chunk::Constant::String(s) => String::from_utf8_lossy(s.as_bytes()).into_owned(),
+                            other => format!("{other:?}"),
+                        };
+                        crate::tracing::instant("spec", "hkey_new", &[
+                            ("origin", origin.into()),
+                            ("line", self.traced_line(owner).into()),
+                            ("pc", pc.0.into()),
+                            ("block", block_id.0.into()),
+                            ("key", key.as_str().into()),
+                            ("inline", inline.as_str().into()),
+                        ]);
                     }
                     let thunk_coro = coro.clone();
                     let thunk_ctx = ctx.clone();
