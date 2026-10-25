@@ -8591,10 +8591,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 let recent = self.jctx.edges.count(from, id, count_by);
                 // Only an edge where a region should start compiles one: a loop's back edge, into
                 // a function or back into one, or after JIT code exits. See Note [Edge counts].
-                let starts = count_by > 1 || {
-                    let (source, target) = (&self.blocks[from.0], &self.blocks[id.0]);
-                    source.proto != target.proto || target.pc <= source.pc
-                };
+                let starts = count_by > 1 || id.0 <= from.0 || self.blocks[from.0].proto != self.blocks[id.0].proto;
                 #[cfg(feature = "tracing")]
                 let (edge, exited) = (from, count_by > 1);
                 (from, count_by) = (id, 1);

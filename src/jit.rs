@@ -40,8 +40,11 @@ const INITIAL_HOTNESS: usize = 64;
 // A block without code compiles once an edge into it has run `HOT_EDGE` times recently, if that
 // edge is where a region should start: a back edge, a call or return, or an entry after a JIT
 // exit. Forward edges inside a function only count, so regions start at loop headers and function
-// entries, never inside a loop. An entry after a JIT exit counts extra, since the code it left
-// was compiled without it.
+// entries. Blocks are made in the order they are first reached, so an edge to a block made no
+// later than its source is a back edge: a loop's header is made before its body. A jump joining
+// a version made earlier is one too, and starts a region only if it runs as often as a loop's
+// back edge. An entry after a JIT exit counts extra, since the code it left was compiled without
+// it.
 //
 // A region reads its edges' counts when it compiles, to choose its blocks, its traces and its
 // fall-through jumps.
