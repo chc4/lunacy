@@ -25,6 +25,7 @@ magic = [] # Magic JIT intrinsics
 conservative_information = []
 watchpoints = ["magic"] # Watched and frozen tables (jit.frozen, jit.tripped): every store checks its table (Note [Watched tables])
 perf = [] # Create perf JIT map file
+hpet_host = [] # A workaround for hosts whose clocksource is HPET. mimalloc never purges, since its purge timing reads the clock, which is a system call there
 perf_sync = ["perf"] # Sync the perf map to disk after each region, so a crash in JIT code keeps it
 block_counts = ["jit"] # Count each block's executions, in JIT code and the interpreter, to block_counts.txt
 tracing = [] # Write a Perfetto trace (Fuchsia trace format) of the run to lunacy.fxt

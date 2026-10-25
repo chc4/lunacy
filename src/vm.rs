@@ -2651,6 +2651,13 @@ impl<'src, 'intern> Mark for RunState<'src, 'intern> {
 impl<'src, 'intern> Vm<'src, 'intern> {
     pub fn new(top_level: LProto<'src, 'intern>) -> Self {
         Heap::init();
+        // A workaround for hosts whose clocksource is HPET. It shouldn't be the default.
+        // mimalloc reads the clock each time a page goes back to an arena, to decide whether
+        // to purge, and with HPET every read is a slow system call. A GC sweep frees many
+        // pages at once, so the reads slow programs that collect a lot. Without purging, freed
+        // memory is never returned to the OS.
+        #[cfg(feature = "hpet_host")]
+        mimalloc::MiMalloc.disable_purging();
         #[cfg(feature = "tracing")]
         crate::tracing::init("lunacy.fxt");
         Self { top_level }

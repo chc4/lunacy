@@ -43,7 +43,16 @@ impl Drop for Heap {
 #[cfg(not(feature = "v2"))]
 use core::ffi::{c_char, CStr};
 
+/// `mi_option_purge_delay` in mimalloc.h's `mi_option_e`, which libmimalloc-sys doesn't bind.
+const PURGE_DELAY: ffi::mi_option_t = 15;
+
 impl MiMalloc {
+    /// Never return freed memory to the OS. Deciding whether a purge is due reads the clock each
+    /// time a page goes back to an arena, which this stops too.
+    pub fn disable_purging(&self) {
+        unsafe { ffi::mi_option_set(PURGE_DELAY, -1) }
+    }
+
     /// Get the mimalloc version.
     ///
     /// For mimalloc version 1.8.6, this will return 186.

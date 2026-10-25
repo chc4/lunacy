@@ -107,6 +107,7 @@
             pkgs.perf         # `just flamegraph`
             pkgs.cargo-flamegraph
             pkgs.gdb          # backtraces of crashes in JIT code and stencils
+            pkgs.strace       # a run's system calls, where perf can't trace them
             pkgs.uxn          # `uxnasm`, which assembles varvara/roms, and `uxncli`
             pkgs.SDL2         # the `varvara` bin's window, input and GL context
             pkgs.xvfb-run     # `just varvara-screenshot`: a virtual X display
