@@ -447,6 +447,10 @@ pub(crate) use bind_record;
 pub struct Slots([u64; 4]);
 
 impl Slots {
+    pub fn every() -> Slots {
+        Slots([u64::MAX; 4])
+    }
+
     pub fn insert(&mut self, slot: usize) {
         assert!(slot < 256, "a frame slot below 256");
         self.0[slot / 64] |= 1 << (slot % 64);

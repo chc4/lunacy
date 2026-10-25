@@ -16,9 +16,11 @@ use smallvec::SmallVec;
 // every edge other than one between consecutive blocks of a trace is resolved
 // at its jump.
 //
-// Liveness is of stack slots in the window's sense: a slot is live at a point
-// if a later read in the region can take its value from a register, so a flush
-// point, after which everything is loaded from the stack, ends every live range.
+// Liveness is of stack slots, the variables: a slot is live at a point if its
+// value may be used later, from a register or from its stack home. A flush, an
+// exit to the interpreter and an edge leaving the region may read any slot's
+// stack home, so every slot is live before one. Whether a live value is kept in
+// a register is the allocator's choice, by how far off its next use is.
 // It is one backward pass over the region in postorder, then for each loop (a
 // retreating edge whose target dominates its source) adding what is live into
 // the loop's header to every block of the loop. Slots aren't SSA values, so a
@@ -26,7 +28,7 @@ use smallvec::SmallVec;
 // over-approximation, which costs only register pressure since every slot has
 // its stack home. A region with a retreating edge whose target doesn't
 // dominate its source is irreducible; every block of it gets every slot the
-// region reads, or that a block outside it wants in a register.
+// region uses.
 
 // Note [Region root]
 // ~~~~~~~~~~~~~~~~~~
@@ -58,6 +60,8 @@ pub enum Event {
     Write(usize),
     /// A residual that clobbers the window or reads the stack.
     Flush,
+    /// An exit to the interpreter, which reads the stack.
+    Leave,
     /// An edge to the region's block with this index.
     Edge(usize),
     /// An edge leaving the region, to a block compiled already, which wants
@@ -215,8 +219,8 @@ impl Region {
                 for event in &block.events {
                     match event {
                         Event::Read(slot) => every.insert(*slot),
-                        Event::Exit(slots) => every.union(slots),
-                        _ => {}
+                        Event::Flush | Event::Leave | Event::Exit(_) => every = Slots::every(),
+                        Event::Write(_) | Event::Edge(_) => {}
                     }
                 }
             }
@@ -274,7 +278,7 @@ impl Region {
                                 Event::Read(slot) => reads.insert(*slot),
                                 Event::Write(slot) => writes.insert(*slot),
                                 Event::Exit(slots) => reads.union(slots),
-                                Event::Flush | Event::Edge(_) => {}
+                                Event::Flush | Event::Leave | Event::Edge(_) => {}
                             }
                         }
                     }
@@ -314,9 +318,9 @@ pub fn block_live_in(events: &[Event], live_in: impl Fn(usize) -> Slots) -> Slot
         match event {
             Event::Read(slot) => live.insert(*slot),
             Event::Write(slot) => live.remove(*slot),
-            Event::Flush => live = Slots::default(),
             Event::Edge(target) => live.union(&live_in(*target)),
-            Event::Exit(slots) => live.union(slots),
+            // Each may read any slot's stack home.
+            Event::Flush | Event::Leave | Event::Exit(_) => live = Slots::every(),
         }
     }
     live
@@ -777,10 +781,13 @@ mod tests {
     }
 
     #[test]
-    fn a_flush_ends_live_ranges() {
+    fn a_flush_uses_every_slot() {
         let r = region(&[&[W(1), E(1)], &[F, R(1)]], &[]);
         check_liveness(&r);
-        assert_eq!(r.liveness()[1], Slots::default());
+        assert_eq!(r.liveness()[1], Slots::every());
+        let mut written = Slots::every();
+        written.remove(1);
+        assert_eq!(r.liveness()[0], written);
     }
 
     #[test]
