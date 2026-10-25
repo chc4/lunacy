@@ -339,6 +339,10 @@ pub enum YieldOp {
                     // Note [Fragile information]
 
     HashKey(usize, usize, bool), // Looks up or allocates an HREF for STACK[idx][key]; down its `__index` chain if true (a load). See Note [Table metatables]
+                                 // A load of a table's field may be resumed with FieldLoad instead.
+                                 // See Note [Single-use hash keys]
+    FieldKey(usize, usize), // Resumed with Field: whether STACK[idx]'s table lacks constant string
+                            // KEY's field when the load first runs. See Note [Single-use hash keys]
     HashKeyNamed(usize, LConstant<'static, 'static>, bool), // `HashKey` of a key known by its value
     MetaKey(usize, &'static [u8]), // Resumed with HashRef: the hash key of metamethod NAME in the
                                    // metatable of STACK[idx]'s table, and its field's type; else
@@ -373,8 +377,9 @@ pub enum YieldOp {
     UpdateHashRef(HashRef, Option<LType>), // Update the type of HREF to a new type, if known
     GlobalCache(usize), // Resumed with a Cache for global CONSTANT[k]. See
                         // Note [Global caches]
-    Hint, // Resumed with Hint: the address of the cell of the specializer's for the instruction's
-          // site, as long-lived as its blocks, for an op to keep what it found between its runs
+    Hint(usize), // Resumed with Hint: the address of the specializer's Nth cell for the
+                 // instruction's site, as long-lived as its blocks, for an op to keep what it
+                 // found between its runs
     SetKeyHazards(usize), // SetHazards, for the hash keys of CONSTANT[k] only
     SetHazards(Option<usize>, Option<HashRef>), // Set optimization hazards, potentially
                                         // scoped to only information that may alias with an href,
@@ -513,6 +518,9 @@ pub struct HashKey<'src, 'intern> {
     /// Where an integer field type was found, which a store making the field a double
     /// contracts. See Note [Field types].
     pub origins: FieldOrigins,
+    /// The accesses that made it, rebuilt as field loads if it is forgotten before any other
+    /// access uses it. See Note [Single-use hash keys].
+    pub made: FieldOrigins,
 }
 
 /// A hash key's integer type's origins, if any: where it came from, not what it says, so not
@@ -573,7 +581,7 @@ impl<'src, 'intern> HashKey<'src, 'intern> {
     /// A new hash key, its index reserved until its href thunk finds its type.
     fn new(idx: usize, key: LConstant<'src, 'intern>) -> Self {
         HashKey {
-            idx, key, known_type: None, hazards: Default::default(), place: Place::Register, chain: None, missing: false, origins: FieldOrigins::default(),
+            idx, key, known_type: None, hazards: Default::default(), place: Place::Register, chain: None, missing: false, origins: FieldOrigins::default(), made: FieldOrigins::default(),
             #[cfg(feature = "tracing")]
             origin: 0,
         }
@@ -603,7 +611,7 @@ impl<'src, 'intern> HashKey<'src, 'intern> {
     /// Note [Version compatibility].
     fn free() -> Self {
         HashKey {
-            idx: OUTER, key: crate::chunk::Constant::Nil, known_type: None, hazards: SlotSet::default(), place: Place::Register, chain: None, missing: false, origins: FieldOrigins::default(),
+            idx: OUTER, key: crate::chunk::Constant::Nil, known_type: None, hazards: SlotSet::default(), place: Place::Register, chain: None, missing: false, origins: FieldOrigins::default(), made: FieldOrigins::default(),
             #[cfg(feature = "tracing")]
             origin: 0,
         }
@@ -691,6 +699,12 @@ pub enum ResumeArg {
     Quotient(usize, i32),
     /// See Note [Reaching values].
     Reach(Reach),
+    /// A load of a field with no hash key: whether its table lacked the key when it was laid out,
+    /// and the key's bits and hash. See Note [Single-use hash keys].
+    Field(bool, u64, u64),
+    /// How a contraction rebuilt a load: as a field load with no hash key. See Note [Single-use
+    /// hash keys].
+    FieldLoad,
 }
 
 // Note [Reaching values]
@@ -2053,13 +2067,13 @@ fn makes_iterator<C>(proto: &crate::chunk::FunctionBlock<'_, C>, pc: Pc, a: usiz
 /// For a Lua callee's continuation, which applies only what the callee's effects falsify: the
 /// context `ctx` before the call of R(A), but for the callee's frame, from `a` on, and the slots
 /// below it closures capture of `captured`. See Note [Call effects].
-fn before_call(owner: &mut Owner, ctx: &Context, captured: &[usize], a: usize) -> (Rc<Context>, Rc<[usize]>) {
+fn before_call(owner: &mut Owner, ctx: &Context, captured: &[usize], a: usize, contract: &Contract) -> (Rc<Context>, Rc<[usize]>) {
     let mut before = ctx.clone();
     for idx in a..before.types.len() {
         before.effect(Effect::Write(idx));
     }
     let frame = (a..before.types.len()).map(|idx| (idx, CType::Unknown)).collect();
-    before.set_types(owner, frame);
+    before.set_types(owner, frame, contract);
     let captured: Rc<[usize]> = captured.iter().copied().filter(|&slot| slot < a).collect();
     before.values.settle();
     (Rc::new(before), captured)
@@ -2529,9 +2543,9 @@ fn forgets(ctx: &Context, live: usize) -> bool {
 
 /// Forget, for a jump to a target where the registers from `live` on hold no
 /// local, those registers' types and the fragile facts about them, but `kept`'s.
-fn forget_dead(owner: &mut Owner, ctx: &mut Context, live: usize, kept: Option<usize>) {
+fn forget_dead(owner: &mut Owner, ctx: &mut Context, live: usize, kept: Option<usize>, contract: &Contract) {
     let dead = (live..ctx.types.len()).filter(|&idx| forgotten(&ctx.types[idx]) && Some(idx) != kept).map(|idx| (idx, CType::Unknown)).collect();
-    ctx.set_types(owner, dead);
+    ctx.set_types(owner, dead, contract);
     for idx in (live..ctx.types.len()).filter(|&idx| Some(idx) != kept) {
         ctx.effect(Effect::Write(idx));
     }
@@ -3128,10 +3142,61 @@ pub struct OriginState {
     /// The block introducing it, which rebuilding truncates at `offset`.
     block: BlockId,
     offset: usize,
-    /// Where in the function it is, whose rebuild's answer is kept for it.
+    /// The function and the place in it of the code it introduces. The answer its rebuild takes is
+    /// kept for that place.
+    proto: LProto<'static, 'static>,
     pc: SubPc,
     /// Whether code relied on the fact, which then isn't contracted.
     used: bool,
+}
+
+// Note [Single-use hash keys]
+// ~~~~~~~~~~~~~~~~~~~~~~~~~~~
+// A hash key pays for its witness at every access that makes one: the witness is written, its
+// slot made, the frame's top raised. It pays that back only through later accesses, which find the
+// field again from the witness and know its type. A field read once each time through a loop, of
+// a table only that pass has, never repays it.
+//
+// So a hash key that a load makes has an origin, from which the load can be rebuilt without it
+// (Note [Contraction]). Each later access through the hash key marks the origin used. When a
+// context forgets the hash key with its slot's shape and no access but the load used it, the load
+// is contracted. Rebuilt, the load
+// makes no hash key. It reads the table's own field from the pair it last found the field in, and
+// probes by the key's hash out of line only when that pair isn't the key's. A load whose table
+// lacks the field the first time it runs is laid out to expect that again, and probes in line.
+// For a table lacking its own field, a second op follows the `__index` chain: it reads the field
+// from the pair it last found it in, in the metatable's `__index` table, and follows the rest of
+// the chain out of line. Each field's hash key has the same index on every path (Note [Field
+// types]), so the code after the hash key is forgotten is the same whether it was ever made, and
+// is reached by both.
+
+/// The origins of either set, as one set.
+fn join_origins(owner: &Owner, mine: Option<Origins>, theirs: Option<&Origins>) -> Option<Origins> {
+    match (mine, theirs) {
+        (Some(mine), Some(theirs)) if !Rc::ptr_eq(&mine, theirs) => {
+            let mut joined = owner.ro(&mine).clone();
+            joined.extend(owner.ro(theirs).iter().filter(|origin| !owner.ro(&mine).iter().any(|known| Rc::ptr_eq(known, origin))).cloned());
+            Some(Rc::new(TLCell::new(joined)))
+        },
+        (mine, theirs) => mine.or_else(|| theirs.cloned()),
+    }
+}
+
+/// The origins of the hash keys that contexts forget unused, for the specializer to contract. See
+/// Note [Single-use hash keys].
+#[derive(Clone, Default)]
+pub struct Contract(Rc<RefCell<Vec<Origin>>>);
+
+impl Contract {
+    /// Have `origins` contracted.
+    fn fire(&self, origins: impl IntoIterator<Item = Origin>) {
+        self.0.borrow_mut().extend(origins);
+    }
+
+    /// The origins waiting to be contracted, which stop waiting.
+    fn take(&self) -> Vec<Origin> {
+        std::mem::take(&mut *self.0.borrow_mut())
+    }
 }
 
 // Note [Conservative information]
@@ -3297,7 +3362,7 @@ impl Effects {
     /// Drop from `ctx`, a caller's context before a call, what the callee's
     /// effects may have falsified. `captured` are the caller's slots below the
     /// call's its closures captured, which a set upvalue may be.
-    fn apply(self, owner: &mut Owner, ctx: &mut Context, captured: &[usize]) {
+    fn apply(self, owner: &mut Owner, ctx: &mut Context, captured: &[usize], contract: &Contract) {
         // See Note [Upvalue paths].
         if self.0 & Self::CELL.0 != 0 {
             ctx.values.retain_roots(|root| !matches!(root, Root::Upvalue(_) | Root::Cell(_)));
@@ -3311,7 +3376,7 @@ impl Effects {
             for &slot in captured {
                 ctx.effect(Effect::Write(slot));
             }
-            ctx.set_types(owner, captured.iter().map(|&slot| (slot, CType::Unknown)).collect());
+            ctx.set_types(owner, captured.iter().map(|&slot| (slot, CType::Unknown)).collect(), contract);
         }
         if self.0 & Self::HASH.0 != 0 {
             ctx.set_hazards(None, None);
@@ -3853,7 +3918,7 @@ impl Context {
     /// type widened to both and checked only for the slots both check (a hazard
     /// either has, the join has). Any other is dropped: left an orphan, which
     /// `accepts` ignores, and forgotten by every shape listing it.
-    fn join(&mut self, owner: &mut Owner, other: &Context) {
+    fn join(&mut self, owner: &mut Owner, other: &Context, contract: &Contract) {
         let mut dropped: SmallVec<[HashRef; 8]> = SmallVec::new();
         let mut widened: Vec<(usize, CType)> = Vec::new();
         for idx in 0..self.types.len() {
@@ -3869,7 +3934,7 @@ impl Context {
                 _ => widened.push((idx, joined)),
             }
         }
-        self.set_types(owner, widened);
+        self.set_types(owner, widened, contract);
         if self.top != other.top {
             self.top = None;
         }
@@ -3884,14 +3949,7 @@ impl Context {
         self.values.for_each_fact_mut(|roots, fact| {
             let Known::Constant { origins, .. } = fact else { return };
             let theirs = roots.first().and_then(|&root| other.values.fact(Loc::root(root), CONSTANT)).and_then(Known::origins);
-            *origins = match (origins.take(), theirs) {
-                (Some(mine), Some(theirs)) => {
-                    let mut joined = owner.ro(&mine).clone();
-                    joined.extend(owner.ro(theirs).iter().filter(|origin| !owner.ro(&mine).iter().any(|known| Rc::ptr_eq(known, origin))).cloned());
-                    Some(Rc::new(TLCell::new(joined)))
-                },
-                (mine, theirs) => mine.or_else(|| theirs.cloned()),
-            };
+            *origins = join_origins(owner, origins.take(), theirs);
         });
         for (i, mine) in Rc::make_mut(&mut self.hkeys).iter_mut().enumerate() {
             match other.hkeys.get(i) {
@@ -3906,13 +3964,10 @@ impl Context {
                     if mine.known_type != theirs.known_type {
                         mine.known_type = mine.known_type.as_ref().zip(theirs.known_type.as_ref()).map(|(mine, theirs)| mine.join(theirs));
                         mine.origins = FieldOrigins::default();
-                    } else if let (Some(a), Some(b)) = (&mine.origins.0, &theirs.origins.0) && !Rc::ptr_eq(a, b) {
-                        let mut joined = owner.ro(a).clone();
-                        joined.extend(owner.ro(b).iter().filter(|origin| !owner.ro(a).iter().any(|known| Rc::ptr_eq(known, origin))).cloned());
-                        mine.origins = FieldOrigins(Some(Rc::new(TLCell::new(joined))));
-                    } else if mine.origins.0.is_none() {
-                        mine.origins = theirs.origins.clone();
+                    } else {
+                        mine.origins = FieldOrigins(join_origins(owner, mine.origins.0.take(), theirs.origins.0.as_ref()));
                     }
+                    mine.made = FieldOrigins(join_origins(owner, mine.made.0.take(), theirs.made.0.as_ref()));
                     mine.hazards.intersect_with(&theirs.hazards);
                 },
                 _ => {
@@ -3932,10 +3987,12 @@ impl Context {
                 _ => None,
             })
             .collect();
-        self.set_types(owner, shapes);
+        self.set_types(owner, shapes, contract);
     }
 
-    fn set_types(&mut self, owner: &mut Owner, ty_effects: Vec<(usize, CType)>) {
+    /// Set the types of slots. A hash key forgotten with its slot's shape that no access but the one
+    /// making it used is reported to `contract`. See Note [Single-use hash keys].
+    fn set_types(&mut self, owner: &mut Owner, ty_effects: Vec<(usize, CType)>, contract: &Contract) {
         for (idx, ty) in ty_effects {
             if idx > self.types.len() {
                 self.types.resize(idx + 1, CType::Unknown);
@@ -3979,6 +4036,14 @@ impl Context {
                     }
                     if !migrated {
                         key.known_type = None;
+                        if let Some(made) = key.made.0.take() {
+                            let unused = owner.ro(&made).iter().all(|origin| !owner.ro(origin).used);
+                            #[cfg(feature = "tracing")]
+                            crate::tracing::instant("spec", "hkey_forget", &[("origin", key.origin.into()), ("unused", (unused as u64).into())]);
+                            if unused {
+                                contract.fire(owner.ro(&made).clone());
+                            }
+                        }
                     }
                 }
                 // We can only remove hkeys at the end of the array for the same
@@ -4250,7 +4315,7 @@ pub struct Specializer<'src, 'intern> {
     pub global_caches: Vec<Box<GlobalCache>>,
     /// The cells ops keep what they found in between their runs (`YieldOp::Hint`), one for each
     /// site, which every version of it shares.
-    hints: HashMap<(LProto<'src, 'intern>, Pc), Box<Cell<usize>>>,
+    hints: HashMap<(LProto<'src, 'intern>, Pc, usize), Box<Cell<usize>>>,
     pub versions: std::collections::HashMap<
         LProto<'src, 'intern>,
         std::collections::HashMap<(SubPc, Rc<Context>), BlockId, rustc_hash::FxBuildHasher>, InternedHasher>,
@@ -4265,6 +4330,9 @@ pub struct Specializer<'src, 'intern> {
     /// without the fact, `Matched` with the constant an integer), once nothing
     /// runs the code rebuilding replaces. See Note [Contraction].
     contractions: Vec<(LProto<'src, 'intern>, Vec<Origin>, ResumeArg)>,
+    /// The origins of single-use hash keys that contexts reported, which are queued as
+    /// `contractions`. See Note [Single-use hash keys].
+    single_use: Contract,
     /// Where the optimistic integer op being laid out was decided to be one, which its first
     /// overflow rebuilds it from. See Note [Optimistic ops].
     encoding: Option<Origin>,
@@ -4333,6 +4401,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             return_ids: HashMap::default(),
             effects: HashMap::default(),
             contractions: Vec::new(),
+            single_use: Contract::default(),
             encoding: None,
             cuts: Default::default(),
             rebuilding: Default::default(),
@@ -4609,7 +4678,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         }
         let mut joined = (*ctx).clone();
         for (ectx, _) in &existing {
-            joined.join(owner, ectx);
+            joined.join(owner, ectx, &self.single_use);
         }
         let joined = Rc::new(joined);
         self.contract_joined(owner, subpc, &existing, &joined);
@@ -4850,9 +4919,20 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     /// one was introduced. The versions their facts reach are forgotten, and each
     /// origin rebuilt without its fact. See Note [Contraction].
     fn contract(&mut self, owner: &mut Owner, state: &RunState<'src, 'intern>, at: Location) {
+        for origin in self.single_use.take() {
+            self.queue_contraction(owner, origin, ResumeArg::FieldLoad);
+        }
         if !self.trimming.is_empty() || !self.deferred.is_empty() || !self.contractions.is_empty() {
             self.rebuild_queued(owner, state, &at);
             self.trim(owner, state, at);
+        }
+    }
+
+    /// Queue `origin` to be rebuilt resumed with `how`, unless it is queued already. See Note
+    /// [Contraction].
+    fn queue_contraction(&mut self, owner: &Owner, origin: Origin, how: ResumeArg) {
+        if !self.contractions.iter().any(|(_, queued, _)| queued.iter().any(|known| Rc::ptr_eq(known, &origin))) {
+            self.contractions.push((owner.ro(&origin).proto as LProto<'_, '_>, vec![origin], how));
         }
     }
 
@@ -4875,6 +4955,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             let _blocks = Self::ids(origins.iter().map(|origin| owner.ro(origin).block.0));
             let _how = match how {
                 ResumeArg::Failed => "drop",
+                ResumeArg::FieldLoad => "field",
                 _ => "double",
             };
             // Relied on since, or rebuilt in code that has its own JIT code.
@@ -4911,7 +4992,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             }
             let ours = |set: &Origins| owner.ro(set).iter().any(|origin| origins.iter().any(|known| Rc::ptr_eq(known, origin)));
             let carries = |ctx: &Context| ctx.values.all_facts().any(|fact| fact.origins().is_some_and(ours))
-                || ctx.hkeys.iter().any(|hkey| hkey.origins.0.as_ref().is_some_and(ours));
+                || ctx.hkeys.iter().any(|hkey| hkey.origins.0.as_ref().is_some_and(ours))
+                || ctx.hkeys.iter().any(|hkey| !hkey.orphan() && hkey.made.0.as_ref().is_some_and(ours));
             let versions = self.versions.get_mut(&proto).unwrap();
             let mut _forgotten: Vec<usize> = Vec::new();
             versions.retain(|(_, ctx), block| {
@@ -5519,7 +5601,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let pc = self.blocks[target.0].pc;
         let live = unsafe { self.proto.as_ref().unwrap() }.locals_in_scope(pc).unwrap_or(usize::MAX);
         let mut jumping = ctx.clone();
-        forget_dead(owner, &mut jumping, live, None);
+        forget_dead(owner, &mut jumping, live, None, &self.single_use);
         jumping.values.settle();
         // A jump may keep a register it wrote (`GetBlockKeeping`).
         assert!(entered.accepts(&jumping) || entered.accepts(ctx), "a jump in {} to a version for {}", jumping.tostring(owner), entered.tostring(owner));
@@ -5550,7 +5632,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         settle(&mut ctx);
         let in_scope = unsafe { self.proto.as_ref().unwrap() }.locals_in_scope(dest_pc);
         if let Some(in_scope) = in_scope.filter(|&in_scope| forgets(&ctx, in_scope)) {
-            forget_dead(owner, Rc::make_mut(&mut ctx), in_scope, kept);
+            forget_dead(owner, Rc::make_mut(&mut ctx), in_scope, kept, &self.single_use);
         }
         // An element of a known type was guarded, or its array's kind is known:
         // what it was loaded from tells no more. Only the version jumped to is
@@ -5695,7 +5777,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             let mut written = thunk_ctx.clone();
             Rc::make_mut(&mut written).effect(Effect::Write(slot));
             let mut narrowed = written.clone();
-            Rc::make_mut(&mut narrowed).set_types(owner, vec![(slot, CType::Type(LType::Integer))]);
+            Rc::make_mut(&mut narrowed).set_types(owner, vec![(slot, CType::Type(LType::Integer))], &vm.single_use);
             vm.blocks[at.0].instructions.push(Residual::ExecWindow(Rc::new(crate::generators::ToInteger::new(&[slot]))));
             let hot = vm.subblock(owner, pc.next_true(), narrowed, thunk_coro.clone(), ResumeArg::Matched);
             let cold = vm.new_block(pc.0);
@@ -5736,7 +5818,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // keeps it apart.
         let ctx = Rc::make_mut(ctx);
         ctx.effect(Effect::Write(slot));
-        ctx.set_types(owner, vec![(slot, CType::Type(LType::Double))]);
+        ctx.set_types(owner, vec![(slot, CType::Type(LType::Double))], &self.single_use);
         true
     }
 
@@ -5778,7 +5860,22 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             }
             vm.cuts.insert(block, offset + 1);
         };
-        Rc::new(TLCell::new(OriginState { rebuild: Some(Box::new(rebuild)), block, offset, pc, used: false }))
+        Rc::new(TLCell::new(OriginState { rebuild: Some(Box::new(rebuild)), block, offset, proto, pc, used: false }))
+    }
+
+    /// The thunk a field load with no hash key ends its block in: forced, it lays the load out for
+    /// whether the table in `place` lacks the field then. See Note [Single-use hash keys].
+    fn make_field_thunk(&self, block_id: BlockId, thunk_coro: Box<dyn NativeGen>, place: usize, key: LConstant<'static, 'static>, pc: SubPc, mut thunk_ctx: Rc<Context>) -> ThunkRef {
+        // What it is forced in is settled. See Note [Value classes].
+        settle(&mut thunk_ctx);
+        ThunkRef(Rc::new(RefCell::new(move |vm: &mut Specializer, owner: &mut Owner, state: &mut RunState, thunk_pc: usize| {
+            let at = vm.reopen(block_id, thunk_pc, pc.0, true);
+            let LValue::Table(tab) = state.vals[state.base + place].unbox() else { unreachable!("a field load of a table") };
+            let (bits, hash) = key_hash(&key);
+            let answer = ResumeArg::Field(tab.ro(owner).field(bits, hash).is_none(), bits, hash);
+            let compiled = vm.compile_one(owner, pc, thunk_ctx.clone(), thunk_coro.clone(), answer, at);
+            vm.go_on(owner, compiled);
+        })))
     }
 
     /// The thunk an optimistic integer op's `Encoding` ends its block in: forced, it lays out the
@@ -5822,10 +5919,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 return;
             }
             let Some(origin) = asked.clone().filter(|origin| owner.ro(origin).rebuild.is_some()) else { return };
-            let queued = vm.contractions.iter().any(|(_, queued, _)| queued.iter().any(|known| Rc::ptr_eq(known, &origin)));
-            if !queued {
-                vm.contractions.push((vm.proto, vec![origin], ResumeArg::Type(CType::Type(LType::Double))));
-            }
+            vm.queue_contraction(owner, origin, ResumeArg::Type(CType::Type(LType::Double)));
         })))
     }
 
@@ -6352,7 +6446,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let sealed: Vec<[Label; 1]> = continuation.closure.iter()
             .flat_map(|&closure| fields.iter().filter(move |path| values.sealed_field(Loc { root: closure, path: &path[..] })).copied())
             .collect();
-        effects.apply(owner, &mut known, &continuation.captured);
+        effects.apply(owner, &mut known, &continuation.captured, &self.single_use);
         // See Note [Upvalue paths].
         let (call, c) = (continuation.a as usize, continuation.c as usize);
         let returned = (b != 0).then(|| b - 1);
@@ -7112,7 +7206,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     let effects = Effects(((returned & 0xffff_ffff) >> crate::vm::EFFECTS_SHIFT) as u16);
                     vm.join_effects(owner, effects);
                     let mut known = (*ctx).clone();
-                    effects.apply(owner, &mut known, &captured);
+                    effects.apply(owner, &mut known, &captured, &vm.single_use);
                     let count = if c == 0 { results.len() } else { c - 1 };
                     let slots = known.types.len();
                     for i in (0..count).filter(|i| a + i < slots) {
@@ -7421,7 +7515,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 vm.blocks[block.0].instructions.push(Residual::Thunk(guard));
                 vm.cuts.insert(block, offset + 1);
             };
-            Rc::new(TLCell::new(OriginState { rebuild: Some(Box::new(rebuild)), block, offset, pc, used: false }))
+            Rc::new(TLCell::new(OriginState { rebuild: Some(Box::new(rebuild)), block, offset, proto: self.proto as LProto<'static, 'static>, pc, used: false }))
         });
         Rc::make_mut(&mut Rc::make_mut(&mut typed_ctx).hkeys)[href.0 as usize].origins = FieldOrigins(origin.map(|origin| Rc::new(TLCell::new(vec![origin]))));
         let pass = match next {
@@ -7763,6 +7857,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // A field's: a shape also holds the hash keys of its userdata's metatable.
                     if let Some(cached) = existing.into_iter().find(|cached| ctx.hkeys[cached.0 as usize].place == Place::Register && &ctx.hkeys[cached.0 as usize].key == k_val) {
                         debug!("using cached href {:?}", cached);
+                        // See Note [Single-use hash keys].
+                        if let Some(made) = &ctx.hkeys[cached.0 as usize].made.0 {
+                            for origin in owner.ro(made).clone() {
+                                owner.rw(&origin).used = true;
+                            }
+                        }
                         #[cfg(feature = "tracing")]
                         crate::tracing::instant("spec", "hkey_reuse", &[
                             ("origin", ctx.hkeys[cached.0 as usize].origin.into()),
@@ -7822,6 +7922,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         self.blocks[block_id.0].instructions.push(Residual::Jump(holds_block));
                         return None;
                     }
+                    // A load of a table's field makes a hash key unless a contraction found it
+                    // unprofitable here. See Note [Single-use hash keys].
+                    let field = chains && matches!(ctx.types[place], CType::Type(LType::Table) | CType::Shape(LType::Table, _));
+                    if field && self.decision(owner, pc) == Some(ResumeArg::FieldLoad) {
+                        arg = ResumeArg::FieldLoad;
+                        break 'machine;
+                    }
+                    let asked = ctx.clone();
                     // We need these HashKeys to not have a lifetime, so that they can be
                     // captured by the generator: we only ever store the generator in the
                     // LClosure they came from, which is 'src 'lifetime, and so this is safe.
@@ -7869,12 +7977,17 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             ("block", block_id.0.into()),
                             ("key", key.as_str().into()),
                             ("inline", inline.as_str().into()),
+                            ("load", (field as u64).into()),
                         ]);
+                    }
+                    self.end_block(block_id);
+                    if field {
+                        let made = self.origin(block_id, coro.clone(), pc, asked);
+                        Rc::make_mut(&mut Rc::make_mut(&mut ctx).hkeys)[href.0 as usize].made = FieldOrigins(Some(Rc::new(TLCell::new(vec![made]))));
                     }
                     let thunk_coro = coro.clone();
                     let thunk_ctx = ctx.clone();
                     let witness = Residual::Thunk(self.make_href_thunk(block_id, thunk_coro, place, href.clone(), pc, thunk_ctx.clone(), true, chains, None, thunk_ctx));
-                    self.end_block(block_id);
                     self.blocks[block_id.0].instructions.push(witness);
                     return None;
                 },
@@ -7951,6 +8064,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         self.blocks[block_id.0].instructions.push(thunk);
                         return None;
                     }
+                },
+                CoroutineState::Yielded(YieldOp::FieldKey(place, key)) => {
+                    let proto = self.proto;
+                    let key: LConstant<'static, 'static> = unsafe { core::mem::transmute((&(*proto).constants.items)[key & 0xff].clone()) };
+                    let thunk = Residual::Thunk(self.make_field_thunk(block_id, coro.clone(), place, key, pc, ctx.clone()));
+                    self.end_block(block_id);
+                    self.blocks[block_id.0].instructions.push(thunk);
+                    return None;
                 },
                 CoroutineState::Yielded(YieldOp::Encoding(_)) if let Some(how) = self.decision(owner, pc) => {
                     arg = how;
@@ -8076,7 +8197,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 },
                 CoroutineState::Yielded(YieldOp::Discovered(slot, bits, ctype, constant)) => {
                     let ctx = Rc::make_mut(&mut ctx);
-                    ctx.set_types(owner, vec![(slot, ctype)]);
+                    ctx.set_types(owner, vec![(slot, ctype)], &self.single_use);
                     let at = Loc::root(Root::Slot(slot as u16));
                     if let Some(value) = constant {
                         ctx.values.learn(at, Known::Constant { value, origins: None });
@@ -8221,7 +8342,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     self.blocks[block_id.0].allocates = true;
                     // See Note [Call effects].
                     if !nf.is_pure() {
-                        Effects::OPAQUE.apply(owner, Rc::make_mut(&mut ctx), &captured_slots(unsafe { &*self.proto }));
+                        Effects::OPAQUE.apply(owner, Rc::make_mut(&mut ctx), &captured_slots(unsafe { &*self.proto }), &self.single_use);
                         self.join_effects(owner, Effects::OPAQUE);
                     }
                     // Its results, and its frame above them, overwrote every register from `a` on.
@@ -8229,7 +8350,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     for &(idx, _) in &clobbered {
                         Rc::make_mut(&mut ctx).effect(Effect::Write(idx));
                     }
-                    Rc::make_mut(&mut ctx).set_types(owner, clobbered);
+                    Rc::make_mut(&mut ctx).set_types(owner, clobbered, &self.single_use);
                     Rc::make_mut(&mut ctx).top = None;
                 },
                 CoroutineState::Yielded(YieldOp::Captures(closure, upvalues)) => {
@@ -8306,7 +8427,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 CoroutineState::Yielded(YieldOp::ArrayType(slot, table)) => {
                     let kind = ctx.kind(table);
                     let ctx = Rc::make_mut(&mut ctx);
-                    ctx.set_types(owner, vec![(slot, kind.map_or(CType::Unknown, Kind::ctype))]);
+                    ctx.set_types(owner, vec![(slot, kind.map_or(CType::Unknown, Kind::ctype))], &self.single_use);
                     // A load into its table's slot has overwritten the table there.
                     if kind.is_none() && table != Root::Slot(slot as u16) {
                         ctx.values.link(Loc::root(Root::Slot(slot as u16)), Label::ElementOf, Loc::root(table));
@@ -8320,7 +8441,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         CType::Type(LType::Nil) => CType::Unknown,
                         known => known,
                     };
-                    Rc::make_mut(&mut ctx).set_types(owner, vec![(slot, known.clone())]);
+                    Rc::make_mut(&mut ctx).set_types(owner, vec![(slot, known.clone())], &self.single_use);
                     // The slot holds the field's value, and the field's array kind is its. See
                     // Note [Field facts].
                     // Only for a value that can be a table or a function: what a slot holding any
@@ -8379,7 +8500,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         _ => {},
                     }
                     let ctx = Rc::make_mut(&mut ctx);
-                    ctx.set_types(owner, vec![(slot, known.unwrap_or(CType::Unknown))]);
+                    ctx.set_types(owner, vec![(slot, known.unwrap_or(CType::Unknown))], &self.single_use);
                     // The slot holds the upvalue's value, and what is known of it. See Note
                     // [Upvalue paths].
                     ctx.values.assign(Root::Slot(slot as u16), Loc::root(Root::Upvalue(upvalue as u8)));
@@ -8469,7 +8590,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             // For a Lua callee's continuation, which applies only what the
                             // callee's effects falsify: the context before the call, but for
                             // the callee's frame, from `a` on. See Note [Call effects].
-                            let before = (!native).then(|| before_call(owner, &ctx, &captured, a));
+                            let before = (!native).then(|| before_call(owner, &ctx, &captured, a, &self.single_use));
                             if !pure {
                                 // An unknown call may invalidate any fragile information.
                                 // See Note [Fragile information].
@@ -8489,7 +8610,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             for &(idx, _) in &clobbered {
                                 Rc::make_mut(&mut ctx).effect(Effect::Write(idx));
                             }
-                            Rc::make_mut(&mut ctx).set_types(owner, clobbered);
+                            Rc::make_mut(&mut ctx).set_types(owner, clobbered, &self.single_use);
                             if let Some(result) = &result {
                                 // We know the type of the result, so can use it in our static
                                 // context.
@@ -8565,7 +8686,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     }
                 },
                 CoroutineState::Yielded(YieldOp::SetTypes(mut ty_effects)) => {
-                    Rc::make_mut(&mut ctx).set_types(owner, ty_effects.drain(..).map(|(idx, ty)| (idx, CType::Type(ty))).collect())
+                    Rc::make_mut(&mut ctx).set_types(owner, ty_effects.drain(..).map(|(idx, ty)| (idx, CType::Type(ty))).collect(), &self.single_use)
                 },
                 CoroutineState::Yielded(YieldOp::GlobalCache(k)) => {
                     let proto = self.proto;
@@ -8577,8 +8698,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     arg = ResumeArg::Cache(&*cache as *const GlobalCache);
                     self.global_caches.push(cache);
                 },
-                CoroutineState::Yielded(YieldOp::Hint) => {
-                    let hint = self.hints.entry((self.proto, pc.0)).or_insert_with(|| Box::new(Cell::new(usize::MAX)));
+                CoroutineState::Yielded(YieldOp::Hint(n)) => {
+                    let hint = self.hints.entry((self.proto, pc.0, n)).or_insert_with(|| Box::new(Cell::new(usize::MAX)));
                     arg = ResumeArg::Hint(&**hint as *const Cell<usize>);
                 },
                 CoroutineState::Yielded(YieldOp::LoadGlobal(slot, k)) => {
@@ -8606,7 +8727,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 },
                 CoroutineState::Yielded(YieldOp::Clobber(from)) => {
                     let clobbered = (from..ctx.types.len()).map(|idx| (idx, CType::Unknown)).collect();
-                    Rc::make_mut(&mut ctx).set_types(owner, clobbered);
+                    Rc::make_mut(&mut ctx).set_types(owner, clobbered, &self.single_use);
                 },
                 CoroutineState::Yielded(YieldOp::WidenConstant(slot)) => {
                     if ctx.types.get(slot) == Some(&CType::Type(LType::Integer)) {
@@ -8661,7 +8782,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     }
                 },
                 CoroutineState::Yielded(YieldOp::SetCTypes(ty_effects)) => {
-                    Rc::make_mut(&mut ctx).set_types(owner, ty_effects)
+                    Rc::make_mut(&mut ctx).set_types(owner, ty_effects, &self.single_use)
                 },
                 CoroutineState::Yielded(YieldOp::GetBlock(dest_pc)) => {
                     // TODO: compiling the target here recurses, and potentially blows the

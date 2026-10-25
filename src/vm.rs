@@ -596,6 +596,20 @@ pub fn env_moves() -> u64 {
 }
 
 impl<'src, 'intern> Table<'src, 'intern> {
+    /// Its own field for the string key with bits `key`, if the hash part's pair at `at` holds
+    /// the key and its value isn't nil. A table's keys are unique, so that pair is the key's.
+    pub fn field_at(&self, at: usize, key: u64) -> Option<LBoxed<'src, 'intern>> {
+        let (k, value) = self.hash.get_index(at)?;
+        (k.boxed().bits() == key && !value.is_nil()).then_some(*value)
+    }
+
+    /// Its own field for the string key with bits `key` and hash `hash`, if it isn't nil, and where
+    /// in the hash part its pair is.
+    pub fn field(&self, key: u64, hash: u64) -> Option<(usize, LBoxed<'src, 'intern>)> {
+        let at = self.hash.find(hash, |k| k.boxed().bits() == key)?;
+        Some((at, self.field_at(at, key)?))
+    }
+
     /// Lua's `next`: the entry after `key`'s, or the first, for nil, that isn't nil, the array
     /// part's in order and then the hash part's, or none past the last; or `Err` for a key it
     /// doesn't hold. The keys it gives back are canonical, but for the array part's, integers.

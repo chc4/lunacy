@@ -1045,7 +1045,7 @@ fn next_generator(nf: NClosure, a: usize, b: usize, c: usize) -> Box<dyn crate::
     Box::new(#[coroutine] move |_: ResumeArg| {
         let n = c.wrapping_sub(1);
         if b == 3 && (1..=2).contains(&n) && (yield YieldOp::Guard(a + 1, LType::Table)) == ResumeArg::Matched {
-            let ResumeArg::Hint(hint) = (yield YieldOp::Hint) else { unreachable!() };
+            let ResumeArg::Hint(hint) = (yield YieldOp::Hint(0)) else { unreachable!() };
             // See Note [Optimistic ops].
             if (yield YieldOp::OptimisticExec(std::rc::Rc::new(NextEntry::new(hint as usize, &[a + 1, a + 2, a, a + 1])))) == ResumeArg::Matched {
                 yield YieldOp::SetCTypes(vec![(a, CType::Unknown), (a + 1, CType::Unknown)]);

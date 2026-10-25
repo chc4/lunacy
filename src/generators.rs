@@ -436,6 +436,85 @@ fn gettable(a: usize, b: usize, c: usize) -> ResidualExec {
 }
 
 pub fn emit_gettable(a: usize, b: usize, c: usize) -> impl Coroutine<ResumeArg, Yield = YieldOp, Return = ResumeArg> + Clone + Unpin {
+    // R(A) := R(B)[k] from the table's own field, for a string key `k` with bits `key` and hash
+    // `hash`. `hint` is the address of a cell holding the index of the pair the field was last
+    // found in. Exit 1, with the table in R(A), if the table's own field is nil. See Note
+    // [Single-use hash keys].
+    windowed!(reads LoadField, [key: u64, hash: u64, hint: usize], [], |owner, state, base| (table, out dest) {
+        let LValue::Table(tab) = table.unbox() else { unreachable!() };
+        let hint = unsafe { &*(hint as *const std::cell::Cell<usize>) };
+        match tab.ro(owner).field_at(hint.get(), key) {
+            Some(value) => {
+                *dest = value;
+                false
+            },
+            None => true,
+        }
+    } cold {
+        let LValue::Table(tab) = table.unbox() else { unreachable!() };
+        let hint = unsafe { &*(hint as *const std::cell::Cell<usize>) };
+        match tab.ro(owner).field(key, hash) {
+            Some((at, value)) => {
+                hint.set(at);
+                *dest = value;
+                0
+            },
+            None => {
+                *dest = table;
+                1
+            },
+        }
+    });
+    // `LoadField` of a table expected to lack the key: exit 0, with the table in R(A), if its own
+    // field is nil, and exit 1 with the field otherwise.
+    windowed!(reads select LoadLacking, [key: u64, hash: u64], [], |owner, state, base| (table, out dest) {
+        let LValue::Table(tab) = table.unbox() else { unreachable!() };
+        match tab.ro(owner).field(key, hash) {
+            Some((_, value)) => {
+                *dest = value;
+                1
+            },
+            None => {
+                *dest = table;
+                0
+            },
+        }
+    });
+    // R(A) := R(A)[k] down the `__index` chain of the table in R(A), which lacks its own field
+    // `k`. `index` is the address of a cell holding where `__index` was last found in the
+    // metatable's hash part, and `field` of one holding where `k` was last found in that
+    // `__index` table's.
+    windowed!(reads LoadIndexed, [key: u64, hash: u64, index: usize, field: usize], [], |owner, state, base| (table, out dest) {
+        let LValue::Table(tab) = table.unbox() else { unreachable!() };
+        let (index, field) = unsafe { (&*(index as *const std::cell::Cell<usize>), &*(field as *const std::cell::Cell<usize>)) };
+        let found = tab.ro(owner).metatable.as_ref()
+            .and_then(|meta| meta.ro(owner).hash.get_index(index.get()).filter(|(k, _)| **k == state.index_key).map(|(_, value)| *value))
+            .and_then(|value| value.as_table())
+            .and_then(|next| next.ro(owner).field_at(field.get(), key));
+        match found {
+            Some(value) => {
+                *dest = value;
+                false
+            },
+            None => true,
+        }
+    } rejoin {
+        let LValue::Table(tab) = table.unbox() else { unreachable!() };
+        let (index, field) = unsafe { (&*(index as *const std::cell::Cell<usize>), &*(field as *const std::cell::Cell<usize>)) };
+        if let Some(at) = tab.ro(owner).metatable.as_ref().and_then(|meta| meta.ro(owner).hash.get_index_of(&state.index_key)) {
+            index.set(at);
+        }
+        *dest = match tab.index_table(owner, &state.index_key) {
+            Some(next) => match next.ro(owner).field(key, hash) {
+                Some((at, value)) => {
+                    field.set(at);
+                    value
+                },
+                None => next.index(owner, &LBoxed::from_bits(key), &state.index_key, state.intern),
+            },
+            None => LBoxed::NIL,
+        };
+    });
     #[coroutine]
     move |mut arg: ResumeArg| {
         let table = (yield YieldOp::Guard(b, LType::Table)) == ResumeArg::Matched;
@@ -472,6 +551,21 @@ pub fn emit_gettable(a: usize, b: usize, c: usize) -> impl Coroutine<ResumeArg, 
             arg = yield YieldOp::ExecWindow(Rc::new(GetTableHref::new(hc.0, &[a])));
             // Its type: the hash key's, or found out. See Note [Field types].
             yield YieldOp::FieldType(a, hc);
+        } else if arg == ResumeArg::FieldLoad {
+            // A field load with no hash key. See Note [Single-use hash keys].
+            let ResumeArg::Field(lacked, key, hash) = (yield YieldOp::FieldKey(b, c)) else { unreachable!() };
+            let lacks = if lacked {
+                (yield YieldOp::OptimisticExec(Rc::new(LoadLacking::new(key, hash, &[b, a])))) == ResumeArg::Matched
+            } else {
+                let ResumeArg::Hint(hint) = (yield YieldOp::Hint(0)) else { unreachable!() };
+                (yield YieldOp::OptimisticExec(Rc::new(LoadField::new(key, hash, hint as usize, &[b, a])))) == ResumeArg::Failed
+            };
+            if lacks {
+                let ResumeArg::Hint(index) = (yield YieldOp::Hint(1)) else { unreachable!() };
+                let ResumeArg::Hint(field) = (yield YieldOp::Hint(2)) else { unreachable!() };
+                arg = yield YieldOp::ExecWindow(Rc::new(LoadIndexed::new(key, hash, index as usize, field as usize, &[a, a])));
+            }
+            yield YieldOp::SetCTypes(vec![(a, CType::Unknown)]);
         } else if !table {
             arg = yield YieldOp::Exec(gettable(a, b, c));
             yield YieldOp::SetCTypes(vec![(a, CType::Unknown)]);
