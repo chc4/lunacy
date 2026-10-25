@@ -2572,7 +2572,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         weight: weights[index[block]],
                         weights: edge_weights[index[block]].clone(),
                         id: block.0,
-                        pc: self.blocks[block.0].pc,
                         // A block whose countdown hasn't moved never ran. Every
                         // block starts hot with `immediate_jit`, so none counts.
                         ran: cfg!(feature = "immediate_jit") || self.blocks[block.0].jit_info.hotness.get() < INITIAL_HOTNESS,
