@@ -3379,6 +3379,21 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     let (ab, effects, callee) = (hold(*a) | hold(*b) << 16, *effects as u64, *callee_effects as u64);
                     // The callee's version is known, and so whether it is vararg.
                     let callee_vararg = unsafe { (*(self.blocks[version.0].proto as crate::vm::LProto<'src, 'intern>)).is_vararg } != 0;
+                    // A frame JIT code called has no entry to record a vararg callee's function
+                    // slot in, so the interpreter makes the callstack whole and makes the tail
+                    // call. See Note [Frame ops].
+                    if callee_vararg {
+                        dynasm!(ops
+                            ; .arch x64
+                            ; cmp QWORD r12 => RunState.jit_depth, 0
+                            ; je >entered
+                        );
+                        emit_bailout(ops, off);
+                        dynasm!(ops
+                            ; .arch x64
+                            ; entered:
+                        );
+                    }
                     let tail = match (*closes, *vararg, callee_vararg) {
                         (false, false, false) => frame_op!(TailFrame [false, false, false,] (ab, effects, callee); *a, *b),
                         (false, false, true) => frame_op!(TailFrame [false, false, true,] (ab, effects, callee); *a, *b),

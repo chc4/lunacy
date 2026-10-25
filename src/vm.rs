@@ -2470,10 +2470,11 @@ impl<'src, 'intern> RunState<'src, 'intern> {
         let callee_vararg = callee_vararg.unwrap_or(proto.is_vararg != 0);
         let (stack, params, frame) = (proto.max_stack as usize, proto.param_count as usize, proto.frame_size.get());
         let next_base = match self.callstack.last() {
-            // A frame JIT code called is no vararg function's, and its entry isn't there to
-            // record a vararg callee's function slot. See Note [Frame ops].
+            // A frame JIT code called is no vararg function's. It has no entry to record a vararg
+            // callee's function slot in, so JIT code makes such a tail call from the interpreter.
+            // See Note [Frame ops].
             _ if self.jit_depth > 0 => {
-                assert!(!vararg && !callee_vararg, "not implemented: a tail call of a vararg function in a frame JIT code called");
+                assert!(!vararg && !callee_vararg, "a tail call of a vararg function in a frame JIT code called");
                 self.move_down(from, count, self.base - 1);
                 self.base
             },
