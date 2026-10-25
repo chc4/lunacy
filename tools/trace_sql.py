@@ -133,9 +133,13 @@ The specializer's are also views, one column per argument:
   hkey_reuse(ts, origin, line, pc, block)
       each later access compiled through hash key `origin`. An origin with none
       served only the access it was made for.
-  hkey_forget(ts, origin, unused)
-      a load's hash key `origin` forgotten with its slot's shape, `unused` (1)
-      if no access but the load used it, which contracts the load.
+  field_layout(ts, line, pc, lacks)
+      a field load with no hash key laid out, expecting its table to lack the
+      field if `lacks` (1). See Note [Single-use hash keys].
+  hkey_forget(ts, origin, unused, at)
+      a load's hash key `origin` forgotten `at` its slot's shape changing or
+      its frame's end, `unused` (1) if no access but the load used it,
+      which contracts the load.
 
     tools/trace_sql.py [--trace working/lunacy.fxt] QUERY
 (in the devshell, whose `trace_processor_shell` it runs; `just trace-sql`)
@@ -174,7 +178,8 @@ VIEWS = {
     'jit_region': ['root', 'reached', 'selected', 'root_weight', 'under_1', 'under_10', 'under_25', 'under_50', 'under_100'],
     'hkey_new': ['origin', 'line', 'pc', 'block', 'key', 'inline', 'load'],
     'hkey_reuse': ['origin', 'line', 'pc', 'block'],
-    'hkey_forget': ['origin', 'unused'],
+    'hkey_forget': ['origin', 'unused', 'at'],
+    'field_layout': ['line', 'pc', 'lacks'],
 }
 EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 'block_summary': ('spec', 'block_summary'),
           'alloc_step': ('alloc', 'step'), 'alloc_start': ('alloc', 'start'), 'alloc_op': ('alloc', 'op'),
@@ -191,7 +196,8 @@ EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 
           'jit_bailout': ('jit', 'bailout'), 'jit_compile': ('jit', 'compile'),
           'jit_region': ('jit', 'region'), 'jit_tier_up': ('jit', 'tier_up'),
           'hkey_new': ('spec', 'hkey_new'), 'hkey_reuse': ('spec', 'hkey_reuse'),
-          'hkey_forget': ('spec', 'hkey_forget')}
+          'hkey_forget': ('spec', 'hkey_forget'),
+          'field_layout': ('spec', 'field_layout')}
 
 
 def connect(trace):

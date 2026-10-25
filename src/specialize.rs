@@ -3159,8 +3159,9 @@ pub struct OriginState {
 //
 // So a hash key that a load makes has an origin, from which the load can be rebuilt without it
 // (Note [Contraction]). Each later access through the hash key marks the origin used. When a
-// context forgets the hash key with its slot's shape and no access but the load used it, the load
-// is contracted. Rebuilt, the load
+// context forgets the hash key with its slot's shape, or the hash key's frame ends, and no
+// access but the load used it, the load is contracted. A hash key that an inlined callee's return
+// hands to its caller lives on in the caller's code, and isn't forgotten. Rebuilt, the load
 // makes no hash key. It reads the table's own field from the pair it last found the field in, and
 // probes by the key's hash out of line only when that pair isn't the key's. A load whose table
 // lacks the field the first time it runs is laid out to expect that again, and probes in line.
@@ -3188,9 +3189,16 @@ fn join_origins(owner: &Owner, mine: Option<Origins>, theirs: Option<&Origins>) 
 pub struct Contract(Rc<RefCell<Vec<Origin>>>);
 
 impl Contract {
-    /// Have `origins` contracted.
-    fn fire(&self, origins: impl IntoIterator<Item = Origin>) {
-        self.0.borrow_mut().extend(origins);
+    /// Report `key`, which a context forgets at `at`. Its origins are contracted if no access but
+    /// the one making it used it.
+    fn forgotten(&self, owner: &Owner, key: &mut HashKey<'_, '_>, _at: &'static str) {
+        let Some(made) = key.made.0.take() else { return };
+        let unused = owner.ro(&made).iter().all(|origin| !owner.ro(origin).used);
+        #[cfg(feature = "tracing")]
+        crate::tracing::instant("spec", "hkey_forget", &[("origin", key.origin.into()), ("unused", (unused as u64).into()), ("at", _at.into())]);
+        if unused {
+            self.0.borrow_mut().extend(owner.ro(&made).iter().cloned());
+        }
     }
 
     /// The origins waiting to be contracted, which stop waiting.
@@ -4036,14 +4044,7 @@ impl Context {
                     }
                     if !migrated {
                         key.known_type = None;
-                        if let Some(made) = key.made.0.take() {
-                            let unused = owner.ro(&made).iter().all(|origin| !owner.ro(origin).used);
-                            #[cfg(feature = "tracing")]
-                            crate::tracing::instant("spec", "hkey_forget", &[("origin", key.origin.into()), ("unused", (unused as u64).into())]);
-                            if unused {
-                                contract.fire(owner.ro(&made).clone());
-                            }
-                        }
+                        contract.forgotten(owner, key, "shape");
                     }
                 }
                 // We can only remove hkeys at the end of the array for the same
@@ -4928,6 +4929,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         }
     }
 
+    /// Report the hash keys of `ctx`, whose frame ends `at` a return or tail call. See Note
+    /// [Single-use hash keys].
+    fn frame_ends(&self, owner: &Owner, ctx: &Context, at: &'static str) {
+        for key in ctx.hkeys.iter().filter(|key| !key.orphan()) {
+            self.single_use.forgotten(owner, &mut key.clone(), at);
+        }
+    }
+
     /// Queue `origin` to be rebuilt resumed with `how`, unless it is queued already. See Note
     /// [Contraction].
     fn queue_contraction(&mut self, owner: &Owner, origin: Origin, how: ResumeArg) {
@@ -5392,6 +5401,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 (None, Opcode::TAILCALL) => {
                     let (a, b) = crate::vm::AB::unpack(inst.0);
                     self.end_block(block_id);
+                    // Its callee's entry has none of the frame's hash keys.
+                    if ctx.inline.is_empty() {
+                        self.frame_ends(owner, &ctx, "tail call");
+                    }
                     let proto = self.proto;
                     let closes = !captured_slots(unsafe { &*proto }).is_empty();
                     let vararg = unsafe { (*proto).is_vararg != 0 };
@@ -5426,6 +5439,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         let thunk = self.make_inline_return_thunk(block_id, ctx.clone(), a as usize, b, closes);
                         self.blocks[block_id.0].instructions.push(Residual::Thunk(thunk));
                     } else {
+                        self.frame_ends(owner, &ctx, "return");
                         self.blocks[block_id.0].instructions.push(Residual::Ret(pc, a, b, closes, proto.is_vararg != 0, returns, effects));
                     }
                     None
@@ -5872,8 +5886,16 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             let at = vm.reopen(block_id, thunk_pc, pc.0, true);
             let LValue::Table(tab) = state.vals[state.base + place].unbox() else { unreachable!("a field load of a table") };
             let (bits, hash) = key_hash(&key);
-            let answer = ResumeArg::Field(tab.ro(owner).field(bits, hash).is_none(), bits, hash);
-            let compiled = vm.compile_one(owner, pc, thunk_ctx.clone(), thunk_coro.clone(), answer, at);
+            let lacks = tab.ro(owner).field(bits, hash).is_none();
+            #[cfg(feature = "tracing")]
+            crate::tracing::instant("spec", "field_layout", &[
+                ("line", vm.traced_line(owner).into()),
+                ("pc", pc.0.into()),
+                ("lacks", (lacks as u64).into()),
+            ]);
+            // Each layout's code is its own, since their ops' hot and cold ways mean opposite things.
+            let laid = if lacks { pc.next_true() } else { pc.next_false() };
+            let compiled = vm.compile_one(owner, laid, thunk_ctx.clone(), thunk_coro.clone(), ResumeArg::Field(lacks, bits, hash), at);
             vm.go_on(owner, compiled);
         })))
     }
@@ -6396,6 +6418,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let frame = ctx.inline.last().expect("an inlined call's frame");
         let passed = |slot: usize| frame.owner(ctx, slot);
         let mut gained: Vec<(usize, HashRef)> = Vec::new();
+        let single_use = self.single_use.clone();
         known.hkeys = ctx.hkeys.iter().enumerate().map(|(i, hkey)| match caller.hkeys.get(i) {
             // Its field's type as the callee left it: a store through another register holding
             // the table may have changed it, moving the witness to the table's new epoch.
@@ -6409,6 +6432,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             },
             _ => {
                 let mut free = hkey.clone();
+                // A hash key of the callee's own slot ends with its frame. See Note [Single-use
+                // hash keys].
+                if !hkey.orphan() && hkey.idx != OUTER {
+                    single_use.forgotten(owner, &mut free, "inline return");
+                }
                 free.known_type = None;
                 free.clear_checks();
                 free
