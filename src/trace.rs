@@ -360,21 +360,41 @@ impl Region {
     /// The region's traces, in the order they are allocated.
     pub fn traces(&self, policy: Policy) -> Vec<Vec<usize>> {
         let n = self.blocks.len();
-        let hotter = |b: usize| (std::cmp::Reverse(self.blocks[b].weight), self.blocks[b].id);
+        // The hottest block first, and among equally hot ones the lowest id.
+        let hotter = |b: usize| (self.blocks[b].weight, std::cmp::Reverse(self.blocks[b].id), b);
         let mut placed = vec![false; n];
         let mut header = vec![false; n];
         self.loop_headers().for_each(|b| header[b] = true);
-        let mut traces = Vec::new();
+        let mut traces: Vec<Vec<usize>> = Vec::new();
         if policy == Policy::SingleBlock {
             return self.postorder.iter().map(|&b| vec![b]).collect();
         }
-        while let Some(fallback) = (0..n).filter(|&b| !placed[b]).min_by_key(|&b| hotter(b)) {
+        // Every block, and those whose predecessors are all placed, hottest first; each is popped
+        // past once placed.
+        let mut every: BinaryHeap<_> = (0..n).map(hotter).collect();
+        let mut ready = BinaryHeap::new();
+        let mut unplaced_preds: Vec<usize> = self.preds.iter().map(|preds| preds.len()).collect();
+        let hottest = |heap: &mut BinaryHeap<(u64, std::cmp::Reverse<usize>, usize)>, placed: &[bool]| {
+            while heap.peek().is_some_and(|&(_, _, b)| placed[b]) {
+                heap.pop();
+            }
+            heap.peek().map(|&(_, _, b)| b)
+        };
+        loop {
+            if let Some(trace) = traces.last() {
+                for &b in trace {
+                    for &s in &self.succs[b] {
+                        unplaced_preds[s] -= 1;
+                        if unplaced_preds[s] == 0 && !placed[s] {
+                            ready.push(hotter(s));
+                        }
+                    }
+                }
+            }
+            let Some(fallback) = hottest(&mut every, &placed) else { break };
             let start = match policy {
                 Policy::Unidirectional if traces.is_empty() => 0,
-                Policy::Unidirectional => (0..n)
-                    .filter(|&b| !placed[b] && self.preds[b].iter().all(|&p| placed[p]))
-                    .min_by_key(|&b| hotter(b))
-                    .unwrap_or(fallback),
+                Policy::Unidirectional => hottest(&mut ready, &placed).unwrap_or(fallback),
                 _ => fallback,
             };
             placed[start] = true;

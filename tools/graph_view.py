@@ -23,8 +23,8 @@ writes DIR/index.html, each TRACE a Perfetto trace named for its benchmark
 (`nbody.fxt`).
 
 `futures` lists, for each benchmark traced in both of two directories of such
-traces, the blocks of its first region whose future use differs between them,
-and fails if any does.
+traces, whether its first region has the same traces in both and the blocks
+whose future use differs between them, and fails if any does.
 
     tools/graph_view.py futures BEFORE AFTER
 
@@ -403,7 +403,8 @@ def futures(args):
             continue
         uses = {b['block']: b['future'] for b in after['blocks']}
         changed = [(b['block'], b['future'], uses.get(b['block'])) for b in before['blocks'] if uses.get(b['block']) != b['future']]
-        print(f'{before_path.stem}: {len(before["traces"])} traces before, {len(after["traces"])} after, '
+        same = 'the same traces' if before['traces'] == after['traces'] else 'other traces'
+        print(f'{before_path.stem}: {len(before["traces"])} traces before, {len(after["traces"])} after ({same}), '
               f'{len(changed)} of {len(before["blocks"])} blocks\' future uses differ')
         for block, was, now in changed:
             print(f'  block {block}: {was} before, {now} after')
