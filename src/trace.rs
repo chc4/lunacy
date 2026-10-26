@@ -11,8 +11,9 @@ use smallvec::SmallVec;
 // The window allocator follows trace register allocation (Eisl, "Trace Register
 // Allocation", 2018; docs/trace-register-allocation.md). A compiled region's
 // blocks are partitioned into traces: sequences of blocks where each is a
-// successor of the one before it, joined by forward edges (not retreating edges
-// of the region's depth-first walk from its entry). Building the partition is a
+// successor of the one before it, made after it, so that no edge between
+// consecutive blocks of a trace is a back edge (Eisl's Definition 30), with a
+// back edge one into a block made no later, as loop headers are found. Building the partition is a
 // policy (`Policy`); allocation is correct for any partition. Each trace is then
 // planned on its own, and every edge other than one between consecutive blocks
 // of a trace is resolved at its jump.
@@ -61,8 +62,6 @@ pub struct Region {
     preds: Vec<SmallVec<[usize; 2]>>,
     /// Blocks in postorder of the depth-first walk from the entry.
     postorder: Vec<usize>,
-    /// The retreating edges of that walk: to a block still on its stack.
-    retreating: Vec<(usize, usize)>,
 }
 
 impl Region {
@@ -86,35 +85,28 @@ impl Region {
                 preds[target].push(b);
             }
         }
-        // Depth-first walk: 0 unvisited, 1 on the stack, 2 finished.
-        let mut state = vec![0u8; n];
+        let mut visited = vec![false; n];
         let mut postorder = Vec::with_capacity(n);
-        let mut retreating = Vec::new();
         let mut stack = vec![(0, 0)];
-        state[0] = 1;
+        visited[0] = true;
         while let Some((b, next)) = stack.last_mut() {
             let b = *b;
             match succs[b].get(*next).copied() {
                 Some(target) => {
                     *next += 1;
-                    match state[target] {
-                        0 => {
-                            state[target] = 1;
-                            stack.push((target, 0));
-                        }
-                        1 => retreating.push((b, target)),
-                        _ => {}
+                    if !visited[target] {
+                        visited[target] = true;
+                        stack.push((target, 0));
                     }
                 }
                 None => {
-                    state[b] = 2;
                     postorder.push(b);
                     stack.pop();
                 }
             }
         }
         assert_eq!(postorder.len(), n, "every block reachable from the entry");
-        Region { blocks, succs, preds, postorder, retreating }
+        Region { blocks, succs, preds, postorder }
     }
 
     pub fn succs(&self, b: usize) -> &[usize] {
@@ -136,8 +128,9 @@ impl Region {
         })
     }
 
-    pub fn is_retreating(&self, from: usize, to: usize) -> bool {
-        self.retreating.contains(&(from, to))
+    /// Whether the edge from `from` to `to` goes into a block made later. Any other is a back edge.
+    fn forward(&self, from: usize, to: usize) -> bool {
+        self.blocks[to].id > self.blocks[from].id
     }
 }
 
@@ -146,13 +139,13 @@ impl Region {
 pub enum Policy {
     /// Every block its own trace, allocated in postorder.
     SingleBlock,
-    /// Start at the entry, then at the most frequent block whose predecessors
-    /// are all in traces, and append the most frequent successor while it
-    /// isn't in a trace or across a retreating edge. See Note [Most frequent
-    /// edge].
+    /// Start at a block whose predecessors are all in traces (at first the
+    /// entry; the most frequent otherwise), and append the most frequent
+    /// successor while it isn't in a trace or across a back edge. See Note
+    /// [Most frequent edge].
     Unidirectional,
     /// Start at the most frequent block not in a trace, prepend its most
-    /// frequent predecessor (not across a retreating edge) while it isn't in a
+    /// frequent predecessor (not across a back edge) while it isn't in a
     /// trace, then append as `Unidirectional`.
     Bidirectional,
 }
@@ -182,8 +175,8 @@ impl Policy {
 // drop the loop's edge, whose target is placed already, and carry the trace on
 // into the exit however cold, planning the loop end's window for the exit.
 // So every neighbour is compared, and the trace ends when the most frequent
-// one can't extend it: already in a trace, across a retreating edge, or a
-// loop's header. A header starts its own trace, so that what its loop keeps in
+// one can't extend it: already in a trace, across a back edge, or a loop's
+// header. A header starts its own trace, so that what its loop keeps in
 // the window is planned from the loop, not from the code entering it. An
 // edge's frequency is how often it ran recently (Note [Edge counts]). Among
 // equally frequent neighbours, one that can extend the trace comes first, then
@@ -304,7 +297,7 @@ impl Region {
                 while let Some(p) = self.preds[head]
                     .iter()
                     .copied()
-                    .filter(|&p| !self.is_retreating(p, head))
+                    .filter(|&p| self.forward(p, head))
                     .min_by_key(|&p| (std::cmp::Reverse(self.edge(p, head)), !prepends(&placed, head, p), self.blocks[p].id))
                     .filter(|&p| prepends(&placed, head, p))
                 {
@@ -315,7 +308,7 @@ impl Region {
             }
             let mut last = start;
             let extends = |placed: &[bool], last: usize, s: usize| {
-                !placed[s] && !header[s] && !self.is_retreating(last, s) && self.blocks[last].ran && self.blocks[s].ran
+                !placed[s] && !header[s] && self.forward(last, s) && self.blocks[last].ran && self.blocks[s].ran
             };
             while let Some(s) = self.succs[last]
                 .iter()
@@ -474,7 +467,7 @@ mod tests {
             }
             for pair in trace.windows(2) {
                 assert!(region.succs(pair[0]).contains(&pair[1]), "{policy:?}: {pair:?} isn't an edge: {traces:?}");
-                assert!(!region.is_retreating(pair[0], pair[1]), "{policy:?}: {pair:?} retreats: {traces:?}");
+                assert!(region.forward(pair[0], pair[1]), "{policy:?}: {pair:?} goes back: {traces:?}");
             }
         }
         assert!(trace_of.iter().all(|&t| t != usize::MAX), "{policy:?}: a block in no trace: {traces:?}");
@@ -497,7 +490,7 @@ mod tests {
                         let (a, b) = (pair[0], pair[1]);
                         let hottest_succ = region.succs(a).iter().all(|&s| edge(a, b) >= edge(a, s));
                         let hottest_pred =
-                            region.preds[b].iter().all(|&p| region.is_retreating(p, b) || edge(a, b) >= edge(p, b));
+                            region.preds[b].iter().all(|&p| !region.forward(p, b) || edge(a, b) >= edge(p, b));
                         assert!(
                             hottest_succ || (policy == Policy::Bidirectional && hottest_pred),
                             "{policy:?}: {pair:?} doesn't follow the most frequent edge: {traces:?}"
@@ -507,7 +500,7 @@ mod tests {
                     // ended is colder than one that couldn't.
                     let last = *trace.last().unwrap();
                     let (open, closed): (Vec<usize>, Vec<usize>) =
-                        region.succs(last).iter().partition(|&&s| !region.is_retreating(last, s) && !header(s) && trace_of[s] > t && ran(last) && ran(s));
+                        region.succs(last).iter().partition(|&&s| region.forward(last, s) && !header(s) && trace_of[s] > t && ran(last) && ran(s));
                     for s in open {
                         assert!(
                             closed.iter().any(|&c| edge(last, c) > edge(last, s)),
@@ -516,7 +509,7 @@ mod tests {
                     }
                     if policy == Policy::Bidirectional {
                         let head = trace[0];
-                        let preds = region.preds[head].iter().copied().filter(|&p| !region.is_retreating(p, head));
+                        let preds = region.preds[head].iter().copied().filter(|&p| region.forward(p, head));
                         let (open, closed): (Vec<usize>, Vec<usize>) = preds.partition(|&p| !header(head) && trace_of[p] > t && ran(p) && ran(head));
                         for p in open {
                             assert!(
@@ -577,7 +570,6 @@ mod tests {
         let traces = check(&r, Policy::Unidirectional);
         // The header starts the loop's trace.
         assert_eq!(traces[..2], [vec![0], vec![1, 2, 3]]);
-        assert!(r.is_retreating(3, 1));
         for policy in POLICIES {
             check(&r, policy);
         }
@@ -626,7 +618,6 @@ mod tests {
         for policy in POLICIES {
             check(&r, policy);
         }
-        assert!(r.is_retreating(1, 1));
     }
 
     fn slots(of: &[usize]) -> Slots {
@@ -722,7 +713,6 @@ mod tests {
         // 0 -> 1 -> 2, and 2 back to 1, which reads slot 3, only cold.
         let block = |id: usize, events: &[Event], weights: &[(usize, u64)]| Block { events: events.to_vec(), weight: 1, weights: weights.iter().copied().collect(), id, ran: true };
         let r = Region::new(vec![block(0, &[E(1)], &[(1, 10)]), block(1, &[R(3), E(2)], &[(2, 10)]), block(2, &[E(1)], &[(1, 0)])]);
-        assert!(r.is_retreating(2, 1));
         assert_eq!(r.loop_headers().count(), 0);
     }
 
