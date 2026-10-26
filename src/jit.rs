@@ -12,8 +12,8 @@ use crate::stack::ValueStack;
 use crate::specialize::{Block, CallEntry, CType, Context, Residual, Specializer, SubPc};
 use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, StencilError, Window, EXITS, WINDOW};
 use crate::window_alloc::{Framed, RENAME, RENAME_STORE};
-use crate::window_alloc::{plan_trace, Cache, Emit, Equal, Packed, Placement, Step, WindowAlloc, ALLOCATED, SCRATCH};
-use crate::trace::{Block as TraceBlock, Event, FutureUse, Policy, Region, Slots};
+use crate::window_alloc::{Cache, Emit, Equal, Packed, Placement, WindowAlloc, SCRATCH};
+use crate::trace::{Block as TraceBlock, Event, Policy, Region, Slots};
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
 use smallvec::SmallVec;
@@ -72,9 +72,6 @@ const EDGE_DECAY: u32 = 1 << 16;
 pub const HOT_EDGE: u16 = 128;
 /// How many times an entry right after JIT code exits counts. See Note [Edge counts].
 pub const EXIT_COUNT: u16 = 4;
-/// The most times a trace going on into one of its own blocks is planned, each from the entry
-/// window the last planned there.
-const PLANS: usize = 4;
 
 /// How often the interpreter went from one block to another, recently. See Note [Edge counts].
 pub struct Edges {
@@ -1920,8 +1917,8 @@ impl JitContext {
 
 impl<'src, 'intern> Specializer<'src, 'intern> {
     /// The region entered at `id`, whose code is `depth` inlined calls deep, its frame `offset`
-    /// slots past the window's (`offset_past`): its traces are built and planned, traced (`just
-    /// trace-sql`), and it is left to the interpreter. Whether it was compiled.
+    /// slots past the window's (`offset_past`): its traces are built and traced (`just trace-sql`),
+    /// and it is left to the interpreter. Whether it was compiled.
     pub fn jit_compile(&mut self, id: BlockId, _owner: &mut Owner, _depth: usize, offset: usize, selects: bool) -> bool {
         #[cfg(feature = "tracing")]
         crate::tracing::begin("jit", "compile", &[("block_id", id.0.into())]);
@@ -1929,7 +1926,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         self.jctx.region_set = selects.then(|| self.select_region(id));
         window_dump!(self.jctx, "== region entered at block {}", id.0);
         if let Some(policy) = self.jctx.trace_policy {
-            self.plan_region(id, policy, offset);
+            self.trace_region(id, policy, offset);
         }
         self.jctx.region_set = None;
         #[cfg(feature = "tracing")]
@@ -2514,11 +2511,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         stub
     }
 
-    /// The plans of the region compiled from `entry`: the blocks reachable from it not compiled yet,
-    /// partitioned into traces by `policy`, each trace planned in turn, traced with their edges'
-    /// weights, the loops' headers and the plans. See Notes [Trace register allocation] and [Window
-    /// planning].
-    fn plan_region(&mut self, entry: BlockId, policy: Policy, offset: usize) -> Plans {
+    /// The traces of the region compiled from `entry`: the blocks reachable from it not compiled
+    /// yet, partitioned into traces by `policy`, traced with their edges' weights and the loops'
+    /// headers. See Note [Trace register allocation].
+    fn trace_region(&mut self, entry: BlockId, policy: Policy, offset: usize) {
         let mut ids = vec![entry];
         // Each block's frame offset (`offset_past`), the entry's `offset`.
         let mut offsets = vec![offset];
@@ -2664,66 +2660,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         self.jctx.region_headers = region.loop_headers().map(|header| ids[header]).collect();
         let traces = region.traces(policy);
         window_dump!(self.jctx, "traces {}", traces.iter().map(|trace| trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | "));
-        let mut header = vec![false; ids.len()];
-        region.loop_headers().for_each(|b| header[b] = true);
-        let future = region.future_uses(&traces);
-        let next = region.continuations(&traces);
-        let mut plans = Plans::default();
-        for t in region.visiting_order(&traces) {
-            let trace = &traces[t];
-            let (steps, starts, step_of) = self.trace_steps(trace, &ids, &offsets, &windows, &skips, &future, &header);
-            // What the block the trace goes on into wants: its entry window, or where its future
-            // use is hinted to.
-            let wanted = |plans: &Plans| -> [Option<(usize, bool)>; WINDOW] {
-                let Some(n) = next[*trace.last().expect("a trace has a block")] else { return [None; WINDOW] };
-                match plans.get(&ids[n]) {
-                    Some(plan) => {
-                        let entry = plan.entry.unpack();
-                        std::array::from_fn(|reg| entry[reg].map(|slot| (slot, plan.unboxed.contains(reg))))
-                    }
-                    None => {
-                        let mut end = [None; WINDOW];
-                        for (slot, hint) in &future[n].hints {
-                            if let Some(reg) = hint.register.get().filter(|&reg| end[reg].is_none()) {
-                                end[reg] = Some((*slot, false));
-                            }
-                        }
-                        end
-                    }
-                }
-            };
-            // The hints planning the trace may set, which another plan of it starts over from.
-            let unhinted: Vec<Rc<crate::trace::Hint>> =
-                trace.iter().flat_map(|&b| future[b].hints.iter()).filter(|(_, hint)| hint.register.get().is_none()).map(|(_, hint)| hint.clone()).collect();
-            let mut end = wanted(&plans);
-            let mut plan = plan_trace(&steps, &end, ALLOCATED);
-            // A trace going on into one of its own blocks is planned again, to go on into the
-            // entry window it planned there, until that is the window it went on into.
-            let back = next[*trace.last().expect("a trace has a block")].and_then(|n| trace.iter().position(|&b| b == n));
-            for _ in 1..PLANS {
-                let Some(pos) = back else { break };
-                let (entry, unboxed) = (plan.windows[starts[pos]], &plan.unboxed[starts[pos]]);
-                let entered = std::array::from_fn(|reg| entry[reg].map(|slot| (slot, unboxed.contains(reg))));
-                if entered == end {
-                    break;
-                }
-                unhinted.iter().for_each(|hint| hint.register.set(None));
-                end = entered;
-                plan = plan_trace(&steps, &end, ALLOCATED);
-            }
-            for (pos, &b) in trace.iter().enumerate() {
-                let start = starts[pos];
-                let Step::Start { equal, .. } = &steps[start] else { unreachable!("a block's first step is its start") };
-                let placed = step_of[pos].iter().map(|step| step.map(|step| (plan.skips[step] as u8, Packed::pack(&plan.windows[step])))).collect();
-                plans.insert(ids[b], BlockPlan { entry: Packed::pack(&plan.windows[start]), unboxed: plan.unboxed[start].clone(), dirty: plan.dirty[start], equal: equal.clone(), placed });
-            }
-        }
-        // The region's blocks, which of them head loops, its traces, their future uses and their
-        // plans, for `just trace-sql`.
+        // The region's blocks, which of them head loops, its traces and their future uses, for `just
+        // trace-sql`.
         #[cfg(feature = "tracing")]
         {
+            let headers: Vec<usize> = region.loop_headers().collect();
+            let future = region.future_uses(&traces);
+            let next = region.continuations(&traces);
             let listed = |slots: &Slots| slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(" ");
-            let window = |placement: &Placement| placement.iter().enumerate().filter_map(|(reg, slot)| Some(format!("{reg}:{}", (*slot)?))).collect::<Vec<_>>().join(" ");
             // Each hint by the order it is first seen in.
             let mut hint_ids: HashMap<*const crate::trace::Hint, usize, FxBuildHasher> = HashMap::default();
             for (b, &block) in ids.iter().enumerate() {
@@ -2732,8 +2676,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 let hints = future[b].hints.iter().map(|(slot, hint)| {
                     let fresh = hint_ids.len();
                     let written = if hint.written.get() { "w" } else { "" };
-                    let register = hint.register.get().map_or_else(String::new, |reg| format!("@{reg}"));
-                    format!("{slot}:{}{written}{register}", hint_ids.entry(Rc::as_ptr(hint)).or_insert(fresh))
+                    format!("{slot}:{}{written}", hint_ids.entry(Rc::as_ptr(hint)).or_insert(fresh))
                 }).collect::<Vec<_>>().join(" ");
                 let events = region.blocks[b].events.iter().map(|event| match event {
                     Event::Read(slot) => format!("r{slot}"),
@@ -2749,31 +2692,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ("pc", self.blocks[block.0].pc.into()),
                     ("weight", region.blocks[b].weight.into()),
                     ("edges", edges.as_str().into()),
-                    ("header", u64::from(header[b]).into()),
+                    ("header", u64::from(headers.contains(&b)).into()),
                     ("future", uses.as_str().into()),
                     ("hints", hints.as_str().into()),
                     ("next", next[b].map_or_else(String::new, |n| ids[n].0.to_string()).as_str().into()),
                     ("events", events.as_str().into()),
                 ]);
-                let plan = &plans[&block];
-                let unboxed = plan.unboxed.iter().map(|reg| reg.to_string()).collect::<Vec<_>>().join(" ");
-                crate::tracing::instant("jit", "plan_block", &[
-                    ("region", entry.0.into()),
-                    ("block", block.0.into()),
-                    ("entry", window(&plan.entry.unpack()).as_str().into()),
-                    ("unboxed", unboxed.as_str().into()),
-                    ("dirty", listed(&plan.dirty).as_str().into()),
-                ]);
-                for (off, placed) in plan.placed.iter().enumerate() {
-                    let Some((skip, want)) = placed else { continue };
-                    crate::tracing::instant("jit", "plan_op", &[
-                        ("region", entry.0.into()),
-                        ("block", block.0.into()),
-                        ("offset", off.into()),
-                        ("skip", (*skip as usize).into()),
-                        ("want", window(&want.unpack()).as_str().into()),
-                    ]);
-                }
             }
             let mut visit = vec![0; traces.len()];
             for (rank, t) in region.visiting_order(&traces).enumerate() {
@@ -2791,88 +2715,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ]);
             }
         }
-        plans
-    }
-
-    /// The steps of `trace`'s blocks, with the step each block starts at and, per block and
-    /// residual, the step of a window op. Each block goes on into the next through its last jump
-    /// to it. See Note [Window planning].
-    fn trace_steps<'a>(
-        &'a self,
-        trace: &[usize],
-        ids: &[BlockId],
-        offsets: &[usize],
-        windows: &'a [Vec<Option<Rc<dyn Window>>>],
-        skips: &[Vec<SmallVec<[usize; WINDOW]>>],
-        future: &[FutureUse],
-        header: &[bool],
-    ) -> (Vec<Step<'a>>, Vec<usize>, Vec<Vec<Option<usize>>>) {
-        let mut steps = Vec::new();
-        let mut starts = Vec::new();
-        let mut step_of = Vec::new();
-        for (pos, &b) in trace.iter().enumerate() {
-            let block = &self.blocks[ids[b].0];
-            let ran = &block.instructions[..runs_to(&block.instructions)];
-            let next = trace.get(pos + 1).map(|&n| ids[n]);
-            let flow = next.and_then(|next| ran.iter().rposition(|res| jump_targets(res).contains(&next)));
-            starts.push(steps.len());
-            steps.push(Step::Start { equal: self.equal_slots(ids[b], offsets[b]), future: future[b].clone(), header: header[b] });
-            let mut of = vec![None; block.instructions.len()];
-            let mut offset = offsets[b];
-            let mut dies = None;
-            for (off, res) in ran.iter().enumerate() {
-                if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
-                    steps.push(Step::Kill(slots_from(end, offset)));
-                }
-                dies = results_end(&block.instructions, off).or(dies);
-                let at = offset;
-                offset = offset_past(res, offset);
-                match res {
-                    Residual::ExecWindow(_) | Residual::GuardDynamic(_) if !skips[b][off].is_empty() => {
-                        let w = windows[b][off].as_ref().expect("a window op");
-                        of[off] = Some(steps.len());
-                        steps.push(Step::Op(Framed::new(&**w, at), skips[b][off].clone()));
-                        // See Note [Window memory].
-                        if let Some(cells) = w.cells().filter(|cells| cells.access == Access::Write) {
-                            steps.push(Step::Kill(cell_homes(&cells, at)));
-                        }
-                    }
-                    Residual::Emit(e) => {
-                        of[off] = Some(steps.len());
-                        steps.push(Step::Op(Framed::emitted(&**e, at), SmallVec::new()));
-                    }
-                    res if inline_guard(res) => steps.push(Step::Read(guarded_slot(res) + at)),
-                    Residual::Inline { .. } if !skips[b][off].is_empty() => {
-                        of[off] = Some(steps.len());
-                        steps.push(Step::Op(Framed::new(&**windows[b][off].as_ref().expect("a window op"), at), skips[b][off].clone()));
-                        steps.push(Step::Kill(inline_kills(res, at)));
-                    }
-                    res if keeps_frame(res) => {}
-                    // The base moved, the window kept. See Note [Inlined frames].
-                    Residual::Enter(_) | Residual::Leave(_) => {}
-                    // Reads its field through the witness, no slot.
-                    Residual::GuardWitness { .. } => {}
-                    // Every other edge leaves the trace, the window transferred at its jump.
-                    Residual::Jump(_) | Residual::PatchableJump(_) | Residual::Select(_) | Residual::Branch { .. } => {
-                        if Some(off) == flow {
-                            steps.push(Step::Continue);
-                        }
-                    }
-                    // A thunk stores the window on its own path.
-                    Residual::Thunk(_) | Residual::Tripped(_) => {}
-                    _ => steps.push(Step::Flush),
-                }
-            }
-            step_of.push(of);
-        }
-        (steps, starts, step_of)
-    }
-
-    /// The class of each window slot's value in block `id`'s context, whose frame is at `offset`.
-    /// A block that isn't a version has none. See Note [Window allocation].
-    fn equal_slots(&self, id: BlockId, offset: usize) -> Equal {
-        let Some(ctx) = &self.blocks[id.0].context else { return Equal::default() };
-        (0..offset + ctx.types.len()).map(|slot| slot.checked_sub(offset).and_then(|slot| ctx.values.slot_class(slot as u16))).collect()
     }
 
     /// JIT compile one block, returning the JIT code offset and optionally the next block to

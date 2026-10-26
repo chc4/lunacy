@@ -71,9 +71,8 @@ The specializer's are also views, one column per argument:
       region as `target:weight`, whether it heads a loop of the region, its
       future use from it on (the slots its hot path reads before writing),
       each of those as `slot:hint`, the region's future uses of one value
-      sharing a hint, then `w` if the value comes in written and `@reg` for
-      the register it is hinted to, the block its hot path goes on into
-      (empty if it leaves the region), and
+      sharing a hint, and `w` after it if the value comes in written, the
+      block its hot path goes on into (empty if it leaves the region), and
       the reads, writes, flushes, thunks, edges and exits the region sees in
       it.
   jit_trace(region, trace, blocks, future, visit)
@@ -83,13 +82,6 @@ The specializer's are also views, one column per argument:
   jit_flush(region, block, offset, residual)
       each residual of a traced region's block that flushes the window, at
       `offset` among the block's residuals.
-  jit_plan_block(region, block, entry, unboxed, dirty)
-      each planned block's entry window, as `reg:slot`, the registers of it
-      holding theirs unboxed, and the slots it has dirty.
-  jit_plan_op(region, block, offset, skip, want)
-      each planned window op, at `offset` among its block's residuals: its
-      `SKIP` (an emitted op's output register), and the window it wants
-      before it, as `reg:slot`.
   contractible(ts, line, pc, duplicates, origins, context, theirs)
       each version about to be compiled at `pc` for `context` while versions
       (`duplicates`) differ from it only in facts no code relied on, or in a
@@ -169,8 +161,6 @@ VIEWS = {
     'jit_region_block': ['region', 'block', 'pc', 'weight', 'edges', 'header', 'future', 'hints', 'next', 'events'],
     'jit_trace': ['region', 'trace', 'blocks', 'future', 'visit'],
     'jit_flush': ['region', 'block', 'offset', 'residual'],
-    'jit_plan_block': ['region', 'block', 'entry', 'unboxed', 'dirty'],
-    'jit_plan_op': ['region', 'block', 'offset', 'skip', 'want'],
     'contractible': ['line', 'pc', 'duplicates', 'origins', 'context', 'theirs'],
     'contract': ['line', 'origins', 'how', 'offsets', 'forgotten'],
     'contract_deferred': ['line', 'origins', 'at'],
@@ -199,7 +189,6 @@ VIEWS = {
 }
 EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 'block_summary': ('spec', 'block_summary'),
           'jit_region_block': ('jit', 'region_block'), 'jit_trace': ('jit', 'trace'), 'jit_flush': ('jit', 'flush'),
-          'jit_plan_block': ('jit', 'plan_block'), 'jit_plan_op': ('jit', 'plan_op'),
           'contractible': ('spec', 'contractible'), 'contract': ('spec', 'contract'),
           'contract_deferred': ('spec', 'contract_deferred'), 'contract_refused': ('spec', 'contract_refused'),
           'unreachable': ('spec', 'unreachable'), 'encoding': ('spec', 'encoding'),
