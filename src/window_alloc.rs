@@ -22,10 +22,9 @@ use crate::window::{Access, Window, WINDOW};
 // passes over a compiled region, trace by trace (see Note [Trace register
 // allocation]):
 //
-// * Planning placements, one trace at a time ([`plan_trace`], Note [Trace
-//   allocation]). A `Placement` says which slot's current value the code
-//   wants in each register before a window op, and at a block's start (its
-//   entry window); each op gets its `SKIP`.
+// * Planning placements, one trace at a time. A `Placement` says which slot's
+//   current value the code wants in each register before a window op, and at a
+//   block's start (its entry window); each op gets its `SKIP`.
 //
 // * Generating code, doing exactly what planning decided.
 //   Before each window op, the window is reconciled with the placement planned
@@ -45,15 +44,12 @@ use crate::window::{Access, Window, WINDOW};
 // run ([`WindowAlloc::stores`]).
 //
 // Jumps carry the window across block edges. Each block is entered with a
-// window planned for it (see Note [Trace allocation]), and any jump to it
-// transfers the window to that one ([`WindowAlloc::transfer`]): dirty values
-// the target doesn't carry dirty and that are live into it are stored, then
-// its registers are filled as one parallel move. A block's entry window has
-// dirty the slots planned dirty and those the first compiled jump to it brings
-// dirty. A loop header's has dirty exactly the slots the loop writes, as its
-// back edge brings them. So the back edge doesn't store them every iteration,
-// and the jump into the loop stores the rest once, rather than the body
-// whenever it drops them.
+// window planned for it, and any jump to it transfers the window to that one
+// ([`WindowAlloc::transfer`]): dirty values the target doesn't carry dirty and
+// that are live into it are stored, then its registers are filled as one
+// parallel move. A block's entry window has dirty the slots planned dirty, and
+// those the first jump to it that is compiled brings dirty unless its plan
+// says the edge into it enters a loop (`BlockPlan::rises`).
 // The entry stub, for a block entered from the interpreter, loads its window
 // from the stack.
 
@@ -695,72 +691,10 @@ impl WindowAlloc {
     }
 }
 
-// Note [Trace allocation]
-// ~~~~~~~~~~~~~~~~~~~~~~~
-// A trace is planned by one forward pass over its steps, running a
-// `WindowAlloc` exactly as code generation will, so the window the plan
-// expects at each step is the one the code has. What it minimizes is the
-// loads and stores on the trace; moves between registers are close to free
-// (docs/trace-register-allocation.md).
-//
-// A value is worth its register until its next beneficial event: a read,
-// which keeping it saves a load, or, while it is dirty, an overwrite, which
-// keeping it saves a store. A flush ends every value's worth. An edge leaving
-// the trace reads what its target does first (the thesis's pseudo-uses): the
-// trace's own continuation, and a jump back to a block of the trace, read
-// their target's entry window as the trace's ops read their operands. A value
-// with no such event is still worth a register, after every value that has
-// one, while it is live along a side exit into a block that has run: the
-// exit's own trace starts from the window it leaves. At each window op the
-// window keeps the op's operands in its run and as many other values as fit
-// outside the run, those with the nearest next events first (Belady); the op
-// runs at the `SKIP` needing the fewest moves. A value not kept stays where
-// it is, unnamed, until something needs its register.
-//
-// Outside a trivial trace (below), a block's entry window names only slots
-// live into the block, by the region's liveness, as the thesis's
-// pseudo-definition at its top. Every edge into the block delivers its entry
-// window, so a value the block never uses would be loaded for nothing. A dirty
-// value left out is dead, and no edge into the block stores it.
-//
-// One window is planned along the whole trace. A block continuing the trace
-// is entered with the window of the jump into it as it is, so that jump needs
-// no code. Its entry window also leaves out clean values of no further worth
-// and a value's copies in other registers. A slot naming a value with another
-// slot takes a register of its own unless the block's context knows the two
-// equal. The code after that jump in the block before is another path, which
-// plans from the same window and doesn't reach the block.
-// The trace's head starts from a hint, as the thesis's inter-trace hints: the
-// window an edge from a trace planned earlier leaves into it, or the window of
-// a thunk linked into the region's entry. Its entry window is the hint less
-// the values of no further worth.
-//
-// A trace none of whose steps touches the window, a block of only a thunk or
-// only jumps, is the thesis's trivial trace: its blocks are entered with the
-// hint as it is, dirty slots and all, and its exits leave it. So a thunk keeps
-// the window of the edge into it, for the code compiled once it is forced to
-// start from. (The thesis forwards only the values live into the block; what a
-// forced thunk's code reads isn't known, so the whole window is forwarded.)
-//
-// Loads and stores belong where they run least (the thesis's spill and split
-// positions, in the least frequent block), and every edge into a block pays
-// for its entry window. So where the edge into a block enters more frequent
-// code, the block's entry window holds only values live into it that the
-// code it enters reads: those the trace brings, and those with events that
-// pay, loaded on that edge rather than in the code it enters. It has dirty
-// only the slots that code writes, which its own edges into the block bring
-// dirty: any other value dirty on the way in is stored on that edge once,
-// rather than by the more frequent code whenever it drops it.
-
 /// The `SKIP` a plan places a `Move` renamed at (see `WindowAlloc::rename`): its source's value
 /// stored first, or not.
 pub const RENAME_STORE: usize = 255;
 pub const RENAME: usize = 254;
-
-/// Whether `op` is a `Move`, `R(to) := R(from)`, which the window can do as a rename.
-fn is_move(op: Op) -> bool {
-    matches!(op, Op::Window(_)) && op.name() == "Move" && op.accesses() == [Access::Read, Access::Write]
-}
 
 /// An op on the window: a window op, which runs at a run of it, or an emitted op, whose operands'
 /// registers the allocator picks. See Note [Emitted ops].
@@ -798,15 +732,6 @@ impl<'a> Op<'a> {
             Op::Emitted(e) => e.doubles(),
         }
     }
-
-    /// Whether it may leave the trace to code reading any slot from the stack: an op that selects,
-    /// takes its exit 1, or has a cold path.
-    fn blind(self) -> bool {
-        match self {
-            Op::Window(w) => w.selects() || w.exit1().is_some() || (0..WINDOW).any(|skip| w.cold(skip).is_some()),
-            Op::Emitted(e) => e.selects(),
-        }
-    }
 }
 
 /// An op as the window sees it: its operands' slots counted from the base of the frame of the
@@ -837,7 +762,7 @@ impl<'a> Framed<'a> {
         (skip..skip + self.slots.len()).collect()
     }
 
-    /// An emitted op's operands' registers, as `place_free` placed them in `want`, its output in
+    /// An emitted op's operands' registers, as a plan placed them in `want`, its output in
     /// `out`.
     pub fn placed(&self, want: &Placement, out: usize) -> SmallVec<[usize; WINDOW]> {
         self.slots.iter().zip(self.op.accesses())
@@ -849,7 +774,7 @@ impl<'a> Framed<'a> {
     }
 }
 
-/// A step of a trace's blocks as [`plan_trace`] sees their residuals.
+/// A step of a trace's blocks, as planning sees their residuals.
 pub enum Step<'a> {
     /// A block's start, with its `Rise` if the edge into it enters more frequent code, the classes
     /// of its slots' values, and the slots live into it. A block after the trace's head continues
@@ -884,13 +809,13 @@ pub enum Step<'a> {
 }
 
 /// An edge into more frequent code than it leaves: the slots the more frequent code reads, and
-/// those it writes. See Note [Trace allocation].
+/// those it writes.
 pub struct Rise {
     pub reads: Slots,
     pub writes: Slots,
 }
 
-/// A planned trace. See Note [Trace allocation].
+/// A planned trace.
 pub struct TracePlan {
     /// Per step: at a block's start its entry window, before an op the window
     /// the op wants.
@@ -904,488 +829,6 @@ pub struct TracePlan {
     pub exits: Vec<Option<Cache>>,
     /// Whether it is a trivial trace, its blocks entered with the hint as it is.
     pub trivial: bool,
-}
-
-/// What lies ahead of each step of a trace, for the worth of keeping a value.
-/// See Note [Trace allocation].
-struct Ahead {
-    /// Per slot, the steps reading (`true`) or writing it, in order.
-    events: Vec<Vec<(usize, bool)>>,
-    /// Per slot, the steps reading it in a form, unboxed or not, in order.
-    forms: Vec<Vec<(usize, bool)>>,
-    /// Per slot, the side exits it is live along, in order.
-    leaves: Vec<Vec<usize>>,
-    flushes: Vec<usize>,
-    /// Each jump back into the trace, `(back, start)`.
-    backs: Vec<(usize, usize)>,
-    /// The steps that may leave the trace to code reading any slot from the stack: an exit, a
-    /// thunk, an op that can exit.
-    blind: Vec<usize>,
-}
-
-impl Ahead {
-    fn new(steps: &[Step]) -> Ahead {
-        let mut ahead = Ahead { events: vec![Vec::new(); 256], forms: vec![Vec::new(); 256], leaves: vec![Vec::new(); 256], flushes: Vec::new(), backs: Vec::new(), blind: Vec::new() };
-        for (step, s) in steps.iter().enumerate() {
-            match s {
-                Step::Op(op, _) => {
-                    if op.op.blind() {
-                        ahead.blind.push(step);
-                    }
-                    // Its reads before its writes, whatever order its operands are declared in.
-                    let operands = op.slots().iter().zip(op.op.accesses()).enumerate();
-                    for (i, (&slot, _)) in operands.clone().filter(|(_, (_, access))| access.reads()) {
-                        ahead.events[slot].push((step, true));
-                        ahead.forms[slot].push((step, op.op.doubles().contains(i)));
-                    }
-                    for (_, (&slot, _)) in operands.filter(|(_, (_, access))| access.writes()) {
-                        ahead.events[slot].push((step, false));
-                    }
-                }
-                Step::Read(slot) => ahead.events[*slot].push((step, true)),
-                Step::Exit { hot: true, reads } => {
-                    reads.iter().for_each(|slot| ahead.events[slot].push((step, true)));
-                    ahead.blind.push(step);
-                }
-                Step::Exit { hot: false, reads } => {
-                    reads.iter().for_each(|slot| ahead.leaves[slot].push(step));
-                    ahead.blind.push(step);
-                }
-                Step::Leave => ahead.blind.push(step),
-                Step::Flush => ahead.flushes.push(step),
-                Step::Store(slots) => slots.iter().for_each(|slot| ahead.events[slot].push((step, true))),
-                Step::Kill(slots) => slots.iter().for_each(|slot| ahead.events[slot].push((step, false))),
-                Step::Back(start) => ahead.backs.push((step, *start)),
-                Step::Start { .. } | Step::Continue => {}
-            }
-        }
-        ahead
-    }
-
-    /// The block starting at step `start` is entered with `window`, `unboxed`
-    /// its registers holding theirs unboxed: each jump back to it reads that.
-    fn entered(&mut self, start: usize, window: &Placement, unboxed: &BitSet) {
-        for &(back, _) in self.backs.iter().filter(|&&(_, s)| s == start) {
-            for (reg, &slot) in window.iter().enumerate() {
-                let Some(slot) = slot else { continue };
-                let events = &mut self.events[slot];
-                events.insert(events.partition_point(|e| e.0 < back), (back, true));
-                let forms = &mut self.forms[slot];
-                forms.insert(forms.partition_point(|f| f.0 < back), (back, unboxed.contains(reg)));
-            }
-        }
-    }
-
-    /// The form `slot`'s next read after step `at` takes its current value in,
-    /// unboxed or not, if one does before the slot is written or flushed. See
-    /// Note [Unboxed doubles].
-    fn next_form(&self, slot: usize, at: usize) -> Option<bool> {
-        let forms = &self.forms[slot];
-        let &(step, unboxed) = forms.get(forms.partition_point(|f| f.0 <= at))?;
-        let events = &self.events[slot];
-        let written = events[events.partition_point(|e| e.0 <= at)..].iter().find(|e| !e.1).map(|e| e.0);
-        let flush = self.flushes.get(self.flushes.partition_point(|&f| f <= at)).copied();
-        (written.is_none_or(|w| w >= step) && flush.is_none_or(|f| f > step)).then_some(unboxed)
-    }
-
-    /// The worth of keeping `slot` in a register after step `at`, `dirty` or
-    /// not, if it has any, least first: how far off its next event that pays
-    /// is, or failing one (`true`), the next side exit it is live along.
-    fn worth(&self, slot: usize, at: usize, dirty: bool) -> Option<(bool, usize)> {
-        if let Some(far) = self.pays(slot, at, dirty) {
-            return Some((false, far));
-        }
-        // Live until its slot is next written, or a flush.
-        let written = self.events[slot].get(self.events[slot].partition_point(|e| e.0 <= at)).map(|e| e.0);
-        let flushed = self.flushes.get(self.flushes.partition_point(|&f| f <= at)).copied();
-        let until = written.into_iter().chain(flushed).min().unwrap_or(usize::MAX);
-        let leaves = &self.leaves[slot];
-        let leave = leaves.get(leaves.partition_point(|&l| l <= at)).copied().filter(|&l| l < until)?;
-        Some((true, leave - at))
-    }
-
-    /// Whether `slot`'s value after step `at` is dead: overwritten before anything reads it, the
-    /// stack included, as code the trace leaves to may.
-    fn dead(&self, slot: usize, at: usize) -> bool {
-        let events = &self.events[slot];
-        let Some(&(step, read)) = events.get(events.partition_point(|e| e.0 <= at)) else { return false };
-        let after = |of: &[usize]| of.get(of.partition_point(|&s| s <= at)).is_none_or(|&s| s > step);
-        !read && after(&self.flushes) && after(&self.leaves[slot]) && after(&self.blind)
-            && !self.backs.iter().any(|&(back, _)| back > at && back < step)
-    }
-
-    /// How far after step `at` keeping `slot` in a register next pays off,
-    /// `dirty` or not, if it does: its next event, unless a flush comes first,
-    /// if that is a read, or an overwrite of a dirty value.
-    fn pays(&self, slot: usize, at: usize, dirty: bool) -> Option<usize> {
-        let events = &self.events[slot];
-        let &(step, read) = events.get(events.partition_point(|e| e.0 <= at))?;
-        let flush = self.flushes.get(self.flushes.partition_point(|&f| f <= at)).copied();
-        (flush.is_none_or(|flush| flush > step) && (read || dirty)).then_some(step - at)
-    }
-}
-
-/// Each value `cache` holds and its worth after step `at` (see `Ahead::worth`),
-/// as `slot:distance`, `slot:exit distance` for one live only along a side
-/// exit, or `slot:-` for none, for the trace (`alloc` events).
-#[cfg(feature = "tracing")]
-fn worths(ahead: &Ahead, cache: &Cache, at: usize) -> String {
-    cache
-        .slots()
-        .map(|(_, slot)| match ahead.worth(slot, at, cache.dirty.contains(&slot)) {
-            Some((false, far)) => format!("{slot}:{far}"),
-            Some((true, far)) => format!("{slot}:exit {far}"),
-            None => format!("{slot}:-"),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
-/// Plan a trace's window ops in a window of `width` registers, its head
-/// entered from `hint`; `trace` names it in the trace (`alloc` events, see
-/// `just trace-sql`). See Note [Trace allocation].
-pub fn plan_trace(steps: &[Step], width: usize, hint: &Cache, trace: u64) -> TracePlan {
-    let _ = trace;
-    assert!(width <= WINDOW);
-    let mut ahead = Ahead::new(steps);
-    let trivial = steps.iter().all(|s| matches!(s, Step::Start { .. } | Step::Continue | Step::Back(_) | Step::Exit { .. } | Step::Leave));
-    let mut plan = TracePlan {
-        windows: vec![[None; WINDOW]; steps.len()],
-        skips: vec![0; steps.len()],
-        unboxed: vec![BitSet::default(); steps.len()],
-        dirty: vec![Slots::default(); steps.len()],
-        exits: vec![None; steps.len()],
-        trivial,
-    };
-    let mut alloc = WindowAlloc { width, cache: hint.clone() };
-    // The window at the jump into the trace's next block.
-    let mut continued: Option<Cache> = None;
-    for (step, s) in steps.iter().enumerate() {
-        match s {
-            Step::Continue => continued = Some(alloc.cache().clone()),
-            Step::Start { rise, equal, live } => {
-                let head = step == 0;
-                let arrives = if head { hint.clone() } else { continued.take().expect("a block after a trace's head starts from the jump into it") };
-                let now = &arrives;
-                let worth = |slot: usize| ahead.worth(slot, step, now.dirty.contains(&slot));
-                let mut regs = [None; WINDOW];
-                let mut dirty = Slots::default();
-                // An entry window names one slot per register. Each value keeps its register under
-                // its first slot, and its other names take free registers. A name left without one
-                // is stored on the edge if dirty.
-                let put = |regs: &mut Placement, slot: usize, at: Option<usize>| match at.map_or_else(|| (0..width).find(|&reg| regs[reg].is_none()), |reg| regs[reg].is_none().then_some(reg)) {
-                    Some(reg) => {
-                        regs[reg] = Some(slot);
-                        true
-                    },
-                    None => false,
-                };
-                // A slot the context knows holds a placed slot's value is named in its register.
-                let implied = |regs: &Placement, slot: usize| regs.iter().flatten().any(|&placed| placed != slot && same(equal, placed, slot));
-                let place = |regs: &mut Placement, dirty: &mut Slots, names: &[(usize, usize)]| {
-                    let mut aliases: SmallVec<[usize; 16]> = SmallVec::new();
-                    for &(reg, slot) in names {
-                        if implied(regs, slot) {
-                            if now.dirty.contains(&slot) {
-                                dirty.insert(slot);
-                            }
-                        } else if !put(regs, slot, Some(reg)) {
-                            aliases.push(slot);
-                        } else if now.dirty.contains(&slot) {
-                            dirty.insert(slot);
-                        }
-                    }
-                    for slot in aliases {
-                        if (implied(regs, slot) || put(regs, slot, None)) && now.dirty.contains(&slot) {
-                            dirty.insert(slot);
-                        }
-                    }
-                };
-                match rise {
-                    _ if trivial => {
-                        let names: SmallVec<[(usize, usize); 16]> = now.slots().collect();
-                        place(&mut regs, &mut dirty, &names);
-                    }
-                    Some(Rise { reads, writes }) => {
-                        // The values worth most, those the trace brings in
-                        // place. One it doesn't bring is loaded only for an
-                        // event that pays, not to be live along a side exit.
-                        let brought = now.slots().map(|(_, slot)| slot).filter(|&slot| reads.contains(slot) && live.contains(slot));
-                        let fresh = reads.iter().filter(|&slot| live.contains(slot) && now.position(slot).is_none() && ahead.pays(slot, step, false).is_some());
-                        let mut values: SmallVec<[((bool, usize), usize); 16]> = brought.chain(fresh).filter_map(|slot| Some((worth(slot)?, slot))).collect();
-                        values.sort_unstable();
-                        let mut kept: SmallVec<[usize; 16]> = SmallVec::new();
-                        values.retain(|&mut (_, slot)| {
-                            let new = !kept.iter().any(|&other| same(equal, other, slot));
-                            kept.push(slot);
-                            new
-                        });
-                        values.truncate(width);
-                        let names: SmallVec<[(usize, usize); 16]> = values.iter().filter_map(|&(_, slot)| Some((now.position(slot)?, slot))).collect();
-                        // Only the slots the entered code writes are dirty on entry.
-                        place(&mut regs, &mut Slots::default(), &names);
-                        for &(_, slot) in &values {
-                            if now.position(slot).is_none() && !implied(&regs, slot) {
-                                put(&mut regs, slot, None);
-                            }
-                        }
-                        for slot in writes.iter().filter(|&slot| regs.contains(&Some(slot)) || implied(&regs, slot)).collect::<SmallVec<[usize; 16]>>() {
-                            dirty.insert(slot);
-                        }
-                    }
-                    None if head => {
-                        // The slots worth most get registers first.
-                        let mut worths: SmallVec<[((bool, usize), (usize, usize)); 16]> = now.slots().filter(|&(_, slot)| live.contains(slot)).filter_map(|name| Some((worth(name.1)?, name))).collect();
-                        worths.sort_unstable();
-                        let names: SmallVec<[(usize, usize); 16]> = worths.into_iter().map(|(_, name)| name).collect();
-                        place(&mut regs, &mut dirty, &names);
-                    }
-                    None => {
-                        // See Note [Trace allocation].
-                        let mut worths: SmallVec<[(Option<(bool, usize)>, (usize, usize)); 16]> = now.slots().map(|name| (worth(name.1), name)).filter(|&(worth, (_, slot))| live.contains(slot) && (worth.is_some() || now.dirty.contains(&slot))).collect();
-                        worths.sort_unstable_by_key(|&(worth, name)| (worth.is_none(), worth, name));
-                        let names: SmallVec<[(usize, usize); 16]> = worths.into_iter().map(|(_, name)| name).collect();
-                        place(&mut regs, &mut dirty, &names);
-                    }
-                }
-                // A trivial trace keeps the hint's forms. See Note [Unboxed doubles].
-                let continues = !head && rise.is_none();
-                let mut unboxed = BitSet::default();
-                for (reg, &slot) in regs.iter().enumerate() {
-                    let Some(slot) = slot else { continue };
-                    let has = if now.has(reg, slot) { now.unboxed.contains(reg) } else { now.source(slot, false).is_some_and(|src| src.unboxed) };
-                    let form = if trivial || continues { has } else { ahead.next_form(slot, step).unwrap_or(has) };
-                    unboxed.set(reg, form);
-                }
-                let entry = Cache::entry(regs, &unboxed, &Cache::default(), &dirty, equal);
-                #[cfg(feature = "tracing")]
-                crate::tracing::instant("alloc", "start", &[
-                    ("trace", trace.into()),
-                    ("step", step.into()),
-                    ("rise", usize::from(rise.is_some()).into()),
-                    ("arrives", format!("{now}").as_str().into()),
-                    ("worth", worths(&ahead, now, step).as_str().into()),
-                    ("entry", format!("{entry}").as_str().into()),
-                ]);
-                alloc = WindowAlloc { width, cache: entry };
-                ahead.entered(step, &regs, &unboxed);
-                plan.windows[step] = regs;
-                plan.unboxed[step] = unboxed;
-                plan.dirty[step] = dirty;
-            }
-            Step::Op(op, usable) if let Some(store) = renames(&alloc, op) => {
-                let emits = alloc.rename(op.slots()[0], op.slots()[1], store);
-                #[cfg(feature = "tracing")]
-                crate::tracing::instant("alloc", "op", &[
-                    ("trace", trace.into()),
-                    ("step", step.into()),
-                    ("name", "Move renamed".into()),
-                    ("emits", emits.iter().map(|emit| emit.to_string()).collect::<Vec<_>>().join("; ").as_str().into()),
-                    ("after", format!("{}", alloc.cache()).as_str().into()),
-                ]);
-                let _ = (emits, usable);
-                plan.windows[step] = alloc.cache().regs();
-                plan.skips[step] = if store { RENAME_STORE } else { RENAME };
-            }
-            Step::Op(op, usable) => {
-                // An emitted op's `skip` is its output's register. See Note [Emitted ops].
-                let (want, skip, regs) = match op.op {
-                    Op::Window(_) => {
-                        let (want, skip) = place(&alloc, &ahead, step, op, usable);
-                        (want, skip, op.run(skip))
-                    }
-                    Op::Emitted(_) => {
-                        let (want, out) = place_free(&alloc, &ahead, step, op);
-                        (want, out, op.placed(&want, out))
-                    }
-                };
-                #[cfg(feature = "tracing")]
-                let (before, worth) = (format!("{}", alloc.cache()), worths(&ahead, alloc.cache(), step));
-                let mut emits = alloc.reconcile(&want, op, &regs);
-                emits.extend(match op.op {
-                    Op::Window(_) => alloc.op(op, [skip]).expect("a placed op runs at its SKIP"),
-                    Op::Emitted(_) => alloc.emitted(op, &regs),
-                });
-                #[cfg(feature = "tracing")]
-                crate::tracing::instant("alloc", "op", &[
-                    ("trace", trace.into()),
-                    ("step", step.into()),
-                    ("name", op.op.name().into()),
-                    ("before", before.as_str().into()),
-                    ("worth", worth.as_str().into()),
-                    ("skip", skip.into()),
-                    ("emits", emits.iter().map(|emit| emit.to_string()).collect::<Vec<_>>().join("; ").as_str().into()),
-                    ("after", format!("{}", alloc.cache()).as_str().into()),
-                ]);
-                let _ = emits;
-                plan.windows[step] = want;
-                plan.skips[step] = skip;
-            }
-            Step::Flush => {
-                #[cfg(feature = "tracing")]
-                crate::tracing::instant("alloc", "flush", &[("trace", trace.into()), ("step", step.into()), ("window", format!("{}", alloc.cache()).as_str().into())]);
-                alloc.flush();
-            }
-            Step::Store(slots) => {
-                alloc.clean(slots);
-            }
-            Step::Kill(slots) => alloc.forget(slots),
-            Step::Exit { hot, .. } => {
-                #[cfg(feature = "tracing")]
-                crate::tracing::instant("alloc", "exit", &[
-                    ("trace", trace.into()),
-                    ("step", step.into()),
-                    ("hot", usize::from(*hot).into()),
-                    ("window", format!("{}", alloc.cache()).as_str().into()),
-                ]);
-                let _ = hot;
-                plan.exits[step] = Some(alloc.cache().clone());
-            }
-            Step::Read(_) | Step::Back(_) | Step::Leave => {}
-        }
-    }
-    plan
-}
-
-/// Whether the op is a `Move` done as a rename, and if so whether its source is stored first. A
-/// move is a rename when a register holds its source.
-fn renames(alloc: &WindowAlloc, op: &Framed) -> Option<bool> {
-    if !is_move(op.op) {
-        return None;
-    }
-    let (src, dst) = (op.slots()[0], op.slots()[1]);
-    alloc.cache().position(src)?;
-    (src != dst).then_some(false)
-}
-
-/// The values `now` holds that are worth keeping past step `at`, best first, leaving out the op's
-/// inputs `reads`. A value is worth what its best name is worth, ignoring the slots the op
-/// rewrites, `writes`. A dirty value goes before a clean one worth as much.
-fn kept_values(ahead: &Ahead, now: &Cache, at: usize, reads: &[usize], writes: &[usize]) -> SmallVec<[((bool, usize), usize); WINDOW]> {
-    let mut kept: SmallVec<[((bool, usize), usize); WINDOW]> = now
-        .values()
-        .filter(|(_, names)| !names.iter().any(|slot| reads.contains(slot)))
-        .filter_map(|(_, names)| names.iter().copied().filter(|slot| !writes.contains(slot)).filter_map(|slot| Some((ahead.worth(slot, at, now.dirty.contains(&slot))?, slot))).min())
-        .collect();
-    kept.sort_unstable_by_key(|&(worth, slot)| (worth, !now.dirty.contains(&slot), slot));
-    kept
-}
-
-/// Where the op at `step` runs, and the window it wants: its inputs in its
-/// run, and the values worth most of the others, as many as fit outside it.
-/// See Note [Trace allocation].
-fn place(alloc: &WindowAlloc, ahead: &Ahead, step: usize, op: &Framed, usable: &[usize]) -> (Placement, usize) {
-    let (slots, accesses) = (op.slots(), op.op.accesses());
-    let now = alloc.cache();
-    let width = alloc.width;
-    let reads: SmallVec<[usize; WINDOW]> = slots.iter().zip(accesses).filter(|(_, a)| a.reads()).map(|(&slot, _)| slot).collect();
-    let writes: SmallVec<[usize; WINDOW]> = slots.iter().zip(accesses).filter(|(_, a)| a.writes()).map(|(&slot, _)| slot).collect();
-    let mut kept = kept_values(ahead, now, step, &reads, &writes);
-    kept.truncate(width - slots.len());
-    // A register outside the run that already holds a kept value.
-    let outside = |slot: usize, run: &std::ops::Range<usize>| (0..width).find(|reg| !run.contains(reg) && now.has(*reg, slot));
-    let inputs = |skip: usize| (skip..).zip(slots.iter().zip(accesses)).filter(|(_, (_, a))| a.reads()).map(|(reg, (&slot, _))| (reg, slot));
-    let moves = |skip: usize| {
-        let run = skip..skip + slots.len();
-        let misplaced = inputs(skip).filter(|&(reg, slot)| !now.has(reg, slot) && now.position(slot).is_some()).count();
-        misplaced + kept.iter().filter(|&&(_, slot)| outside(slot, &run).is_none()).count()
-    };
-    let skip = usable.iter().copied().filter(|&skip| skip + slots.len() <= width).min_by_key(|&skip| (moves(skip), skip)).expect("a usable SKIP");
-    let run = skip..skip + slots.len();
-    let mut want = [None; WINDOW];
-    for (reg, slot) in inputs(skip) {
-        want[reg] = Some(slot);
-    }
-    for &(_, slot) in &kept {
-        if let Some(reg) = outside(slot, &run) {
-            want[reg] = Some(slot);
-        }
-    }
-    // A kept value only in the run moves out, to the register outside the run cheapest to give up.
-    // A dirty value given up is stored.
-    let cost = |reg: usize, want: &Placement| match now.regs[reg] {
-        None => 0,
-        Some(_) if now.copied(reg, |other| !run.contains(&other) && want[other].is_none_or(|slot| now.value(slot) == now.regs[other])) => 0,
-        Some(value) => 1 + usize::from(now.named(value).any(|slot| now.dirty.contains(&slot))),
-    };
-    for &(_, slot) in kept.iter().filter(|&&(_, slot)| outside(slot, &run).is_none()) {
-        let reg = (0..width)
-            .filter(|&reg| !run.contains(&reg) && want[reg].is_none())
-            .min_by_key(|&reg| (cost(reg, &want), reg))
-            .expect("room outside the run");
-        want[reg] = Some(slot);
-    }
-    (want, skip)
-}
-
-/// Where the emitted op at `step` runs, and the window it wants. Each input stays in its register
-/// or takes a free one. The output takes the register that is cheapest to give up, and the rest
-/// keep the values worth most. The output's register is returned in place of a `SKIP`. See Notes
-/// [Trace allocation] and [Emitted ops].
-fn place_free(alloc: &WindowAlloc, ahead: &Ahead, step: usize, op: &Framed) -> (Placement, usize) {
-    let (slots, accesses) = (op.slots(), op.op.accesses());
-    let now = alloc.cache();
-    let width = alloc.width;
-    let reads: SmallVec<[usize; WINDOW]> = slots.iter().zip(accesses).filter(|(_, a)| a.reads()).map(|(&slot, _)| slot).collect();
-    let writes: SmallVec<[usize; WINDOW]> = slots.iter().zip(accesses).filter(|(_, a)| a.writes()).map(|(&slot, _)| slot).collect();
-    // A value is worth what its best name is worth.
-    let worth = |value: u32| now.named(value).filter_map(|slot| ahead.worth(slot, step, now.dirty.contains(&slot))).min();
-    let dirty = |value: u32| now.named(value).any(|slot| now.dirty.contains(&slot));
-    let mut want: Placement = [None; WINDOW];
-    // The cheapest register to take. A clean value goes before a dirty one worth as much.
-    let free = |want: &Placement, taken: &[usize]| {
-        (0..width)
-            .filter(|reg| want[*reg].is_none() && !taken.contains(reg))
-            .min_by_key(|&reg| match now.regs[reg] {
-                None => (0, (false, 0), false),
-                Some(value) if now.named(value).any(|slot| slots.contains(&slot)) => (3, (false, 0), false),
-                Some(_) if now.copied(reg, |other| want[other].map_or(!taken.contains(&other), |slot| now.value(slot) == now.regs[other])) => (0, (false, 0), false),
-                Some(value) => match worth(value) {
-                    None => (1, (false, 0), dirty(value)),
-                    Some((exit, far)) => (2, (!exit, usize::MAX - far), dirty(value)),
-                },
-            })
-            .expect("a register for an emitted op's operand")
-    };
-    for &slot in &reads {
-        if want.contains(&Some(slot)) {
-            continue;
-        }
-        let reg = now.position(slot).filter(|&reg| want[reg].is_none()).unwrap_or_else(|| free(&want, &[]));
-        want[reg] = Some(slot);
-    }
-    let inputs: SmallVec<[usize; WINDOW]> = (0..width).filter(|&reg| want[reg].is_some()).collect();
-    let dead = |slot: usize| !now.dirty.contains(&slot) || ahead.dead(slot, step);
-    let mut taken: SmallVec<[usize; WINDOW]> = inputs.clone();
-    // An op with no output, as a compare, takes no register for one.
-    let output = writes.first().copied();
-    let out = output.map_or(0, |out_slot| {
-        inputs.iter().copied().find(|&reg| want[reg] == Some(out_slot))
-            .or_else(|| now.position(out_slot).filter(|&reg| want[reg].is_none()))
-            .or_else(|| inputs.iter().copied().find(|&reg| want[reg].is_some_and(|slot| ahead.worth(slot, step, now.dirty.contains(&slot)).is_none() && dead(slot))))
-            .unwrap_or_else(|| free(&want, &[]))
-    });
-    if output.is_some() && !taken.contains(&out) {
-        taken.push(out);
-    }
-    // The values worth most of the others, each in its register if the op doesn't take it, else
-    // in a free one, as many as fit.
-    for &(_, slot) in &kept_values(ahead, now, step, &reads, &writes) {
-        if taken.len() >= width {
-            break;
-        }
-        let at = (0..width).find(|&reg| now.has(reg, slot) && !taken.contains(&reg));
-        let reg = match at {
-            Some(reg) => reg,
-            None => match (0..width).find(|&reg| !taken.contains(&reg) && want[reg].is_none() && now.regs[reg].is_none()) {
-                Some(reg) => reg,
-                None => continue,
-            },
-        };
-        want[reg] = Some(slot);
-        taken.push(reg);
-    }
-    (want, out)
 }
 
 /// What a destination of a parallel move is filled with: a value registers hold, by its id in
@@ -1726,72 +1169,6 @@ mod tests {
         finish(alloc, machine, ops)
     }
 
-    /// Run the op `framed` at `step` of `plan`, as code generation does: the window reconciled
-    /// with the one planned before it, then the op on its planned registers.
-    fn planned(alloc: &mut WindowAlloc, machine: &mut Machine, plan: &TracePlan, step: usize, framed: &Framed) {
-        let want = plan.windows[step];
-        let regs = match framed.op {
-            Op::Window(_) => framed.run(plan.skips[step]),
-            Op::Emitted(_) => framed.placed(&want, plan.skips[step]),
-        };
-        for emit in alloc.reconcile(&want, framed, &regs) {
-            machine.exec(emit, None, &[]);
-        }
-        let emits = match framed.op {
-            Op::Window(_) => alloc.op(framed, [plan.skips[step]]).unwrap(),
-            Op::Emitted(_) => alloc.emitted(framed, &regs),
-        };
-        for emit in emits {
-            machine.exec(emit, Some(framed.op), &regs);
-        }
-    }
-
-    /// A block's start, every slot live into it.
-    fn start<'a>(rise: Option<Rise>, equal: Equal) -> Step<'a> {
-        Step::Start { rise, equal, live: Slots::every() }
-    }
-
-    /// What is live into the block starting at step `at` of `steps`, as a trace's liveness may
-    /// have it: every slot but those its ops overwrite before anything else after the start uses
-    /// them.
-    fn live_from(steps: &[Step], at: usize) -> Slots {
-        let (mut live, mut used) = (Slots::every(), Slots::default());
-        for step in &steps[at + 1..] {
-            let Step::Op(op, _) = step else { break };
-            let operands = || op.slots().iter().zip(op.op.accesses());
-            operands().filter(|(_, access)| access.reads()).for_each(|(&slot, _)| used.insert(slot));
-            for (&slot, _) in operands().filter(|(_, access)| access.writes()) {
-                if !used.contains(slot) {
-                    live.remove(slot);
-                }
-                used.insert(slot);
-            }
-        }
-        live
-    }
-
-    /// The `SKIP`s a test op can run at: any, or for an emitted op none.
-    fn usable(b: &Built) -> SmallVec<[usize; WINDOW]> {
-        match b {
-            Built::Window(_) => (0..WINDOW).collect(),
-            Built::Emitted(_) => SmallVec::new(),
-        }
-    }
-
-    /// Plan a run as a trace of one block, then execute it as planned in a
-    /// window of `width` registers.
-    fn run_planned(width: usize, ops: &[TestOp], doubles: impl Fn(usize) -> BitSet, emitted: bool) {
-        let built = built(ops, doubles, emitted);
-        let steps: Vec<Step> = std::iter::once(start(None, Equal::default())).chain(built.iter().map(|b| Step::Op(b.framed(), usable(b)))).collect();
-        let plan = plan_trace(&steps, width, &Cache::default(), 0);
-        let mut alloc = WindowAlloc::with_width(width);
-        let mut machine = Machine::default();
-        for (i, b) in built.iter().enumerate() {
-            planned(&mut alloc, &mut machine, &plan, i + 1, &b.framed());
-        }
-        finish(alloc, machine, ops)
-    }
-
     /// Flush the window and check the stack holds every slot's latest version.
     fn finish(mut alloc: WindowAlloc, mut machine: Machine, ops: &[TestOp]) {
         for emit in alloc.flush() {
@@ -1828,8 +1205,8 @@ mod tests {
     /// Every run of two or three ops of every shape with at most eight operands
     /// between them, over up to four slots (up to renaming, which the allocator
     /// is indifferent to), is allocated correctly in 4 registers (or as many as
-    /// its widest op), so that the runs overwrite dirty values, both streaming
-    /// and planned, with every operand boxed, and with ops taking some unboxed.
+    /// its widest op), so that the runs overwrite dirty values, streaming, with
+    /// every operand boxed, and with ops taking some unboxed.
     #[test]
     fn exhaustive_small_runs() {
         let arity = |op: &TestOp| match op {
@@ -1875,238 +1252,8 @@ mod tests {
                 for doubles in patterns {
                     for emitted in [false, true] {
                         run(width, &ops, doubles, emitted);
-                        run_planned(width, &ops, doubles, emitted);
                     }
                 }
-            }
-        }
-    }
-
-    /// A xorshift generator, for reproducible random traces.
-    struct Rng(u64);
-
-    impl Rng {
-        fn below(&mut self, n: usize) -> usize {
-            self.0 ^= self.0 << 13;
-            self.0 ^= self.0 >> 7;
-            self.0 ^= self.0 << 17;
-            (self.0 % n as u64) as usize
-        }
-    }
-
-    /// Random traces of ops over up to six slots, in windows of 5 to 8 registers, run as the JIT
-    /// runs a planned trace. They have block starts, some entered by a rising edge, jumps back to
-    /// them, flushes, inline guards and exits, and some ops take some operands unboxed. Each op is
-    /// reconciled to its planned window, each block is entered through a transfer from the window
-    /// at the jump into it, and each jump back's transfer and each exit's stores are checked. The
-    /// trace starts from a window with dirty slots, and each exit is also followed through a
-    /// trivial trace, to its thunk's exit and to a block the thunk is linked into. Every op reads
-    /// current values, no write is lost, and the stack ends current. The steps after a jump into
-    /// the next block run as another path, and the jump into a block continuing its trace loads
-    /// and converts nothing.
-    #[test]
-    fn random_traces() {
-        let mut rng = Rng(0x2545f4914f6cdd1d);
-        for _ in 0..3000 {
-            let width = 5 + rng.below(WINDOW - 4);
-            let mut ops = Vec::new();
-            let mut kinds = Vec::new();
-            let mut starts = vec![0];
-            for _ in 0..1 + rng.below(24) {
-                let k = rng.below(16);
-                let mut slot = || rng.below(6);
-                match k {
-                    0 | 4 => {
-                        // The jump into the block, anywhere after the last block's start.
-                        let last = *starts.last().unwrap();
-                        kinds.insert(last + rng.below(kinds.len() - last + 1), (8, 0));
-                        starts.push(kinds.len() + 1);
-                        kinds.push((if k == 0 { 1 } else { 5 }, 0));
-                    }
-                    1 => kinds.push((2, 0)),
-                    2 => kinds.push((3, 0)),
-                    3 => kinds.push((4, slot())),
-                    5 => kinds.push((6, starts[slot() % starts.len()])),
-                    14 => kinds.push((7, 0)),
-                    k => {
-                        ops.push(match k {
-                            6..=8 => B(slot(), slot(), slot()),
-                            9 => TestOp::BinFirst(slot(), slot(), slot()),
-                            10 => G(slot(), slot()),
-                            11 => S(slot(), slot()),
-                            12 => U(slot()),
-                            13 => L(slot(), slot(), slot(), slot()),
-                            _ => TestOp::Move(slot(), slot()),
-                        });
-                        kinds.push((0, 0));
-                    }
-                }
-            }
-            let masks: Vec<BitSet> = ops.iter().map(|_| if rng.below(2) == 0 { (0..4).filter(|_| rng.below(2) == 0).collect() } else { BitSet::default() }).collect();
-            let emitted = rng.below(2) == 0;
-            let built = built(&ops, |i| masks[i].clone(), emitted);
-            let mut next_op = built.iter();
-            let some_slots = |rng: &mut Rng| {
-                let mut slots = Slots::default();
-                (0..rng.below(4)).for_each(|_| slots.insert(rng.below(6)));
-                slots
-            };
-            let mut steps: Vec<Step> = std::iter::once(start(None, Equal::default()))
-                .chain(kinds.iter().map(|&(kind, arg)| match kind {
-                    0 => {
-                        let b = next_op.next().unwrap();
-                        Step::Op(b.framed(), usable(b))
-                    }
-                    1 => start(None, Equal::default()),
-                    2 => Step::Flush,
-                    3 => Step::Exit { hot: rng.below(2) == 0, reads: some_slots(&mut rng) },
-                    4 => Step::Read(arg),
-                    5 => start(Some(Rise { reads: some_slots(&mut rng), writes: some_slots(&mut rng) }), Equal::default()),
-                    7 => Step::Leave,
-                    8 => Step::Continue,
-                    _ => Step::Back(arg),
-                }))
-                .collect();
-            let lives: Vec<(usize, Slots)> = (0..steps.len()).filter(|&at| matches!(steps[at], Step::Start { .. })).map(|at| (at, live_from(&steps, at))).collect();
-            for (at, slots) in lives {
-                let Step::Start { live, .. } = &mut steps[at] else { unreachable!() };
-                *live = slots;
-            }
-            // Any window over `width` registers, some of its slots dirty.
-            let some_window = |rng: &mut Rng| {
-                let mut window = Cache::default();
-                for reg in 0..rng.below(width + 1) {
-                    let slot = rng.below(6);
-                    if window.position(slot).is_none() {
-                        window.set(reg, Some(slot), rng.below(2) == 0);
-                        if rng.below(2) == 0 {
-                            window.dirty.push(slot);
-                        }
-                    }
-                }
-                window
-            };
-            let hint = some_window(&mut rng);
-            // A failure names its trace: its ops, its steps' kinds, and the window it starts from.
-            let case = format!("{ops:?}{}, steps {kinds:?}, from {hint}", if emitted { " emitted" } else { "" });
-            let replayed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                let plan = plan_trace(&steps, width, &hint, 0);
-                let mut machine = Machine::default();
-                for &slot in &hint.dirty {
-                    let value = machine.fresh();
-                    machine.current.insert(slot, value);
-                }
-                machine.holding(&hint);
-                let mut alloc = WindowAlloc { width, cache: hint };
-                let mut entries = HashMap::new();
-                // The window and the machine at the jump into the next block.
-                let mut continued = None;
-                for (step, s) in steps.iter().enumerate() {
-                    match s {
-                        Step::Continue => continued = Some((alloc.cache().clone(), machine.clone())),
-                        Step::Start { rise, equal, live } => {
-                            if step > 0 {
-                                let (cache, jumped) = continued.take().expect("a block entered through a jump");
-                                alloc = WindowAlloc { width, cache };
-                                machine = jumped;
-                            }
-                            let from = if rise.is_some() { Cache::default() } else { alloc.cache().clone() };
-                            let entry = Cache::entry(plan.windows[step], &plan.unboxed[step], &from, &plan.dirty[step], equal);
-                            let transfer = alloc.transfer(&entry, live);
-                            // A block continuing its trace is entered with the window as the jump
-                            // has it, its values neither loaded nor converted.
-                            if step > 0 && rise.is_none() {
-                                let reshapes = |emit: &Emit| matches!(emit, Emit::Load { .. }) || matches!(emit, Emit::Move { dst, src } if dst.unboxed != src.unboxed);
-                                assert!(!transfer.iter().any(reshapes), "the jump into step {step} reshapes the window: {transfer:?}");
-                            }
-                            for emit in transfer {
-                                machine.exec(emit, None, &[]);
-                            }
-                            entries.insert(step, (entry.clone(), *live));
-                            alloc = WindowAlloc { width, cache: entry };
-                        }
-                        // A move planned as a rename: its source's register holds the
-                        // destination's new value.
-                        Step::Op(op, _) if plan.skips[step] >= RENAME => {
-                            let (src, dst) = (op.slots()[0], op.slots()[1]);
-                            for emit in alloc.rename(src, dst, plan.skips[step] == RENAME_STORE) {
-                                machine.exec(emit, None, &[]);
-                            }
-                            let value = Machine::version(&machine.current, src);
-                            machine.current.insert(dst, value);
-                        }
-                        Step::Op(op, _) => planned(&mut alloc, &mut machine, &plan, step, op),
-                        // Leaving through a thunk, which stores the window.
-                        Step::Leave => {
-                            let mut taken = machine.clone();
-                            for emit in alloc.stores() {
-                                taken.exec(emit, None, &[]);
-                            }
-                            for (&slot, &version) in &taken.current {
-                                assert_eq!(Machine::version(&taken.memory, slot), version, "slot {slot} stale at the thunk at step {step} of {ops:?}");
-                            }
-                        }
-                        Step::Flush => {
-                            for emit in alloc.flush() {
-                                machine.exec(emit, None, &[]);
-                            }
-                        }
-                        Step::Back(start) => {
-                            let (entry, live) = &entries[start];
-                            let mut taken = machine.clone();
-                            for emit in alloc.transfer(entry, live) {
-                                taken.exec(emit, None, &[]);
-                            }
-                            taken.check(entry, &format!("back edge at step {step} of {ops:?}"));
-                            for (&slot, &version) in taken.current.iter().filter(|&(&slot, _)| !entry.dirty.contains(&slot) && live.contains(slot)) {
-                                assert_eq!(Machine::version(&taken.memory, slot), version, "slot {slot} stale at the back edge at step {step} of {ops:?}");
-                            }
-                        }
-                        Step::Exit { .. } => {
-                            let mut taken = machine.clone();
-                            for emit in alloc.stores() {
-                                taken.exec(emit, None, &[]);
-                            }
-                            for (&slot, &version) in &taken.current {
-                                assert_eq!(Machine::version(&taken.memory, slot), version, "slot {slot} stale at the exit at step {step} of {ops:?}");
-                            }
-                            // The exit into a thunk-only block, a trivial trace
-                            // planned from the window the plan leaves here: its
-                            // thunk's exit, and the thunk linked into a block
-                            // entered with any window, lose no write.
-                            let trivial = plan_trace(&[start(None, Equal::default())], width, plan.exits[step].as_ref().unwrap(), 0);
-                            let entry = Cache::entry(trivial.windows[0], &trivial.unboxed[0], alloc.cache(), &trivial.dirty[0], &[]);
-                            let mut linked = machine.clone();
-                            for emit in alloc.transfer(&entry, &Slots::every()) {
-                                linked.exec(emit, None, &[]);
-                            }
-                            let thunk = WindowAlloc { width, cache: entry };
-                            let mut exited = linked.clone();
-                            for emit in thunk.stores() {
-                                exited.exec(emit, None, &[]);
-                            }
-                            for (&slot, &version) in &exited.current {
-                                assert_eq!(Machine::version(&exited.memory, slot), version, "slot {slot} stale at the thunk after step {step} of {ops:?}");
-                            }
-                            let target = some_window(&mut rng);
-                            for emit in thunk.transfer(&target, &Slots::every()) {
-                                linked.exec(emit, None, &[]);
-                            }
-                            linked.check(&target, &format!("link after step {step} of {ops:?}"));
-                            for (&slot, &version) in linked.current.iter().filter(|(slot, _)| !target.dirty.contains(slot)) {
-                                assert_eq!(Machine::version(&linked.memory, slot), version, "slot {slot} lost by the link after step {step} of {ops:?} into {target:?}");
-                            }
-                        }
-                        Step::Read(_) => {}
-                        Step::Kill(_) => unreachable!("a test trace kills no slot"),
-                        Step::Store(_) => unreachable!("a test trace stores no slot"),
-                    }
-                }
-                finish(alloc, machine, &ops);
-            }));
-            if let Err(panic) = replayed {
-                eprintln!("failing trace: {case}");
-                std::panic::resume_unwind(panic);
             }
         }
     }
@@ -2162,28 +1309,6 @@ mod tests {
         }
     }
 
-    /// A trivial trace, a block of only a thunk or only a jump, is entered with
-    /// the hint as it is and leaves it along its exit, whether or not the edge
-    /// into it enters more frequent code.
-    #[test]
-    fn trivial_trace_forwards_its_hint() {
-        let mut hint = Cache::default();
-        hint.set(1, Some(4), true);
-        hint.set(3, Some(2), false);
-        hint.dirty.push(2);
-        let rise = || Some(Rise { reads: Slots::default(), writes: Slots::default() });
-        for steps in [vec![start(None, Equal::default())], vec![start(rise(), Equal::default())], vec![start(None, Equal::default()), Step::Exit { hot: true, reads: Slots::default() }]] {
-            let plan = plan_trace(&steps, WINDOW, &hint, 0);
-            assert!(plan.trivial);
-            assert_eq!(plan.windows[0], hint.regs());
-            assert_eq!(plan.unboxed[0], hint.unboxed);
-            assert_eq!(plan.dirty[0].iter().collect::<Vec<_>>(), vec![2]);
-            if steps.len() > 1 {
-                assert_eq!(plan.exits[1].as_ref(), Some(&hint));
-            }
-        }
-    }
-
     /// A renamed move: both slots name one register's value and both are dirty. A snapshot or a flush
     /// stores each of them from that register.
     #[test]
@@ -2200,113 +1325,6 @@ mod tests {
         }).collect();
         stores.sort_unstable();
         assert_eq!(stores, vec![(1, reg), (2, reg)]);
-    }
-
-    /// A block whose context knows two slots hold one value is entered with them in one register:
-    /// planning places one of them, and the entry window names both.
-    #[test]
-    fn equal_slots_share_an_entry_register() {
-        let (get, mov, bin) = (Get::new(&[0, 1]), Move::new(&[1, 2]), Bin::new(&[1, 2, 3]));
-        let all = || (0..WINDOW).collect();
-        let equal: Equal = [None, Some(0), Some(0)].into_iter().collect();
-        let steps = [
-            start(None, Equal::default()),
-            Step::Op(Framed::new(&get, 0), all()),
-            Step::Op(Framed::new(&mov, 0), all()),
-            Step::Continue,
-            start(None, equal.clone()),
-            Step::Op(Framed::new(&bin, 0), all()),
-        ];
-        let plan = plan_trace(&steps, WINDOW, &Cache::default(), 0);
-        assert!(plan.skips[2] >= RENAME, "the move is a rename");
-        assert_eq!(plan.windows[4].iter().flatten().filter(|&&slot| slot == 1 || slot == 2).count(), 1, "one register for both slots");
-        let entry = Cache::entry(plan.windows[4], &plan.unboxed[4], &Cache::default(), &plan.dirty[4], &equal);
-        let reg = entry.position(1).expect("slot 1 in a register");
-        assert_eq!(entry.position(2), Some(reg), "slot 2 named in slot 1's register");
-    }
-
-    /// A block continuing its trace is entered with the window the jump into it has, dirty values
-    /// and forms as they are, whatever its block runs after that jump. The jump needs no code.
-    #[test]
-    fn a_continuing_block_keeps_the_window_of_its_jump() {
-        let ops = [TestOp::Get(0, 1), TestOp::Bin(1, 1, 2), TestOp::Bin(3, 3, 4), TestOp::Get(0, 1)];
-        let w = windows(&ops, |i| if i == 1 || i == 2 { (0..3).collect() } else { BitSet::default() });
-        let op = |i: usize| Step::Op(Framed::new(&*w[i], 0), (0..WINDOW).collect());
-        let mut reads = Slots::default();
-        reads.insert(1);
-        reads.insert(2);
-        let steps = [
-            start(None, Equal::default()),
-            op(0),
-            op(1),
-            Step::Continue,
-            // The block's other path, which the next block isn't entered from.
-            op(2),
-            Step::Flush,
-            start(None, Equal::default()),
-            op(3),
-            Step::Exit { hot: true, reads },
-        ];
-        let plan = plan_trace(&steps, WINDOW, &Cache::default(), 0);
-        let (mut alloc, mut machine) = (WindowAlloc::default(), Machine::default());
-        for step in [1, 2] {
-            planned(&mut alloc, &mut machine, &plan, step, &Framed::new(&*w[step - 1], 0));
-        }
-        let jumped = alloc.cache().clone();
-        let entry = Cache::entry(plan.windows[6], &plan.unboxed[6], &jumped, &plan.dirty[6], &[]);
-        assert!(alloc.transfer(&entry, &Slots::every()).is_empty(), "no code on the jump from {jumped} into {entry}");
-        for (reg, slot) in jumped.slots() {
-            assert!(entry.has(reg, slot) && entry.loc(reg) == jumped.loc(reg), "slot {slot} kept in {} by {entry}", jumped.loc(reg));
-        }
-        assert_eq!(entry.dirty, jumped.dirty, "dirty slots of {entry}");
-        machine.check(&entry, "the entry window");
-    }
-
-    /// A block's entry window names only slots live into it. A dirty value dead there, which the
-    /// block overwrites before anything uses it, is left out with no store.
-    #[test]
-    fn a_dead_dirty_value_is_dropped_unstored() {
-        let ops = [TestOp::Get(0, 1), TestOp::Get(0, 2), TestOp::Get(1, 2)];
-        let w = windows(&ops, |_| BitSet::default());
-        let op = |i: usize| Step::Op(Framed::new(&*w[i], 0), (0..WINDOW).collect());
-        let mut steps = vec![start(None, Equal::default()), op(0), op(1), Step::Continue, start(None, Equal::default()), op(2), Step::Flush];
-        let live = live_from(&steps, 4);
-        assert!(!live.contains(2) && live.contains(1), "slot 2 dead into the block");
-        steps[4] = Step::Start { rise: None, equal: Equal::default(), live };
-        let plan = plan_trace(&steps, WINDOW, &Cache::default(), 0);
-        let (mut alloc, mut machine) = (WindowAlloc::default(), Machine::default());
-        for step in [1, 2] {
-            planned(&mut alloc, &mut machine, &plan, step, &Framed::new(&*w[step - 1], 0));
-        }
-        let entry = Cache::entry(plan.windows[4], &plan.unboxed[4], &Cache::default(), &plan.dirty[4], &[]);
-        assert!(entry.position(2).is_none() && entry.position(1).is_some(), "the entry window {entry}");
-        let transfer = alloc.transfer(&entry, &live);
-        assert!(transfer.is_empty(), "the jump stores nothing: {transfer:?}");
-        let mut alloc = WindowAlloc::entering(entry);
-        planned(&mut alloc, &mut machine, &plan, 5, &Framed::new(&*w[2], 0));
-        finish(alloc, machine, &ops);
-    }
-
-    /// A value moving out of an op's run takes a register holding a copy of a value another
-    /// register keeps, dirty or not, before one holding a value no other register has.
-    #[test]
-    fn a_copy_is_given_up_first() {
-        let w = windows(&[TestOp::Out(4)], |_| BitSet::default());
-        let mut reads = Slots::default();
-        reads.insert(5);
-        reads.insert(1);
-        let steps = [start(None, Equal::default()), Step::Op(Framed::new(&*w[0], 0), [0].into_iter().collect()), Step::Exit { hot: true, reads }];
-        let mut cache = Cache::default();
-        cache.set(0, Some(5), false);
-        cache.set(1, Some(1), false);
-        cache.set(2, Some(1), false);
-        cache.dirty.push(1);
-        cache.set(3, Some(3), false);
-        let alloc = WindowAlloc { width: 4, cache };
-        let Step::Op(op, usable) = &steps[1] else { unreachable!() };
-        let (want, skip) = place(&alloc, &Ahead::new(&steps), 1, op, usable);
-        assert_eq!(skip, 0);
-        assert_eq!((want[1], want[2], want[3]), (Some(1), Some(5), None), "slot 5 over the copy of slot 1, not over slot 3");
     }
 
     /// Run the parallel move filling `wants` from `holding` on a machine whose every half holds a

@@ -8777,8 +8777,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 if hot > 1 {
                     block.jit_info.hotness.set(hot - 1);
                 }
-                if block.jit_info.entry.is_some() || hot == 0 || (starts && recent >= crate::jit::HOT_EDGE) {
-                    count_by = crate::jit::EXIT_COUNT;
+                if block.jit_info.entry.is_some() || (!block.jit_info.traced && (hot == 0 || (starts && recent >= crate::jit::HOT_EDGE))) {
                     if block.jit_info.entry.is_none() {
                         debug!("jit compile {id:?}");
                         #[cfg(feature = "tracing")]
@@ -8796,63 +8795,68 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         let offset = state.callstack.len().checked_sub(depth).filter(|_| depth > 0).map_or(state.shifted, |outer| state.base - state.callstack[outer].frame);
                         // A forced region, or every block's with `immediate_jit`, has every block it
                         // reaches. See Note [Region selection].
-                        self.jit_compile(id, owner, depth, offset, hot != 0 && !cfg!(feature = "immediate_jit"));
+                        if !self.jit_compile(id, owner, depth, offset, hot != 0 && !cfg!(feature = "immediate_jit")) {
+                            self.blocks[id.0].jit_info.traced = true;
+                        }
                     }
 
-                    let mut jit_entry = self.blocks[id.0].jit_info.entry.unwrap();
-                    let base_ptr = unsafe { state.vals.stack_ptr.as_non_null_ptr().add(state.base).as_ptr() };
-                    warn!("running jit for {id:?} with base_ptr {base_ptr:p}");
-                    state.trap = false;
-                    let ret = jit_entry(&mut state, base_ptr);
-                    state.finish_unwinding();
-                    #[cfg(feature = "magic")]
-                    if !state.force_jit.is_empty() {
-                        self.force_jit(&mut state);
-                    }
-                    let next_off = (ret >> 32) as i32 as isize;
-                    let next_id = (ret & 0xFFFFFFFF) as usize;
+                    // A region that wasn't compiled leaves the block to the interpreter.
+                    if let Some(jit_entry) = self.blocks[id.0].jit_info.entry {
+                        count_by = crate::jit::EXIT_COUNT;
+                        let base_ptr = unsafe { state.vals.stack_ptr.as_non_null_ptr().add(state.base).as_ptr() };
+                        warn!("running jit for {id:?} with base_ptr {base_ptr:p}");
+                        state.trap = false;
+                        let ret = jit_entry(&mut state, base_ptr);
+                        state.finish_unwinding();
+                        #[cfg(feature = "magic")]
+                        if !state.force_jit.is_empty() {
+                            self.force_jit(&mut state);
+                        }
+                        let next_off = (ret >> 32) as i32 as isize;
+                        let next_id = (ret & 0xFFFFFFFF) as usize;
 
-                    #[cfg(feature = "tracing")]
-                    self.trace_bailout(owner, &state, next_off, next_id);
-                    if next_off >= 0 {
-                        debug!("jit exit to {next_id} {next_off}");
-                        id = BlockId(next_id as usize);
-                        off = next_off as usize;
-                        continue;
-                    } else if next_off == -1 {
-                        debug!("jit bail 1 from {next_id}");
-                        state.trap = false;
-                        self.trip_pending(owner, &mut state);
-                        id = BlockId(next_id as usize);
-                        off = state.current_off as usize;
-                        // Fallthrough to continue post-trap in the interpreter
-                    } else if next_off == -2 {
-                        debug!("jit bail 2 from {next_id}");
-                        id = BlockId(next_id as usize);
-                        off = state.current_off as usize;
-                        // Fallthrough to handle RET
-                    } else if next_off == -3 {
-                        debug!("jit bail 3 from {next_id}");
-                        off = state.current_off as usize;
-                        let Residual::Select(ref paths) = self.blocks[id.0].instructions[off] else { panic!() };
-                        id = paths[state.select].1;
-                        off = 0;
-                        continue;
-                    } else if next_off == -5 {
-                        // A return: the caller continues where `resume` says, and its
-                        // continuation guards on `returned`. See Note [Call continuations].
-                        debug!("jit return from {next_id}");
-                        let Location(block, at) = Location::unpack(crate::vm::PackedLocation::from_bits(state.resume as usize));
-                        id = block;
-                        off = at;
-                        continue;
-                    } else if next_off == -4 {
-                        debug!("jit bail 4 from {next_id}");
-                        state.trap = false;
-                        id = BlockId(next_id as usize);
-                        off = state.current_off as usize;
-                        // Fallthrough to immediately handle the instruction: if we have a
-                        // thunk at offset=0, we don't want to jump back to the JIT again.
+                        #[cfg(feature = "tracing")]
+                        self.trace_bailout(owner, &state, next_off, next_id);
+                        if next_off >= 0 {
+                            debug!("jit exit to {next_id} {next_off}");
+                            id = BlockId(next_id as usize);
+                            off = next_off as usize;
+                            continue;
+                        } else if next_off == -1 {
+                            debug!("jit bail 1 from {next_id}");
+                            state.trap = false;
+                            self.trip_pending(owner, &mut state);
+                            id = BlockId(next_id as usize);
+                            off = state.current_off as usize;
+                            // Fallthrough to continue post-trap in the interpreter
+                        } else if next_off == -2 {
+                            debug!("jit bail 2 from {next_id}");
+                            id = BlockId(next_id as usize);
+                            off = state.current_off as usize;
+                            // Fallthrough to handle RET
+                        } else if next_off == -3 {
+                            debug!("jit bail 3 from {next_id}");
+                            off = state.current_off as usize;
+                            let Residual::Select(ref paths) = self.blocks[id.0].instructions[off] else { panic!() };
+                            id = paths[state.select].1;
+                            off = 0;
+                            continue;
+                        } else if next_off == -5 {
+                            // A return: the caller continues where `resume` says, and its
+                            // continuation guards on `returned`. See Note [Call continuations].
+                            debug!("jit return from {next_id}");
+                            let Location(block, at) = Location::unpack(crate::vm::PackedLocation::from_bits(state.resume as usize));
+                            id = block;
+                            off = at;
+                            continue;
+                        } else if next_off == -4 {
+                            debug!("jit bail 4 from {next_id}");
+                            state.trap = false;
+                            id = BlockId(next_id as usize);
+                            off = state.current_off as usize;
+                            // Fallthrough to immediately handle the instruction: if we have a
+                            // thunk at offset=0, we don't want to jump back to the JIT again.
+                        }
                     }
                 }
             }

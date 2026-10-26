@@ -65,17 +65,12 @@ The specializer's are also views, one column per argument:
   inline_copies(site, line, pc, callee, entered, made)
       each copy of an inlined call, at `site` (its call's block and offset):
       whether its frame was entered (the base moved) and made.
-  alloc_step(trace, step, line, block, pc, off)
-      each step of each trace the window planner planned: the block it is in
-      and, for a residual, its offset (a block's start's is 2^64-1).
-  alloc_start(trace, step, rise, arrives, worth, entry)
-      each block start planned: whether its edge rises into a loop, the
-      window the trace arrives with and each value's worth there (its next
-      use's distance, `exit n` if only a side exit's, `-` for none), and the
-      entry window chosen.
-  alloc_op(trace, step, name, before, worth, skip, emits, after)
-      each window op planned: the window before it and its values' worth, its
-      SKIP, what it emits (stores, loads, moves), and the window after.
+  jit_region_block(region, block, pc, weight, edges, header)
+      each block of each region the JIT traces, `region` the block it is
+      entered at: how often it ran recently (its edges in), its edges into the
+      region as `target:weight`, and whether it heads a loop of the region.
+  jit_trace(region, trace, blocks)
+      each trace of each region, in the order they are built: its blocks.
   contractible(ts, line, pc, duplicates, origins, context, theirs)
       each version about to be compiled at `pc` for `context` while versions
       (`duplicates`) differ from it only in facts no code relied on, or in a
@@ -152,9 +147,8 @@ VIEWS = {
     'spec_version': ['line', 'pc', 'outcome', 'block', 'versions', 'context', 'joined', 'witnessed_dropped', 'origins'],
     'spec_block': ['block', 'line', 'pc', 'context', 'inline'],
     'block_summary': ['block', 'line', 'pc', 'residuals', 'code', 'context', 'hotness', 'jit_entry', 'compiled', 'returns', 'returned_from', 'unreachable'],
-    'alloc_step': ['trace', 'step', 'line', 'block', 'pc', 'off'],
-    'alloc_start': ['trace', 'step', 'rise', 'arrives', 'worth', 'entry'],
-    'alloc_op': ['trace', 'step', 'name', 'before', 'worth', 'skip', 'emits', 'after'],
+    'jit_region_block': ['region', 'block', 'pc', 'weight', 'edges', 'header'],
+    'jit_trace': ['region', 'trace', 'blocks'],
     'contractible': ['line', 'pc', 'duplicates', 'origins', 'context', 'theirs'],
     'contract': ['line', 'origins', 'how', 'offsets', 'forgotten'],
     'contract_deferred': ['line', 'origins', 'at'],
@@ -182,7 +176,7 @@ VIEWS = {
     'field_layout': ['line', 'pc', 'lacks'],
 }
 EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 'block_summary': ('spec', 'block_summary'),
-          'alloc_step': ('alloc', 'step'), 'alloc_start': ('alloc', 'start'), 'alloc_op': ('alloc', 'op'),
+          'jit_region_block': ('jit', 'region_block'), 'jit_trace': ('jit', 'trace'),
           'contractible': ('spec', 'contractible'), 'contract': ('spec', 'contract'),
           'contract_deferred': ('spec', 'contract_deferred'), 'contract_refused': ('spec', 'contract_refused'),
           'unreachable': ('spec', 'unreachable'), 'encoding': ('spec', 'encoding'),

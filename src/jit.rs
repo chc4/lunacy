@@ -12,8 +12,8 @@ use crate::stack::ValueStack;
 use crate::specialize::{Block, CallEntry, CType, Context, Residual, Specializer, SubPc};
 use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, StencilError, Window, EXITS, WINDOW};
 use crate::window_alloc::{Framed, RENAME, RENAME_STORE};
-use crate::window_alloc::{plan_trace, Cache, ALLOCATED, Emit, Equal, Packed, Placement, Rise, Step, WindowAlloc, SCRATCH};
-use crate::trace::{Block as TraceBlock, Event, Loops, Policy, Region, Slots};
+use crate::window_alloc::{Cache, Emit, Equal, Packed, Placement, WindowAlloc, SCRATCH};
+use crate::trace::{Block as TraceBlock, Event, Policy, Region, Slots};
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
 use smallvec::SmallVec;
@@ -118,6 +118,8 @@ pub struct JitInfo {
     pub buffer: Option<ExecutableBuffer>,
     pub entry: Option<JitExec>,
     pub hotness: std::cell::Cell<usize>,
+    /// Whether a region entered at it was traced and left to the interpreter: it isn't traced again.
+    pub traced: bool,
 }
 
 impl JitInfo {
@@ -126,6 +128,7 @@ impl JitInfo {
             buffer: None,
             entry: None,
             hotness: Cell::new(INITIAL_HOTNESS),
+            traced: false,
         }
     }
 }
@@ -1920,9 +1923,31 @@ impl JitContext {
 }
 
 impl<'src, 'intern> Specializer<'src, 'intern> {
+    /// The region entered at `id`, whose code is `depth` inlined calls deep, its frame `offset`
+    /// slots past the window's (`offset_past`): its traces are built and traced (`just trace-sql`),
+    /// and it is left to the interpreter. Whether it was compiled.
+    pub fn jit_compile(&mut self, id: BlockId, _owner: &mut Owner, _depth: usize, offset: usize, selects: bool) -> bool {
+        #[cfg(feature = "tracing")]
+        crate::tracing::begin("jit", "compile", &[("block_id", id.0.into())]);
+        // See Note [Region selection].
+        self.jctx.region_set = selects.then(|| self.select_region(id));
+        window_dump!(self.jctx, "== region entered at block {}", id.0);
+        if let Some(policy) = self.jctx.trace_policy {
+            self.trace_region(id, policy, offset);
+        }
+        self.jctx.region_set = None;
+        #[cfg(feature = "tracing")]
+        {
+            let source = unsafe { String::from_utf8_lossy((*self.proto).source.data).to_string().replace("\0", "") };
+            let line = unsafe { (*self.proto).line_defined };
+            crate::tracing::end("jit", "compile", &[("source", source.as_str().into()), ("line", (line as u64).into())]);
+        }
+        false
+    }
+
     /// JIT compile the region entered at `id`, whose code is `depth` inlined calls deep, its frame
-    /// `offset` slots past the window's (`offset_past`).
-    pub fn jit_compile(&mut self, id: BlockId, owner: &mut Owner, depth: usize, offset: usize, selects: bool) {
+    /// `offset` slots past the window's (`offset_past`), its window allocated streaming.
+    pub fn compile_region(&mut self, id: BlockId, owner: &mut Owner, depth: usize, offset: usize, selects: bool) {
         #[cfg(feature = "tracing")]
         crate::tracing::begin("jit", "compile", &[("block_id", id.0.into())]);
         // See Note [Region selection].
@@ -1978,7 +2003,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let mut compiled_offsets = Vec::new();
         let mut pool = Pool::default();
         pool.exits = (0..=crate::specialize::MAX_INLINE_DEPTH as usize).map(|_| ops.new_dynamic_label()).collect();
-        let mut plans = Plans::default();
+        let plans = Plans::default();
         // We may have already JIT this block, if it was jumped to by another block
         // first. In that case we just have to jump to it.
         let mut successor = None;
@@ -2002,18 +2027,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // A thunk waiting to be linked into the block is the one whose path
             // got it hot: it's entered with that thunk's window. See Note [Thunk
             // stitching].
-            let linked = self.jctx.waiting.get(&id).and_then(|sites| sites.last()).map(|site| site.window.clone());
-            let window = match self.jctx.trace_policy {
-                Some(policy) => {
-                    #[cfg(feature = "tracing")]
-                    {
-                        self.jctx.traced_line = unsafe { (*self.proto).line_defined } as usize;
-                    }
-                    plans = self.plan_region(id, policy, linked.as_ref(), offset);
-                    plans[&id].entry_window(linked.as_ref().unwrap_or(&Cache::default()))
-                }
-                None => linked.clone().unwrap_or_default(),
-            };
+            let window = self.jctx.waiting.get(&id).and_then(|sites| sites.last()).map(|site| site.window.clone()).unwrap_or_default();
             let loads = WindowAlloc::default().transfer(&window, &Slots::every());
             jit_note!(self.jctx, ops, "load the entry window");
             let counted = window_count!(self.jctx, &mut ops, loads);
@@ -2504,12 +2518,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         stub
     }
 
-    /// Plan the window allocation of the region compiled from `entry`: the blocks
-    /// reachable from it not compiled yet, partitioned into traces by the JIT's
-    /// policy, each trace planned by one pass. See Note [Trace register
-    /// allocation].
-    /// With `entered`, the entry's trace starts from that window.
-    fn plan_region(&mut self, entry: BlockId, policy: Policy, entered: Option<&Cache>, offset: usize) -> Plans {
+    /// The traces of the region compiled from `entry`: the blocks reachable from it not compiled
+    /// yet, partitioned into traces by `policy`, traced with their edges' weights and the loops'
+    /// headers. See Note [Trace register allocation].
+    fn trace_region(&mut self, entry: BlockId, policy: Policy, offset: usize) {
         let mut ids = vec![entry];
         // Each block's frame offset (`offset_past`), the entry's `offset`.
         let mut offsets = vec![offset];
@@ -2644,206 +2656,32 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 .collect(),
         );
         let live_in = region.liveness();
-        let loops = region.loops();
         self.jctx.region_headers = region.loop_headers().map(|header| ids[header]).collect();
         let traces = region.traces(policy);
         window_dump!(self.jctx, "traces {}", traces.iter().map(|trace| trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | "));
         for (b, live) in live_in.iter().enumerate() {
             window_dump!(self.jctx, "live into block {}: {:?}", ids[b].0, live.iter().collect::<Vec<_>>());
         }
-        // The window each trace's head starts from, and the block it comes
-        // from: the region's entry, the window of the thunk linked into it,
-        // from outside the region; another head, the window the heaviest edge
-        // into it from a trace planned earlier leaves. See Note [Trace
-        // allocation].
-        let mut hints: HashMap<BlockId, (u64, Cache, Option<usize>), FxBuildHasher> = HashMap::default();
-        if let Some(window) = entered {
-            hints.insert(entry, (u64::MAX, window.clone(), None));
-        }
-        let mut plans = Plans::default();
-        for trace in &traces {
-            let head = ids[trace[0]];
-            let (hint, from) = hints.get(&head).map(|(_, window, from)| (window.clone(), *from)).unwrap_or_default();
-            window_dump!(self.jctx, "trace from block {} starts from {}", head.0, hint);
-            let (planned, exits) = self.plan_trace(trace, &ids, &offsets, &windows, &skips, &index, &live_in, &loops, &plans, &hint, from);
-            for (from, target, window) in exits {
-                let weight = self.jctx.edges.recent(from, target) as u64;
-                if hints.get(&target).is_none_or(|&(heaviest, ..)| weight > heaviest) {
-                    hints.insert(target, (weight, window, Some(index[&from])));
-                }
-            }
-            plans.extend(planned);
-        }
-        plans
-    }
-
-    /// Plan one trace's window ops from `hint`, the window of an edge from the
-    /// region's block `from` or from outside it (see Note [Trace allocation]):
-    /// its blocks' residuals as steps, each block continuing into the next,
-    /// the last into its hottest target unless it jumps back into the trace.
-    /// Returns its blocks' plans and, per edge leaving the trace, its source,
-    /// its target and the window it leaves.
-    fn plan_trace(
-        &self,
-        trace: &[usize],
-        ids: &[BlockId],
-        offsets: &[usize],
-        windows: &[Vec<Option<Rc<dyn Window>>>],
-        skips: &[Vec<SmallVec<[usize; WINDOW]>>],
-        index: &HashMap<BlockId, usize, FxBuildHasher>,
-        live_in: &[Slots],
-        loops: &Loops,
-        plans: &Plans,
-        hint: &Cache,
-        from: Option<usize>,
-    ) -> (Vec<(BlockId, BlockPlan)>, Vec<(BlockId, BlockId, Cache)>) {
-        let slots_of = |placement: &Placement| {
-            let mut slots = Slots::default();
-            placement.iter().flatten().for_each(|&slot| slots.insert(slot));
-            slots
-        };
-        // What a block the trace leaves into reads first: its entry window's
-        // slots, or those live into it; none for a side exit that never ran.
-        let reads = |from: BlockId, target: BlockId, hot: bool| match self.jctx.blocks.get(&target) {
-            Some(done) => slots_of(&done.window.regs()),
-            None if !hot && !cfg!(feature = "immediate_jit") && self.jctx.edges.recent(from, target) == 0 => Slots::default(),
-            // A cold edge's exit stores the window. See Note [Region selection].
-            None => match index.get(&target) {
-                Some(&at) => plans.get(&target).map_or(live_in[at], |plan| slots_of(&plan.entry.unpack())),
-                None => Slots::default(),
-            },
-        };
-        let position = |target: BlockId| trace.iter().position(|&t| ids[t] == target);
-        let mut steps = Vec::new();
-        let mut starts = Vec::new();
-        let mut step_of = Vec::new();
-        let mut leaving = Vec::new();
-        for (pos, &b) in trace.iter().enumerate() {
-            let block = &self.blocks[ids[b].0];
-            let next = trace.get(pos + 1).map(|&n| ids[n]);
-            // The jump the trace goes on to `next` through: the block's last to it.
-            let ran = &block.instructions[..runs_to(&block.instructions)];
-            let flow = next.and_then(|next| ran.iter().rposition(|res| jump_targets(res).contains(&next)));
-            let targets = || ran.iter().flat_map(jump_targets);
-            let back = targets().any(|target| position(target).is_some_and(|at| at <= pos));
-            let continues = if next.is_none() && !back {
-                targets().min_by_key(|target| (std::cmp::Reverse(self.jctx.edges.recent(ids[b], *target)), target.0))
-            } else {
-                None
-            };
-            // Whether the edge into the block enters more frequent code.
-            let rise = loops.entered(if pos == 0 { from } else { Some(trace[pos - 1]) }, b);
-            starts.push(steps.len());
-            steps.push(Step::Start {
-                rise: rise.map(|(reads, writes)| Rise { reads, writes }),
-                equal: self.equal_slots(ids[b], offsets[b]),
-                live: live_in[b],
-            });
-            let mut of = vec![None; block.instructions.len()];
-            let mut offset = offsets[b];
-            let mut dies = None;
-            for (off, res) in block.instructions[..runs_to(&block.instructions)].iter().enumerate() {
-                if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
-                    steps.push(Step::Kill(slots_from(end, offset)));
-                }
-                dies = results_end(&block.instructions, off).or(dies);
-                let at = offset;
-                offset = offset_past(res, offset);
-                match res {
-                    Residual::ExecWindow(_) | Residual::GuardDynamic(_) if !skips[b][off].is_empty() => {
-                        let w = windows[b][off].as_ref().expect("a window op");
-                        // See Note [Window memory].
-                        if let Some(cells) = w.cells() {
-                            steps.push(Step::Store(cell_homes(&cells, at)));
-                        }
-                        of[off] = Some(steps.len());
-                        steps.push(Step::Op(Framed::new(&**w, at), skips[b][off].clone()));
-                        if let Some(cells) = w.cells().filter(|cells| cells.access == Access::Write) {
-                            steps.push(Step::Kill(cell_homes(&cells, at)));
-                        }
-                    }
-                    Residual::Emit(e) => {
-                        of[off] = Some(steps.len());
-                        steps.push(Step::Op(Framed::emitted(&**e, at), SmallVec::new()));
-                    }
-                    res if inline_guard(res) => steps.push(Step::Read(guarded_slot(res) + at)),
-                    Residual::Inline { .. } if !skips[b][off].is_empty() => {
-                        of[off] = Some(steps.len());
-                        steps.push(Step::Op(Framed::new(&**windows[b][off].as_ref().expect("a window op"), at), skips[b][off].clone()));
-                        steps.push(Step::Kill(inline_kills(res, at)));
-                    }
-                    res if keeps_frame(res) => {}
-                    Residual::Enter(_) | Residual::Leave(_) => {}
-                    Residual::GuardWitness { .. } => {}
-                    Residual::Jump(_) | Residual::PatchableJump(_) | Residual::Select(_) | Residual::Branch { .. } => {
-                        if Some(off) == flow {
-                            steps.push(Step::Continue);
-                        }
-                        for target in jump_targets(res) {
-                            if Some(off) == flow && Some(target) == next {
-                                continue;
-                            }
-                            match position(target).filter(|&at| at <= pos) {
-                                Some(at) => steps.push(Step::Back(starts[at])),
-                                None => {
-                                    let hot = Some(target) == continues;
-                                    leaving.push((steps.len(), ids[b], target));
-                                    steps.push(Step::Exit { hot, reads: reads(ids[b], target, hot) });
-                                }
-                            }
-                        }
-                    }
-                    Residual::Thunk(_) | Residual::Tripped(_) => steps.push(Step::Leave),
-                    _ => steps.push(Step::Flush),
-                }
-            }
-            step_of.push(of);
-        }
-        // The trace's steps' blocks and residuals, for the planner's trace events.
+        // The region's blocks, which of them head loops, and its traces, for `just trace-sql`.
         #[cfg(feature = "tracing")]
-        let traced = {
-            static TRACES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-            let id = TRACES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-            let line = self.jctx.traced_line;
-            for (pos, &b) in trace.iter().enumerate() {
-                let (block, pc) = (ids[b].0, self.blocks[ids[b].0].pc);
-                let ops = step_of[pos].iter().enumerate().filter_map(|(off, step)| Some((off, (*step)?)));
-                for (off, step) in std::iter::once((usize::MAX, starts[pos])).chain(ops) {
-                    crate::tracing::instant("alloc", "step", &[
-                        ("trace", id.into()),
-                        ("step", step.into()),
-                        ("line", line.into()),
-                        ("block", block.into()),
-                        ("pc", pc.into()),
-                        ("off", off.into()),
-                    ]);
-                }
+        {
+            let headers: Vec<usize> = region.loop_headers().collect();
+            for (b, &block) in ids.iter().enumerate() {
+                let edges = region.succs(b).iter().map(|&to| format!("{}:{}", ids[to].0, region.edge(b, to))).collect::<Vec<_>>().join(" ");
+                crate::tracing::instant("jit", "region_block", &[
+                    ("region", entry.0.into()),
+                    ("block", block.0.into()),
+                    ("pc", self.blocks[block.0].pc.into()),
+                    ("weight", region.blocks[b].weight.into()),
+                    ("edges", edges.as_str().into()),
+                    ("header", u64::from(headers.contains(&b)).into()),
+                ]);
             }
-            id
-        };
-        #[cfg(not(feature = "tracing"))]
-        let traced = 0;
-        let plan = plan_trace(&steps, ALLOCATED, hint, traced);
-        let exits = leaving.into_iter().filter_map(|(step, from, target)| Some((from, target, plan.exits[step].clone()?))).collect();
-        let placed = |of: &[Option<usize>]| of.iter().map(|step| step.map(|step| (plan.skips[step] as u8, Packed::pack(&plan.windows[step])))).collect();
-        let planned = trace
-            .iter()
-            .enumerate()
-            .map(|(pos, &b)| {
-                let start = starts[pos];
-                let Step::Start { rise, equal, .. } = &steps[start] else { unreachable!("a block's first step is its start") };
-                let rises = !plan.trivial && rise.is_some();
-                (ids[b], BlockPlan { entry: Packed::pack(&plan.windows[start]), unboxed: plan.unboxed[start].clone(), dirty: plan.dirty[start], rises, equal: equal.clone(), placed: placed(&step_of[pos]), live: live_in[b] })
-            })
-            .collect();
-        (planned, exits)
-    }
-
-    /// The class of each window slot's value in block `id`'s context, whose frame is at `offset`.
-    /// A block that isn't a version has none. See Note [Window allocation].
-    fn equal_slots(&self, id: BlockId, offset: usize) -> Equal {
-        let Some(ctx) = &self.blocks[id.0].context else { return Equal::default() };
-        (0..offset + ctx.types.len()).map(|slot| slot.checked_sub(offset).and_then(|slot| ctx.values.slot_class(slot as u16))).collect()
+            for (at, trace) in traces.iter().enumerate() {
+                let blocks = trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ");
+                crate::tracing::instant("jit", "trace", &[("region", entry.0.into()), ("trace", at.into()), ("blocks", blocks.as_str().into())]);
+            }
+        }
     }
 
     /// JIT compile one block, returning the JIT code offset and optionally the next block to
