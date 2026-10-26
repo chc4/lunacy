@@ -190,8 +190,10 @@ impl Policy {
 
 // Note [Future use]
 // ~~~~~~~~~~~~~~~~~
-// A trace's future use is the slots it, or the hot code it goes on into, reads
-// before writing them: the values worth keeping in the window at its start.
+// A trace's future use is the slots it, or the hot code it goes on into, uses:
+// reads, or overwrites. They are the values worth keeping in the window at its
+// start, one read to read it from a register, and one overwritten to carry it
+// dirty round a loop (below).
 // Each block goes on into its trace's next block, and a trace's last block into
 // its most frequent successor in the region, which may be in the middle of
 // another trace. So the hot path is followed across traces, round a loop even
@@ -216,8 +218,11 @@ impl Policy {
 //
 // A value written on the hot path into a block, with no flush after the write,
 // comes into the block dirty, and its hint says it is written. A loop's header
-// can then keep such a value dirty in its entry window, rather than store it on
-// every edge round the loop.
+// carries in dirty, in its entry window, every value its future use says is
+// written, which round a loop is what its own body writes, so that the edge
+// round the loop stores none of them. That includes a value the loop overwrites
+// before reading it, which the header keeps though its trace doesn't read it
+// there.
 
 /// What a value the hot path carries is known by, shared by its future uses. See Note [Future
 /// use].
@@ -376,13 +381,15 @@ impl Region {
         for event in events[..end].iter().rev() {
             match event {
                 Event::Read(slot) => uses(&mut live, *slot),
-                // The value it kills goes on dirty into what follows.
+                // The value it kills goes on dirty into what follows, and the value it overwrites
+                // is a use of its own.
                 Event::Write(slot) => {
                     if let Some((_, hint)) = live.hints.iter().find(|&&(s, _)| s == *slot) {
                         hint.written.set(true);
                     }
                     live.slots.remove(*slot);
                     live.hints.retain(|&(s, _)| s != *slot);
+                    uses(&mut live, *slot);
                 }
                 Event::Flush => live = FutureUse::default(),
                 Event::Exit(slots) if on.is_none() => slots.iter().for_each(|slot| uses(&mut live, slot)),
@@ -626,7 +633,7 @@ mod tests {
         slots
     }
 
-    /// A block's future use is what it reads before writing, then what the block it goes on into
+    /// A block's future use is what it reads or overwrites, then what the block it goes on into
     /// does; a flush ends it, and an exit leaving the region uses what its target wants.
     #[test]
     fn future_use_follows_the_trace() {
@@ -634,7 +641,7 @@ mod tests {
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0, 1]]);
         let future = r.future_uses(&traces);
-        assert_eq!(future[1].slots, slots(&[2, 8]));
+        assert_eq!(future[1].slots, slots(&[1, 2, 8]));
         assert_eq!(future[0].slots, slots(&[1, 2, 8]));
         // 0 carries 2 and 8 into 1; 1 is read in 0 alone.
         assert!(Rc::ptr_eq(hint(&future, 0, 2), hint(&future, 1, 2)));
@@ -670,6 +677,19 @@ mod tests {
         let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), F, E(1)]], &[]);
         let future = r.future_uses(&r.traces(Policy::Unidirectional));
         assert!(!hint(&future, 1, 5).written.get());
+    }
+
+    /// A slot a loop's header overwrites before its body reads it is a future use of the header,
+    /// the value carried round the loop, which comes in written.
+    #[test]
+    fn a_slot_overwritten_round_a_loop_comes_in_written() {
+        // 0 enters the loop 1 -> 2 -> 1: 1 writes 5 then reads 2, 2 reads 5.
+        let r = region(&[&[E(1)], &[W(5), R(2), E(2)], &[R(5), E(1)]], &[]);
+        let future = r.future_uses(&r.traces(Policy::Unidirectional));
+        assert_eq!(future[1].slots, slots(&[2, 5]));
+        assert!(Rc::ptr_eq(hint(&future, 1, 5), hint(&future, 2, 5)));
+        assert!(hint(&future, 1, 5).written.get());
+        assert!(!hint(&future, 1, 2).written.get());
     }
 
     /// Traces are planned hottest first, by their hottest block.
