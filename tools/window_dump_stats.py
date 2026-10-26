@@ -13,7 +13,8 @@ swamp the rest. With `--blocks`, it lists each hot block's counts in
 every dump side by side instead (every block's, with `--all`), where they
 differ. With `--kinds`, it totals the code by what emitted it in each dump. A
 jump to the block after its own in a trace, and a jump back to a block of its
-own trace, count apart from the other jumps, by the dump's `traces` lines. With `--ops`,
+own trace, count apart from the other jumps, by the dump's `traces` lines.
+With `--ops`,
 it lists how often each window op ran (a residual `window(Op, ...)` or
 `guard_dynamic(Op, ...)`, counted by its `op at` line) in each dump side by
 side, most changed first. With `--residuals`, it lists each kind of residual

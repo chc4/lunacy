@@ -49,30 +49,29 @@ use crate::window::{Access, Window, WINDOW};
 // transfers the window to that one ([`WindowAlloc::transfer`]): dirty values
 // the target doesn't carry dirty and that are live into it are stored, then
 // its registers are filled as one parallel move. A block's entry window has
-// dirty the slots planned dirty and those the first jump to it that is
-// compiled brings dirty, except a loop header's, which has dirty exactly the
-// slots the loop writes, as its back edge
-// brings them: the back edge doesn't store them every iteration, and the jump
-// into the loop stores the rest once, rather than the body whenever it drops
-// them.
+// dirty the slots planned dirty and those the first compiled jump to it brings
+// dirty. A loop header's has dirty exactly the slots the loop writes, as its
+// back edge brings them. So the back edge doesn't store them every iteration,
+// and the jump into the loop stores the rest once, rather than the body
+// whenever it drops them.
 // The entry stub, for a block entered from the interpreter, loads its window
 // from the stack.
 
 // Note [Parallel moves]
 // ~~~~~~~~~~~~~~~~~~~~~
 // A parallel move fills distinct destination registers all at once, each with a
-// value: one that registers hold, or a slot's stack home. A value may be held
-// by several registers and wanted by several destinations. The destinations
-// wanting one value are a class, and one of them is its representative: one
-// already holding the value if there is one.
+// value that registers hold or with a slot's stack home. A value may be held by
+// several registers and wanted by several destinations. The destinations
+// wanting one value are a class. Its representative is a destination already
+// holding the value, if there is one.
 //
 // The representatives are filled first, each from any location still holding
 // its value, preferring one in the form it wants. One waits while it holds the
 // last copy of a value whose own representative isn't filled yet. When every
 // one waits, what is left is cycles (Rideau, Serpette & Leroy, "Tilting at
 // windmills with Coq"; https://compiler.club/parallel-moves/), and one is broken
-// by copying such a last copy aside: into another destination of its own value,
-// which wants it anyway, or failing one into `SCRATCH`. Loads read no
+// by copying such a last copy aside. The copy goes into another destination of
+// its own value, which wants it anyway, or else into `SCRATCH`. Loads read no
 // register, so they are never on a cycle. Then every other destination is
 // copied from a location holding its value, register to register. `SCRATCH`
 // holds one value at a time: filling doesn't stall again until a cycle broken
@@ -256,10 +255,10 @@ impl std::fmt::Display for Cache {
 }
 
 impl Cache {
-    /// A block's entry window: `regs`, those of `unboxed` unboxed, each register also naming the
-    /// slots `equal` says hold its slot's value. `from` is the window of the first jump to the
-    /// block. A slot is dirty if it is dirty in `from` or planned dirty in `dirty`. A clean value
-    /// marked dirty is only stored again, so any slot can be.
+    /// A block's entry window. Each register of `regs` holds its slot's value, unboxed if
+    /// `unboxed` says so, and also names the slots `equal` says hold that value. `from` is the
+    /// window of the first jump to the block. A slot is dirty if it is dirty in `from` or planned
+    /// dirty in `dirty`. A clean value marked dirty is only stored again, so any slot can be.
     pub fn entry(regs: Placement, unboxed: &BitSet, from: &Cache, dirty: &Slots, equal: &[Option<u32>]) -> Cache {
         let mut entry = Cache::default();
         entry.hold(&regs, |reg, _| unboxed.contains(reg));
@@ -458,10 +457,10 @@ impl WindowAlloc {
         &self.cache
     }
 
-    /// Leave the window's current contents for a block expecting `to`, with `live` the slots live
-    /// into it: store the dirty values `to` doesn't carry dirty that are live, then fill its
-    /// registers (see Note [Window allocation]). The window itself is unchanged, for the paths that don't take
-    /// this edge.
+    /// Leave the window's current contents for a block expecting `to`, whose live slots are
+    /// `live`. The live dirty values that `to` doesn't carry dirty are stored, then its registers
+    /// are filled. The window itself is unchanged, for the paths that don't take this edge. See
+    /// Note [Window allocation].
     pub fn transfer(&self, to: &Cache, live: &Slots) -> SmallVec<[Emit; 16]> {
         let now = &self.cache;
         let mut emits: SmallVec<[Emit; 16]> = now
@@ -726,11 +725,11 @@ impl WindowAlloc {
 //
 // One window is planned along the whole trace. A block continuing the trace
 // is entered with the window of the jump into it as it is, so that jump needs
-// no code. Its entry window also leaves out clean values of no further worth and a value's copies
-// in other registers. A slot naming a value with another slot takes a
-// register of its own unless the block's context knows the two equal. The
-// code after that jump in the block before is another path, which plans from
-// the same window and doesn't reach the block.
+// no code. Its entry window also leaves out clean values of no further worth
+// and a value's copies in other registers. A slot naming a value with another
+// slot takes a register of its own unless the block's context knows the two
+// equal. The code after that jump in the block before is another path, which
+// plans from the same window and doesn't reach the block.
 // The trace's head starts from a hint, as the thesis's inter-trace hints: the
 // window an edge from a trace planned earlier leaves into it, or the window of
 // a thunk linked into the region's entry. Its entry window is the hint less
@@ -1302,9 +1301,8 @@ fn place(alloc: &WindowAlloc, ahead: &Ahead, step: usize, op: &Framed, usable: &
             want[reg] = Some(slot);
         }
     }
-    // A kept value only in the run moves out, to an empty register or one whose value another
-    // register keeps if there is one, else over a clean value, else over a dirty one, which is
-    // stored.
+    // A kept value only in the run moves out, to the register outside the run cheapest to give up.
+    // A dirty value given up is stored.
     let cost = |reg: usize, want: &Placement| match now.regs[reg] {
         None => 0,
         Some(_) if now.copied(reg, |other| !run.contains(&other) && want[other].is_none_or(|slot| now.value(slot) == now.regs[other])) => 0,
@@ -1334,9 +1332,7 @@ fn place_free(alloc: &WindowAlloc, ahead: &Ahead, step: usize, op: &Framed) -> (
     let worth = |value: u32| now.named(value).filter_map(|slot| ahead.worth(slot, step, now.dirty.contains(&slot))).min();
     let dirty = |value: u32| now.named(value).any(|slot| now.dirty.contains(&slot));
     let mut want: Placement = [None; WINDOW];
-    // The cheapest register to take: an empty one or one whose value another register keeps, then
-    // one holding a worthless value, then the least valuable. A clean value goes before a dirty one
-    // worth as much.
+    // The cheapest register to take. A clean value goes before a dirty one worth as much.
     let free = |want: &Placement, taken: &[usize]| {
         (0..width)
             .filter(|reg| want[*reg].is_none() && !taken.contains(reg))
@@ -1898,19 +1894,16 @@ mod tests {
         }
     }
 
-    /// Random traces of ops over up to six slots, with block starts (some
-    /// entered by a rising edge), jumps back to them, flushes, inline guards
-    /// and exits, some ops taking some operands unboxed, in windows of 5 to 8
-    /// registers, run as the JIT runs a planned
-    /// trace: each op reconciled to its planned window, each block entered
-    /// through a transfer from the window at the jump into it, each jump back's transfer
-    /// into its target's checked, and each exit's stores. The trace starts
-    /// from a window with dirty slots, and each exit is also followed through
-    /// a trivial trace, to its thunk's exit and to a block the thunk is linked
-    /// into. Every op reads current values, no write is lost, and the stack
-    /// ends current. The steps after a jump into the next block run as
-    /// another path, and the jump into a block continuing its trace loads and
-    /// converts nothing.
+    /// Random traces of ops over up to six slots, in windows of 5 to 8 registers, run as the JIT
+    /// runs a planned trace. They have block starts, some entered by a rising edge, jumps back to
+    /// them, flushes, inline guards and exits, and some ops take some operands unboxed. Each op is
+    /// reconciled to its planned window, each block is entered through a transfer from the window
+    /// at the jump into it, and each jump back's transfer and each exit's stores are checked. The
+    /// trace starts from a window with dirty slots, and each exit is also followed through a
+    /// trivial trace, to its thunk's exit and to a block the thunk is linked into. Every op reads
+    /// current values, no write is lost, and the stack ends current. The steps after a jump into
+    /// the next block run as another path, and the jump into a block continuing its trace loads
+    /// and converts nothing.
     #[test]
     fn random_traces() {
         let mut rng = Rng(0x2545f4914f6cdd1d);
@@ -2340,9 +2333,9 @@ mod tests {
         (scratch, emits.len())
     }
 
-    /// A cycle with no other destination of its values to copy one aside into goes through the
-    /// scratch of a half: between general registers, between XMM registers, and between the halves
-    /// of two registers, unboxing one into the other while boxing it back.
+    /// A cycle with no other destination of its values to copy one aside into goes through
+    /// `SCRATCH`, in either half of the registers, and across halves, unboxing one value while
+    /// boxing the other.
     #[test]
     fn parallel_move_cycle() {
         let w = |reg| Loc { reg, unboxed: false };

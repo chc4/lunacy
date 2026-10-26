@@ -15,17 +15,17 @@ use smallvec::SmallVec;
 // computed here, and every edge other than one between consecutive blocks of a
 // trace is resolved at its jump.
 //
-// Liveness is of stack slots, the variables: a slot is live at a point if its
-// value may be used later, from a register or from its stack home. A flush, an
+// Liveness is of stack slots. A slot is live at a point if its value may be used
+// later, from a register or from its stack home. A flush, an
 // exit to the interpreter and an edge leaving the region may read any slot's
 // stack home, so every slot is live before one. Whether a live value is kept in
 // a register is the allocator's choice, by how far off its next use is.
 // It is one backward pass over the region in postorder, then for each loop (a
 // retreating edge whose target dominates its source) adding what is live into
 // the loop's header to every block of the loop. Slots aren't SSA values, so a
-// slot redefined inside a loop is marked live across all of it: an
-// over-approximation, which costs only register pressure since every slot has
-// its stack home. A region with a retreating edge whose target doesn't
+// slot redefined inside a loop is marked live across all of it. That
+// over-approximates, and costs only register pressure, since every slot has its
+// stack home. A region with a retreating edge whose target doesn't
 // dominate its source is irreducible; every block of it gets every slot the
 // region uses.
 
@@ -289,10 +289,10 @@ pub fn block_live_in(events: &[Event], live_in: impl Fn(usize) -> Slots) -> Slot
 pub enum Policy {
     /// Every block its own trace, allocated in postorder.
     SingleBlock,
-    /// Start at a block whose predecessors are all in traces (at first the
-    /// entry; the most frequent otherwise), and append the most frequent
-    /// successor while it isn't in a trace or across a retreating edge. See
-    /// Note [Most frequent edge].
+    /// Start at the entry, then at the most frequent block whose predecessors
+    /// are all in traces, and append the most frequent successor while it
+    /// isn't in a trace or across a retreating edge. See Note [Most frequent
+    /// edge].
     Unidirectional,
     /// Start at the most frequent block not in a trace, prepend its most
     /// frequent predecessor (not across a retreating edge) while it isn't in a
@@ -402,9 +402,9 @@ mod tests {
     use super::*;
 
     /// A block reading, writing and jumping as `events` say, with hotness 0 unless `hot` says
-    /// otherwise (lower is hotter), and its index as its id. A block's weight is the higher the
-    /// hotter it is, and an edge's the sum of its blocks': the heaviest edge out of a block goes to
-    /// its hottest successor, and the heaviest into it comes from its hottest predecessor.
+    /// otherwise (lower is hotter), and its index as its id. A hotter block weighs more, and an
+    /// edge weighs the sum of its two blocks. So a block's heaviest edge out goes to its hottest
+    /// successor, and its heaviest edge in comes from its hottest predecessor.
     fn region(blocks: &[&[Event]], hot: &[(usize, usize)]) -> Region {
         let weight = |b: usize| 1000 - hot.iter().find(|(x, _)| *x == b).map_or(0, |&(_, h)| h) as u64;
         Region::new(

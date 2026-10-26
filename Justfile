@@ -20,9 +20,9 @@ BENCH_LOCK := env_var_or_default("LUNACY_BENCH_LOCK", "/tmp/lunacy-bench.lock")
 # build fails to allocate instead of exhausting the machine's memory.
 MEM_CAP := env_var_or_default("LUNACY_MEM_CAP", "8589934592")
 CAP := "prlimit --as=" + MEM_CAP
-# The prefix of a timed command: the lock, pinned to `CPU`, under the memory cap.
+# A timed command holds the lock, runs pinned to `CPU`, and is under the memory cap.
 TIMED := "flock " + BENCH_LOCK + " taskset -c " + CPU + " " + CAP
-# The prefix of a sampled command: the lock, under the memory cap.
+# A sampled command holds the lock and is under the memory cap.
 SAMPLED := "flock " + BENCH_LOCK + " " + CAP
 # The prefix of a build, test or other run that loads the machine without
 # measuring: the lock shared, so that any number run together, but none while a
