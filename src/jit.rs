@@ -2673,9 +2673,15 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             let headers: Vec<usize> = region.loop_headers().collect();
             let future = region.future_uses(&traces);
             let listed = |slots: &Slots| slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(" ");
+            // Each hint by the order it is first seen in.
+            let mut hint_ids: HashMap<*const std::cell::Cell<Option<usize>>, usize, FxBuildHasher> = HashMap::default();
             for (b, &block) in ids.iter().enumerate() {
                 let edges = region.succs(b).iter().map(|&to| format!("{}:{}", ids[to].0, region.edge(b, to))).collect::<Vec<_>>().join(" ");
-                let uses = listed(&future[b]);
+                let uses = listed(&future[b].slots);
+                let hints = future[b].hints.iter().map(|(slot, hint)| {
+                    let next = hint_ids.len();
+                    format!("{slot}:{}", hint_ids.entry(Rc::as_ptr(hint)).or_insert(next))
+                }).collect::<Vec<_>>().join(" ");
                 let events = region.blocks[b].events.iter().map(|event| match event {
                     Event::Read(slot) => format!("r{slot}"),
                     Event::Write(slot) => format!("w{slot}"),
@@ -2692,13 +2698,24 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ("edges", edges.as_str().into()),
                     ("header", u64::from(headers.contains(&b)).into()),
                     ("future", uses.as_str().into()),
+                    ("hints", hints.as_str().into()),
                     ("events", events.as_str().into()),
                 ]);
             }
+            let mut visit = vec![0; traces.len()];
+            for (rank, t) in region.visiting_order(&traces).enumerate() {
+                visit[t] = rank;
+            }
             for (at, trace) in traces.iter().enumerate() {
                 let blocks = trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ");
-                let uses = listed(&future[trace[0]]);
-                crate::tracing::instant("jit", "trace", &[("region", entry.0.into()), ("trace", at.into()), ("blocks", blocks.as_str().into()), ("future", uses.as_str().into())]);
+                let uses = listed(&future[trace[0]].slots);
+                crate::tracing::instant("jit", "trace", &[
+                    ("region", entry.0.into()),
+                    ("trace", at.into()),
+                    ("blocks", blocks.as_str().into()),
+                    ("future", uses.as_str().into()),
+                    ("visit", visit[at].into()),
+                ]);
             }
         }
     }

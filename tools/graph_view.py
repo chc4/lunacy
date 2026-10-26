@@ -315,14 +315,15 @@ def first_region(tp):
     region = entries[0].region
     blocks = [dict(block=r.block, pc=r.pc, weight=r.weight, header=bool(r.header),
                    edges=[(int(t), int(w)) for t, w in (e.split(':') for e in (r.edges or '').split())],
-                   future=[int(slot) for slot in (r.future or '').split()])
-              for r in tp.query(f'SELECT block, pc, weight, header, edges, future FROM jit_region_block WHERE region = {region} ORDER BY ts')]
-    rows = list(tp.query(f'SELECT trace, blocks, future FROM jit_trace WHERE region = {region} ORDER BY trace'))
+                   future=[int(slot) for slot in (r.future or '').split()], hints=r.hints or '')
+              for r in tp.query(f'SELECT block, pc, weight, header, edges, future, hints FROM jit_region_block WHERE region = {region} ORDER BY ts')]
+    rows = list(tp.query(f'SELECT trace, blocks, future, visit FROM jit_trace WHERE region = {region} ORDER BY trace'))
     traces = [[int(b) for b in r.blocks.split()] for r in rows]
     futures = [[int(slot) for slot in (r.future or '').split()] for r in rows]
+    visits = [r.visit for r in rows]
     tier_up = next(iter(tp.query(f'SELECT entered_from, recent, forced FROM jit_tier_up WHERE block = {region} ORDER BY ts LIMIT 1')), None)
     compile_ = next(iter(tp.query(f'SELECT source, line FROM jit_compile WHERE block_id = {region} ORDER BY ts LIMIT 1')), None)
-    return dict(region=region, blocks=blocks, traces=traces, futures=futures,
+    return dict(region=region, blocks=blocks, traces=traces, futures=futures, visits=visits,
                 tier_up=None if tier_up is None else dict(source=tier_up.entered_from, recent=tier_up.recent, forced=bool(tier_up.forced)),
                 function=None if compile_ is None or compile_.source is None else f'{compile_.source}:{compile_.line}')
 
@@ -347,7 +348,7 @@ def region_dot(region):
         for b in trace:
             block = blocks[b]
             label = f'{b}\\npc {block["pc"]} · {block["weight"]}' + ('\\nloop header' if block['header'] else '')
-            extra = f', tooltip="future use: {" ".join(map(str, block["future"])) or "none"}"'
+            extra = f', tooltip="future use (slot:hint): {block["hints"] or "none"}"'
             extra += ', peripheries=2' if block['header'] else ''
             extra += ', penwidth=2.2' if b == region['region'] else ''
             lines.append(f'    b{b} [label="{label}"{extra}];')
@@ -520,7 +521,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
       const li = document.createElement("li"), sw = document.createElement("span"), text = document.createElement("span");
       sw.className = "swatch"; sw.style.background = colors[at % colors.length];
       const future = run.futures[at].length ? run.futures[at].join(" ") : "none";
-      text.textContent = "trace " + at + ": " + trace.join(" ") + "  \u00b7  future use: " + future;
+      text.textContent = "trace " + at + " (visit " + run.visits[at] + "): " + trace.join(" ") + "  \u00b7  future use: " + future;
       li.append(sw, text); list.append(li);
     });
     view.innerHTML = run.svg;

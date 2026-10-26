@@ -1,6 +1,10 @@
 //! Traces over a compiled region, and the liveness of stack slots across it,
 //! for the window allocator. See Note [Trace register allocation].
 
+use std::cell::Cell;
+use std::collections::BinaryHeap;
+use std::rc::Rc;
+
 use smallvec::SmallVec;
 
 // Note [Trace register allocation]
@@ -308,6 +312,33 @@ impl Policy {
 // is worth loading registers for, even the edge round a loop. An exit is a use
 // only where a trace leaves the region: the slots the block it jumps to wants in
 // registers.
+//
+// A value's future uses share one register hint, so that whichever trace is
+// planned first chooses where the value is kept and the others keep it there.
+// A slot's future use at a block's start is the same value as at the start of
+// the block it goes on into when the block neither writes the slot nor flushes
+// on the way, so a value carried round a loop, or into a join from several
+// blocks, has one hint. A hint says where a value is worth keeping, not where
+// it must be: other values may use the register, but are best kept out of it
+// before the value's use.
+
+/// The window register a value the hot path carries is hinted to, shared by its future uses. See
+/// Note [Future use].
+pub type Hint = Rc<Cell<Option<usize>>>;
+
+/// A block's future use from its start.
+#[derive(Clone, Default)]
+pub struct FutureUse {
+    pub slots: Slots,
+    /// Each of `slots`, in order, with its value's hint.
+    pub hints: Vec<(usize, Hint)>,
+}
+
+impl FutureUse {
+    pub fn hint(&self, slot: usize) -> Option<&Hint> {
+        self.hints.binary_search_by_key(&slot, |&(s, _)| s).ok().map(|at| &self.hints[at].1)
+    }
+}
 
 impl Region {
     /// The weight of the edge from block `from` to block `to`: none if it has none.
@@ -386,17 +417,15 @@ impl Region {
     }
 
     /// The future use of each block of `traces`, from it on. See Note [Future use].
-    pub fn future_uses(&self, traces: &[Vec<usize>]) -> Vec<Slots> {
+    pub fn future_uses(&self, traces: &[Vec<usize>]) -> Vec<FutureUse> {
         let next = self.continuations(traces);
-        let mut future = vec![Slots::default(); self.blocks.len()];
+        let mut future: Vec<FutureUse> = (0..self.blocks.len()).map(|_| FutureUse::default()).collect();
         loop {
             let mut changed = false;
             for &b in traces.iter().rev().flat_map(|trace| trace.iter().rev()) {
                 let computed = self.block_future_use(b, next[b], &future);
-                if computed != future[b] {
-                    future[b] = computed;
-                    changed = true;
-                }
+                changed |= computed.slots != future[b].slots;
+                future[b] = computed;
             }
             if !changed {
                 return future;
@@ -405,22 +434,52 @@ impl Region {
     }
 
     /// The future use of block `b`, going on into `next`, or leaving the region if none, given what
-    /// `future` has for the blocks after it.
-    fn block_future_use(&self, b: usize, next: Option<usize>, future: &[Slots]) -> Slots {
+    /// `future` has for the blocks after it and for `b` so far.
+    fn block_future_use(&self, b: usize, next: Option<usize>, future: &[FutureUse]) -> FutureUse {
         let events = &self.blocks[b].events;
         // The block goes on at its last jump into `next`; its code after that jump is the cold path.
         let on = next.and_then(|n| events.iter().rposition(|event| *event == Event::Edge(n)).map(|at| (n, at)));
-        let (mut live, end) = on.map_or((Slots::default(), events.len()), |(n, at)| (future[n], at));
+        let (mut live, end) = on.map_or((FutureUse::default(), events.len()), |(n, at)| (future[n].clone(), at));
+        // A slot the block goes on into with keeps that block's hint; one it adds keeps its own.
+        let uses = |live: &mut FutureUse, slot: usize| {
+            if !live.slots.contains(slot) {
+                live.slots.insert(slot);
+                live.hints.push((slot, future[b].hint(slot).cloned().unwrap_or_default()));
+            }
+        };
         for event in events[..end].iter().rev() {
             match event {
-                Event::Read(slot) => live.insert(*slot),
-                Event::Write(slot) => live.remove(*slot),
-                Event::Flush => live = Slots::default(),
-                Event::Exit(slots) if on.is_none() => live.union(slots),
+                Event::Read(slot) => uses(&mut live, *slot),
+                Event::Write(slot) => {
+                    live.slots.remove(*slot);
+                    live.hints.retain(|&(s, _)| s != *slot);
+                }
+                Event::Flush => live = FutureUse::default(),
+                Event::Exit(slots) if on.is_none() => slots.iter().for_each(|slot| uses(&mut live, slot)),
                 Event::Exit(_) | Event::Leave | Event::Edge(_) => {}
             }
         }
+        live.hints.sort_unstable_by_key(|&(slot, _)| slot);
         live
+    }
+
+    /// The indices of `traces` in the order they are planned: the hottest first, by their hottest
+    /// block's weight, and among equally hot ones the one whose head the depth-first walk finished
+    /// first.
+    pub fn visiting_order<'a>(&self, traces: &'a [Vec<usize>]) -> impl Iterator<Item = usize> + 'a {
+        let mut finished = vec![0; self.blocks.len()];
+        for (at, &b) in self.postorder.iter().enumerate() {
+            finished[b] = at;
+        }
+        let mut heap: BinaryHeap<_> = traces
+            .iter()
+            .enumerate()
+            .map(|(t, trace)| {
+                let weight = trace.iter().map(|&b| self.blocks[b].weight).max().expect("a trace has a block");
+                (weight, std::cmp::Reverse(finished[trace[0]]), t)
+            })
+            .collect();
+        std::iter::from_fn(move || heap.pop().map(|(_, _, t)| t))
     }
 }
 
@@ -699,8 +758,37 @@ mod tests {
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0, 1]]);
         let future = r.future_uses(&traces);
-        assert_eq!(future[1], slots(&[2, 8]));
-        assert_eq!(future[0], slots(&[1, 2, 8]));
+        assert_eq!(future[1].slots, slots(&[2, 8]));
+        assert_eq!(future[0].slots, slots(&[1, 2, 8]));
+        // 0 carries 2 and 8 into 1; 1 is read in 0 alone.
+        assert!(Rc::ptr_eq(hint(&future, 0, 2), hint(&future, 1, 2)));
+        assert!(Rc::ptr_eq(hint(&future, 0, 8), hint(&future, 1, 8)));
+        assert!(!Rc::ptr_eq(hint(&future, 0, 2), hint(&future, 0, 8)));
+    }
+
+    fn hint(future: &[FutureUse], b: usize, slot: usize) -> &Hint {
+        future[b].hint(slot).expect("a future use of the slot")
+    }
+
+    /// A slot written before the block it goes on into reads it holds another value there, with a
+    /// hint of its own.
+    #[test]
+    fn a_write_starts_a_value_of_its_own() {
+        let r = region(&[&[R(1), W(1), E(1)], &[R(1)]], &[]);
+        let future = r.future_uses(&r.traces(Policy::Unidirectional));
+        assert_eq!(future[0].slots, slots(&[1]));
+        assert_eq!(future[1].slots, slots(&[1]));
+        assert!(!Rc::ptr_eq(hint(&future, 0, 1), hint(&future, 1, 1)));
+    }
+
+    /// Traces are planned hottest first, by their hottest block.
+    #[test]
+    fn the_hottest_trace_is_visited_first() {
+        // 0 -> 1 -> 2 -> 1, and 2 out to 3, colder; the loop's blocks are the hottest.
+        let r = region(&[&[E(1)], &[R(5), E(2)], &[R(6), E(1), E(3)], &[R(7)]], &[(0, 30), (1, 0), (2, 0), (3, 60)]);
+        let traces = r.traces(Policy::Unidirectional);
+        assert_eq!(traces, vec![vec![0], vec![1, 2], vec![3]]);
+        assert_eq!(r.visiting_order(&traces).collect::<Vec<_>>(), vec![1, 0, 2]);
     }
 
     /// A loop split across two traces carries the uses of its whole body round it, but not the cold
@@ -710,8 +798,12 @@ mod tests {
         // 0 -> 1 -> 2 -> 1, and 2 out to 3, colder.
         let r = region(&[&[E(1)], &[R(5), E(2)], &[R(6), E(1), E(3)], &[R(7)]], &[(3, 50)]);
         let future = r.future_uses(&[vec![0, 1], vec![2], vec![3]]);
-        assert_eq!(future[0], slots(&[5, 6]));
-        assert_eq!(future[2], slots(&[5, 6]));
+        assert_eq!(future[0].slots, slots(&[5, 6]));
+        assert_eq!(future[2].slots, slots(&[5, 6]));
+        // Each value has one hint all the way round the loop, across both traces.
+        for slot in [5, 6] {
+            assert!((1..3).all(|b| Rc::ptr_eq(hint(&future, 0, slot), hint(&future, b, slot))));
+        }
     }
 
     /// A block's code after its jump into the block it goes on into is the cold path.
@@ -721,7 +813,7 @@ mod tests {
         let r = region(&[&[E(1), R(9), E(2)], &[R(4)], &[]], &[(2, 50)]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces[0], vec![0, 1]);
-        assert_eq!(r.future_uses(&traces)[0], slots(&[4]));
+        assert_eq!(r.future_uses(&traces)[0].slots, slots(&[4]));
     }
 
     /// An edge back that didn't run recently enters no loop's header, but liveness still follows it.
