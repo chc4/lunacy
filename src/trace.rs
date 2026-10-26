@@ -300,8 +300,10 @@ impl Policy {
 //
 // A flush ends every future use, as nothing after it reads a register, and a
 // block's code after its jump into the block it goes on into is the cold path,
-// which it leaves out. An exit is a use only where a trace leaves the region:
-// the slots the block it jumps to wants in registers.
+// which it leaves out. So no edge into a trace that flushes before its first use
+// is worth loading registers for, even the edge round a loop. An exit is a use
+// only where a trace leaves the region: the slots the block it jumps to wants in
+// registers.
 
 impl Region {
     /// The weight of the edge from block `from` to block `to`: none if it has none.

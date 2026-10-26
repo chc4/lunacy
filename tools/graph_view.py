@@ -22,7 +22,13 @@ trace a box around its blocks, its edges as wide as they are heavy.
 writes DIR/index.html, each TRACE a Perfetto trace named for its benchmark
 (`nbody.fxt`).
 
-Both run in the devshell, which has `dot` and `trace_processor_shell`.
+`futures` lists, for each benchmark traced in both of two directories of such
+traces, the blocks of its first region whose future use differs between them,
+and fails if any does.
+
+    tools/graph_view.py futures BEFORE AFTER
+
+They run in the devshell, which has `dot` and `trace_processor_shell`.
 """
 import argparse
 import collections
@@ -378,6 +384,32 @@ def traces(args):
     print(out / 'index.html')
 
 
+def futures(args):
+    """Each benchmark's first-region blocks whose future use differs between two `traces` runs'
+    directories, by block."""
+    sys.path.insert(0, str(Path(__file__).parent))
+    import trace_sql
+    differ = 0
+    for before_path in sorted(Path(args.before).glob('*.fxt')):
+        after_path = Path(args.after) / before_path.name
+        if not after_path.exists():
+            print(f'{before_path.stem}: no trace after')
+            continue
+        before, after = (first_region(trace_sql.connect(str(path))) for path in (before_path, after_path))
+        if before is None or after is None or before['region'] != after['region']:
+            print(f'{before_path.stem}: not the same first region')
+            differ += 1
+            continue
+        uses = {b['block']: b['future'] for b in after['blocks']}
+        changed = [(b['block'], b['future'], uses.get(b['block'])) for b in before['blocks'] if uses.get(b['block']) != b['future']]
+        print(f'{before_path.stem}: {len(before["traces"])} traces before, {len(after["traces"])} after, '
+              f'{len(changed)} of {len(before["blocks"])} blocks\' future uses differ')
+        for block, was, now in changed:
+            print(f'  block {block}: {was} before, {now} after')
+        differ += bool(changed)
+    sys.exit(1 if differ else 0)
+
+
 TRACES_PAGE = """<title>__TITLE__</title>
 <meta name="claude:viewport-fit-sides" content="cover">
 <link rel="preconnect" href="https://fonts.googleapis.com">
@@ -428,7 +460,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 
 <header>
   <h1>__TITLE__</h1>
-  <p class="lede">The first region the JIT traced in each benchmark, entered at the block an edge tiered up. Each box is a trace in the order it was built; a block shows its id, its pc and how often it ran recently. Loop headers have a double border, and edges into them are dashed. An edge is as wide as it is heavy, and a trace's own edges take its color. Each trace lists its future use, the slots its hot path reads before writing them, following each trace into its last block's hottest successor; hover a block for its own.</p>
+  <p class="lede">The first region the JIT traced in each benchmark, entered at the block an edge tiered up. Each box is a trace in the order it was built; a block shows its id, its pc and how often it ran recently. Loop headers have a double border, and edges into them are dashed. An edge is as wide as it is heavy, and a trace's own edges take its color.</p>
 </header>
 
 <div class="bar">
@@ -547,8 +579,11 @@ def main():
     t.add_argument('--out', required=True)
     t.add_argument('--title', default='Region Traces')
     t.add_argument('traces', nargs='+', help='Perfetto traces, each named for its benchmark')
+    f = modes.add_parser('futures', help='the blocks whose future use differs between two traces runs')
+    f.add_argument('before', help='a directory of Perfetto traces, each named for its benchmark')
+    f.add_argument('after')
     args = ap.parse_args()
-    {'compare': compare, 'traces': traces}[args.mode](args)
+    {'compare': compare, 'traces': traces, 'futures': futures}[args.mode](args)
 
 
 if __name__ == '__main__':

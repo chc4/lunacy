@@ -2667,6 +2667,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             for (b, &block) in ids.iter().enumerate() {
                 let edges = region.succs(b).iter().map(|&to| format!("{}:{}", ids[to].0, region.edge(b, to))).collect::<Vec<_>>().join(" ");
                 let uses = listed(&future[b]);
+                let events = region.blocks[b].events.iter().map(|event| match event {
+                    Event::Read(slot) => format!("r{slot}"),
+                    Event::Write(slot) => format!("w{slot}"),
+                    Event::Flush => "flush".into(),
+                    Event::Leave => "leave".into(),
+                    Event::Edge(to) => format!("->{}", ids[*to].0),
+                    Event::Exit(slots) => format!("exit({})", listed(slots)),
+                }).collect::<Vec<_>>().join(" ");
                 crate::tracing::instant("jit", "region_block", &[
                     ("region", entry.0.into()),
                     ("block", block.0.into()),
@@ -2675,6 +2683,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ("edges", edges.as_str().into()),
                     ("header", u64::from(headers.contains(&b)).into()),
                     ("future", uses.as_str().into()),
+                    ("events", events.as_str().into()),
                 ]);
             }
             for (at, trace) in traces.iter().enumerate() {
