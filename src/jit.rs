@@ -2672,15 +2672,17 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         {
             let headers: Vec<usize> = region.loop_headers().collect();
             let future = region.future_uses(&traces);
+            let next = region.continuations(&traces);
             let listed = |slots: &Slots| slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(" ");
             // Each hint by the order it is first seen in.
-            let mut hint_ids: HashMap<*const std::cell::Cell<Option<usize>>, usize, FxBuildHasher> = HashMap::default();
+            let mut hint_ids: HashMap<*const crate::trace::Hint, usize, FxBuildHasher> = HashMap::default();
             for (b, &block) in ids.iter().enumerate() {
                 let edges = region.succs(b).iter().map(|&to| format!("{}:{}", ids[to].0, region.edge(b, to))).collect::<Vec<_>>().join(" ");
                 let uses = listed(&future[b].slots);
                 let hints = future[b].hints.iter().map(|(slot, hint)| {
-                    let next = hint_ids.len();
-                    format!("{slot}:{}", hint_ids.entry(Rc::as_ptr(hint)).or_insert(next))
+                    let fresh = hint_ids.len();
+                    let written = if hint.written.get() { "w" } else { "" };
+                    format!("{slot}:{}{written}", hint_ids.entry(Rc::as_ptr(hint)).or_insert(fresh))
                 }).collect::<Vec<_>>().join(" ");
                 let events = region.blocks[b].events.iter().map(|event| match event {
                     Event::Read(slot) => format!("r{slot}"),
@@ -2699,6 +2701,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ("header", u64::from(headers.contains(&b)).into()),
                     ("future", uses.as_str().into()),
                     ("hints", hints.as_str().into()),
+                    ("next", next[b].map_or_else(String::new, |n| ids[n].0.to_string()).as_str().into()),
                     ("events", events.as_str().into()),
                 ]);
             }

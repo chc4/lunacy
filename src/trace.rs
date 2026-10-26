@@ -321,21 +321,32 @@ impl Policy {
 // blocks, has one hint. A hint says where a value is worth keeping, not where
 // it must be: other values may use the register, but are best kept out of it
 // before the value's use.
+//
+// A value written on the hot path into a block, with no flush after the write,
+// comes into the block dirty, and its hint says it is written. A loop's header
+// can then keep such a value dirty in its entry window, rather than store it on
+// every edge round the loop.
 
-/// The window register a value the hot path carries is hinted to, shared by its future uses. See
-/// Note [Future use].
-pub type Hint = Rc<Cell<Option<usize>>>;
+/// What a value the hot path carries is known by, shared by its future uses. See Note [Future
+/// use].
+#[derive(Default)]
+pub struct Hint {
+    /// The window register it is kept in.
+    pub register: Cell<Option<usize>>,
+    /// Whether a block the hot path reaches it from writes it, so that it comes in dirty.
+    pub written: Cell<bool>,
+}
 
 /// A block's future use from its start.
 #[derive(Clone, Default)]
 pub struct FutureUse {
     pub slots: Slots,
     /// Each of `slots`, in order, with its value's hint.
-    pub hints: Vec<(usize, Hint)>,
+    pub hints: Vec<(usize, Rc<Hint>)>,
 }
 
 impl FutureUse {
-    pub fn hint(&self, slot: usize) -> Option<&Hint> {
+    pub fn hint(&self, slot: usize) -> Option<&Rc<Hint>> {
         self.hints.binary_search_by_key(&slot, |&(s, _)| s).ok().map(|at| &self.hints[at].1)
     }
 }
@@ -404,7 +415,7 @@ impl Region {
 
     /// The block each block of `traces` goes on into: its trace's next block, or for a trace's last
     /// block its most frequent successor in the region, if it has one (Note [Most frequent edge]).
-    fn continuations(&self, traces: &[Vec<usize>]) -> Vec<Option<usize>> {
+    pub fn continuations(&self, traces: &[Vec<usize>]) -> Vec<Option<usize>> {
         let mut next = vec![None; self.blocks.len()];
         for trace in traces {
             for pair in trace.windows(2) {
@@ -440,23 +451,37 @@ impl Region {
         // The block goes on at its last jump into `next`; its code after that jump is the cold path.
         let on = next.and_then(|n| events.iter().rposition(|event| *event == Event::Edge(n)).map(|at| (n, at)));
         let (mut live, end) = on.map_or((FutureUse::default(), events.len()), |(n, at)| (future[n].clone(), at));
-        // A slot the block goes on into with keeps that block's hint; one it adds keeps its own.
-        let uses = |live: &mut FutureUse, slot: usize| {
+        // A slot the block goes on into keeps that block's hint. One the block adds is a value of
+        // its own, until the scan reaches the block's start.
+        let mut added = Slots::default();
+        let mut uses = |live: &mut FutureUse, slot: usize| {
             if !live.slots.contains(slot) {
                 live.slots.insert(slot);
-                live.hints.push((slot, future[b].hint(slot).cloned().unwrap_or_default()));
+                live.hints.push((slot, Rc::default()));
+                added.insert(slot);
             }
         };
         for event in events[..end].iter().rev() {
             match event {
                 Event::Read(slot) => uses(&mut live, *slot),
+                // The value it kills goes on dirty into what follows.
                 Event::Write(slot) => {
+                    if let Some((_, hint)) = live.hints.iter().find(|&&(s, _)| s == *slot) {
+                        hint.written.set(true);
+                    }
                     live.slots.remove(*slot);
                     live.hints.retain(|&(s, _)| s != *slot);
                 }
                 Event::Flush => live = FutureUse::default(),
                 Event::Exit(slots) if on.is_none() => slots.iter().for_each(|slot| uses(&mut live, slot)),
                 Event::Exit(_) | Event::Leave | Event::Edge(_) => {}
+            }
+        }
+        // A value the block adds that it starts with keeps the hint it had, so that the blocks
+        // going on into this one keep sharing it.
+        for (slot, hint) in &mut live.hints {
+            if added.contains(*slot) && let Some(had) = future[b].hint(*slot) {
+                *hint = had.clone();
             }
         }
         live.hints.sort_unstable_by_key(|&(slot, _)| slot);
@@ -766,7 +791,7 @@ mod tests {
         assert!(!Rc::ptr_eq(hint(&future, 0, 2), hint(&future, 0, 8)));
     }
 
-    fn hint(future: &[FutureUse], b: usize, slot: usize) -> &Hint {
+    fn hint(future: &[FutureUse], b: usize, slot: usize) -> &Rc<Hint> {
         future[b].hint(slot).expect("a future use of the slot")
     }
 
@@ -779,6 +804,21 @@ mod tests {
         assert_eq!(future[0].slots, slots(&[1]));
         assert_eq!(future[1].slots, slots(&[1]));
         assert!(!Rc::ptr_eq(hint(&future, 0, 1), hint(&future, 1, 1)));
+    }
+
+    /// A value the latch writes comes into the loop's header written; one the loop only reads
+    /// doesn't, nor one a flush stores after the write.
+    #[test]
+    fn a_value_written_round_a_loop_comes_in_written() {
+        // 0 enters the loop 1 -> 2 -> 3 -> 1: 1 reads 3, 2 reads 5, and 3 writes 5.
+        let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), E(1)]], &[]);
+        let future = r.future_uses(&r.traces(Policy::Unidirectional));
+        assert_eq!(future[1].slots, slots(&[3, 5]));
+        assert!(hint(&future, 1, 5).written.get());
+        assert!(!hint(&future, 1, 3).written.get());
+        let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), F, E(1)]], &[]);
+        let future = r.future_uses(&r.traces(Policy::Unidirectional));
+        assert!(!hint(&future, 1, 5).written.get());
     }
 
     /// Traces are planned hottest first, by their hottest block.
