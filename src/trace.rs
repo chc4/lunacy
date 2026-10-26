@@ -949,4 +949,85 @@ mod tests {
         }
         assert!(irreducible > 100, "the random regions include irreducible ones ({irreducible})");
     }
+
+    /// A region of `n` blocks shaped like compiled code: each jumps to the next, and a third also
+    /// branch to a block at most 16 away, ahead or back, with up to 16 reads, writes and flushes of
+    /// 64 slots each, and random weights.
+    fn code_like_region(rng: &mut Rng, n: usize) -> Vec<Block> {
+        (0..n)
+            .map(|b| {
+                let mut events = Vec::new();
+                for _ in 0..rng.below(17) {
+                    events.push(match rng.below(16) {
+                        0 => Event::Flush,
+                        1..=6 => Event::Write(rng.below(64)),
+                        _ => Event::Read(rng.below(64)),
+                    });
+                }
+                let mut weights = SmallVec::new();
+                if b + 1 < n {
+                    events.push(Event::Edge(b + 1));
+                    weights.push((b + 1, rng.below(100) as u64));
+                }
+                if rng.below(3) == 0 {
+                    let target = (b + rng.below(33)).saturating_sub(16).min(n - 1);
+                    if !weights.iter().any(|&(t, _)| t == target) {
+                        events.push(Event::Edge(target));
+                        weights.push((target, rng.below(100) as u64));
+                    }
+                }
+                Block { events, weight: rng.below(100) as u64, weights, id: b, ran: true }
+            })
+            .collect()
+    }
+
+    /// How long each pass over a region takes on regions of 100, 1000 and 10000 blocks, to see how
+    /// it grows with them (`just trace-scaling`, in release).
+    #[test]
+    #[ignore = "a timing, run by `just trace-scaling`"]
+    fn scaling() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        println!("{:>6} {:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9}", "blocks", "events", "region", "traces",
+            "headers", "liveness", "future use", "visiting", "total", "ns/event");
+        for n in [100, 1000, 10000] {
+            let blocks = code_like_region(&mut rng, n);
+            let events: usize = blocks.iter().map(|block| block.events.len()).sum();
+            // Enough runs of each pass to take a while, timed per run.
+            let runs = 1_000_000 / n;
+            let time = |pass: &mut dyn FnMut()| {
+                let start = Instant::now();
+                for _ in 0..runs {
+                    pass();
+                }
+                start.elapsed().as_secs_f64() / runs as f64
+            };
+            let mut copies = vec![blocks.clone(); runs].into_iter();
+            let region_time = time(&mut || {
+                black_box(Region::new(copies.next().unwrap()));
+            });
+            let r = Region::new(blocks);
+            let traces_time = time(&mut || {
+                black_box(r.traces(Policy::Unidirectional));
+            });
+            let traces = r.traces(Policy::Unidirectional);
+            let headers_time = time(&mut || {
+                black_box(r.loop_headers().count());
+            });
+            let liveness_time = time(&mut || {
+                black_box(r.liveness());
+            });
+            let future_time = time(&mut || {
+                black_box(r.future_uses(&traces));
+            });
+            let visiting_time = time(&mut || {
+                black_box(r.visiting_order(&traces).count());
+            });
+            let total = region_time + traces_time + headers_time + liveness_time + future_time + visiting_time;
+            let us = |seconds: f64| format!("{:.1} us", seconds * 1e6);
+            println!("{n:>6} {events:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9.1}", us(region_time), us(traces_time),
+                us(headers_time), us(liveness_time), us(future_time), us(visiting_time), us(total), total * 1e9 / events as f64);
+        }
+    }
 }

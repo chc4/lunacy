@@ -37,6 +37,11 @@ tests: test test-stencils
 unit filter:
     {{SHARED}} cargo test --features "gc_sanitize" --lib {{filter}}
 
+# How long the JIT's passes over a region take on generated regions of 100, 1000 and 10000
+# blocks, built in release (src/trace.rs `scaling`).
+trace-scaling:
+    {{SHARED}} cargo test --release --lib trace::tests::scaling -- --ignored --nocapture
+
 # Use the repository's git hooks (tools/git-hooks) in every worktree. The pre-commit hook runs
 # `golden-release`.
 install-hooks:
