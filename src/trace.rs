@@ -131,9 +131,13 @@ impl Region {
         &self.postorder
     }
 
-    /// The blocks entered by a retreating edge: the loops' headers.
+    /// The loops' headers: the blocks entered by an edge that ran recently from a block made no
+    /// earlier, as tier-up finds a loop's back edge (Note [Edge counts]). A join into a version made
+    /// earlier is one too.
     pub fn loop_headers(&self) -> impl Iterator<Item = usize> + '_ {
-        self.retreating.iter().map(|&(_, header)| header)
+        (0..self.blocks.len()).filter(|&header| {
+            self.preds[header].iter().any(|&latch| self.blocks[header].id <= self.blocks[latch].id && self.edge(latch, header) > 0)
+        })
     }
 
     pub fn is_retreating(&self, from: usize, to: usize) -> bool {
@@ -213,58 +217,6 @@ impl Region {
             }
         }
         in_loop
-    }
-
-    /// The region's loops, one per header.
-    pub fn loops(&self) -> Loops {
-        let mut loops: Vec<(usize, Vec<bool>)> = Vec::new();
-        for &(latch, header) in &self.retreating {
-            let blocks = self.loop_blocks(latch, header);
-            match loops.iter_mut().find(|(h, _)| *h == header) {
-                Some((_, inside)) => inside.iter_mut().zip(blocks).for_each(|(inside, b)| *inside |= b),
-                None => loops.push((header, blocks)),
-            }
-        }
-        Loops(
-            loops
-                .into_iter()
-                .map(|(_, inside)| {
-                    let (mut reads, mut writes) = (Slots::default(), Slots::default());
-                    for block in self.blocks.iter().zip(&inside).filter(|(_, inside)| **inside).map(|(block, _)| block) {
-                        for event in &block.events {
-                            match event {
-                                Event::Read(slot) => reads.insert(*slot),
-                                Event::Write(slot) => writes.insert(*slot),
-                                Event::Exit(slots) => reads.union(slots),
-                                Event::Flush | Event::Leave | Event::Edge(_) => {}
-                            }
-                        }
-                    }
-                    (inside, reads, writes)
-                })
-                .collect(),
-        )
-    }
-}
-
-/// A region's loops: per loop, whether each block is in it, and the slots its
-/// blocks read and write. Code in a loop runs more often than the code around
-/// it.
-pub struct Loops(Vec<(Vec<bool>, Slots, Slots)>);
-
-impl Loops {
-    /// If the edge from `from` (outside the region, if `None`) into `to`
-    /// enters more frequent code, loops `to` is in and `from` isn't, the slots
-    /// those loops read and those they write.
-    pub fn entered(&self, from: Option<usize>, to: usize) -> Option<(Slots, Slots)> {
-        let mut entered = self.0.iter().filter(|(inside, ..)| inside[to] && !from.is_some_and(|from| inside[from])).peekable();
-        entered.peek()?;
-        let (mut reads, mut writes) = (Slots::default(), Slots::default());
-        for (_, r, w) in entered {
-            reads.union(r);
-            writes.union(w);
-        }
-        Some((reads, writes))
     }
 }
 
@@ -564,24 +516,12 @@ mod tests {
         check_liveness(&r);
     }
 
+    /// The loops' headers are the blocks an edge from a block made no earlier enters.
     #[test]
-    fn an_edge_into_a_loop_enters_more_frequent_code() {
-        // 0 enters the loop 1 -> 2 -> 1, whose block 2 holds the loop 2 -> 3
-        // -> 2; 1 exits to 4.
+    fn a_loop_header_is_entered_from_a_later_block() {
+        // 0 enters the loop 1 -> 2 -> 1, whose block 2 holds the loop 2 -> 3 -> 2; 1 exits to 4.
         let r = region(&[&[E(1)], &[R(5), W(1), E(2), E(4)], &[W(2), E(3), E(1)], &[R(6), W(3), E(2)], &[]], &[]);
-        let loops = r.loops();
-        let slots = |slots: &[usize]| slots.iter().fold(Slots::default(), |mut set, &slot| {
-            set.insert(slot);
-            set
-        });
-        assert_eq!(loops.entered(Some(0), 1), Some((slots(&[5, 6]), slots(&[1, 2, 3]))));
-        assert_eq!(loops.entered(Some(1), 2), Some((slots(&[6]), slots(&[2, 3]))));
-        assert_eq!(loops.entered(None, 3), Some((slots(&[5, 6]), slots(&[1, 2, 3]))));
-        assert_eq!(loops.entered(Some(2), 3), None);
-        assert_eq!(loops.entered(Some(3), 2), None);
-        assert_eq!(loops.entered(Some(2), 1), None);
-        assert_eq!(loops.entered(Some(1), 4), None);
-        assert_eq!(loops.entered(None, 0), None);
+        assert_eq!(r.loop_headers().collect::<Vec<_>>(), vec![1, 2]);
     }
 
     #[test]
@@ -662,6 +602,18 @@ mod tests {
         let mut written = Slots::every();
         written.remove(1);
         assert_eq!(r.liveness()[0], written);
+    }
+
+    /// An edge back that didn't run recently enters no loop's header, but liveness still follows it.
+    #[test]
+    fn a_cold_edge_back_heads_no_loop() {
+        // 0 -> 1 -> 2, and 2 back to 1, which reads slot 3, only cold.
+        let block = |id: usize, events: &[Event], weights: &[(usize, u64)]| Block { events: events.to_vec(), weight: 1, weights: weights.iter().copied().collect(), id, ran: true };
+        let r = Region::new(vec![block(0, &[E(1)], &[(1, 10)]), block(1, &[R(3), E(2)], &[(2, 10)]), block(2, &[E(1)], &[(1, 0)])]);
+        assert!(r.is_retreating(2, 1));
+        assert_eq!(r.loop_headers().count(), 0);
+        check_liveness(&r);
+        assert!(r.liveness()[2].contains(3), "slot 3 live along the cold edge");
     }
 
     #[test]
