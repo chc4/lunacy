@@ -222,7 +222,7 @@ windowed!(LoadNil, [], [], |owner, state, base| (out dest) {
 });
 
 // `R(to) := R(from)`.
-windowed!(Move, [], [], |owner, state, base| (from, out to) {
+windowed!(copy Move, [], [], |owner, state, base| (from, out to) {
     *to = from;
 });
 
@@ -2189,7 +2189,7 @@ pub fn emit_testset(a: usize, b: usize, c: u16, pc: usize) -> impl Coroutine<Res
         let truthy = arg != ResumeArg::Matched;
         if truthy == (c != 0) {
             let ResumeArg::Type(t) = (yield YieldOp::Typeof(b)) else { unreachable!() };
-            windowed!(TestSetMove, [], [], |owner, state, base| (from, out to) {
+            windowed!(copy TestSetMove, [], [], |owner, state, base| (from, out to) {
                 *to = from;
             });
             yield YieldOp::ExecWindow(Rc::new(TestSetMove::new(&[b, a])));
@@ -2634,7 +2634,7 @@ pub fn emit_call(a: usize, b: usize, c: usize) -> impl Coroutine<ResumeArg, Yiel
 pub fn emit_tforloop(a: usize, c: usize, pc: usize) -> impl Coroutine<ResumeArg, Yield = YieldOp, Return = ResumeArg> + Clone + Unpin {
     #[coroutine]
     move |mut arg: ResumeArg| {
-        windowed!(ForInMove, [], [], |owner, state, base| (from, out to) {
+        windowed!(copy ForInMove, [], [], |owner, state, base| (from, out to) {
             *to = from;
         });
         // The iterator, its state and the control variable, called.

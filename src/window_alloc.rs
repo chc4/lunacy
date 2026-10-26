@@ -51,6 +51,23 @@ use crate::window::{Access, Window, WINDOW};
 // The entry stub, for a block entered from the interpreter, loads its window
 // from the stack.
 
+// Note [Window values]
+// ~~~~~~~~~~~~~~~~~~~~
+// The window holds values, which stack slots name: several slots may name one
+// value, which one register holds. Planning works over values, numbered as each
+// block's residuals run forward, the slots a table of the values they name.
+//
+// At a block's start each slot names a value of its own, except that the slots
+// the block's context knows hold one value name one (Note [Window
+// allocation]). An op's outputs are new values, but a copy's output names its
+// input's value: the copy is a rename. A slot whose value dies, or that an op
+// writes through an upvalue's cell, names a new value, as does every slot
+// after a flush, whatever the stack then holds.
+//
+// The JIT's window names values the same way, from the same classes and
+// renames, so a plan over values never asks the code for two registers where
+// it has one value.
+
 // Note [Parallel moves]
 // ~~~~~~~~~~~~~~~~~~~~~
 // A parallel move fills distinct destination registers all at once, each with a
@@ -771,36 +788,127 @@ impl<'a> Framed<'a> {
     }
 }
 
-/// A step of a trace's blocks, as planning sees their residuals.
+/// A step of a block's residuals, as planning sees them, with the values it reads and writes.
+/// See Note [Window values].
 pub enum Step<'a> {
-    /// A block's start, with the classes of its slots' values. A block after the trace's head
-    /// continues from its `Continue`.
-    Start { equal: Equal },
-    /// The jump into the trace's next block. Steps after it in its block are the cold path, which
-    /// the next block isn't entered from.
-    Continue,
-    /// A window op, and the `SKIP`s it can run at.
-    Op(Framed<'a>, SmallVec<[usize; WINDOW]>),
-    /// An inline guard testing `slot` in its register, if the window has one.
-    Read(usize),
+    /// A window op with the `SKIP`s it can run at, or an emitted op with none, and the values of its
+    /// operands.
+    Op(Framed<'a>, SmallVec<[usize; WINDOW]>, SmallVec<[Operand; WINDOW]>),
+    /// A read of `slot`'s value: an inline guard testing it in its register, if the window has
+    /// one, or an op reading the stack home of an upvalue's cell.
+    Read(usize, u32),
+    /// Slots whose values die, which the window drops without storing them: an inlined callee's
+    /// frame past its arguments, its caller's dead temporaries, which it nils, or the homes of
+    /// cells an op writes. See Notes [Inlined calls] and [Window memory].
+    Kill(Slots),
     /// A residual that flushes the window.
     Flush,
-    /// Slots whose dirty values are stored, kept in their registers: an op's memory may be their
-    /// stack homes. See Note [Window memory].
-    Store(Slots),
-    /// Slots whose values die, which the window drops without storing them: an inlined callee's
-    /// frame past its arguments, its caller's dead temporaries, which it nils. See Note [Inlined
-    /// calls].
-    Kill(Slots),
-    /// A jump to the block starting at step `start`, earlier in the trace:
-    /// an edge into it, reading its entry window.
-    Back(usize),
-    /// An edge leaving the trace into a block entered with `reads`: the trace's own continuation
-    /// if `hot`, else a side exit (with none, into a block that never ran).
-    Exit { hot: bool, reads: Slots },
-    /// A thunk the trace may leave through, storing the window: the code it lays out may read
-    /// any slot.
+    /// A thunk, which stores the window as it leaves.
     Leave,
+    /// An edge to the region's block with this index.
+    Edge(usize),
+    /// An edge leaving the region, to a block compiled already, which wants these slots in
+    /// registers.
+    Exit(Slots),
+}
+
+/// The values an op's operand reads, and writes. See Note [Window values].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Operand {
+    pub read: Option<u32>,
+    pub written: Option<u32>,
+}
+
+/// The value each slot names, as a region's blocks run forward, each value a number of the
+/// region's. See Note [Window values].
+#[derive(Debug, Default)]
+pub struct Values {
+    /// Each slot's value, once named since its block's start or the last flush.
+    names: std::collections::HashMap<usize, u32, rustc_hash::FxBuildHasher>,
+    /// The classes of the slots' values at the block's start, until a flush.
+    equal: Equal,
+    /// The value each class names.
+    classes: std::collections::HashMap<u32, u32, rustc_hash::FxBuildHasher>,
+    next: u32,
+}
+
+impl Values {
+    fn fresh(&mut self) -> u32 {
+        self.next += 1;
+        self.next - 1
+    }
+
+    /// Start a block whose context's classes are `equal`.
+    pub fn enter(&mut self, equal: Equal) {
+        self.names.clear();
+        self.classes.clear();
+        self.equal = equal;
+    }
+
+    /// The value `slot` names: at the block's start, its class's.
+    pub fn value(&mut self, slot: usize) -> u32 {
+        if let Some(&value) = self.names.get(&slot) {
+            return value;
+        }
+        let value = match self.equal.get(slot).copied().flatten() {
+            Some(class) => match self.classes.get(&class) {
+                Some(&value) => value,
+                None => {
+                    let value = self.fresh();
+                    self.classes.insert(class, value);
+                    value
+                }
+            },
+            None => self.fresh(),
+        };
+        self.names.insert(slot, value);
+        value
+    }
+
+    /// `slot` names a new value.
+    pub fn write(&mut self, slot: usize) -> u32 {
+        let value = self.fresh();
+        self.names.insert(slot, value);
+        value
+    }
+
+    /// `to` names `from`'s value.
+    pub fn copy(&mut self, from: usize, to: usize) -> u32 {
+        let value = self.value(from);
+        self.names.insert(to, value);
+        value
+    }
+
+    /// `slots` name new values: theirs are dead.
+    pub fn forget(&mut self, slots: &Slots) {
+        for slot in slots.iter() {
+            self.write(slot);
+        }
+    }
+
+    /// Every slot names a new value, whatever the stack holds after a flush.
+    pub fn flush(&mut self) {
+        self.names.clear();
+        self.classes.clear();
+        self.equal = Equal::default();
+    }
+
+    /// The values of `op`'s operands as it runs, which its outputs are given: its input's, for
+    /// a copy.
+    pub fn op(&mut self, op: &Framed) -> SmallVec<[Operand; WINDOW]> {
+        let accesses = op.op.accesses();
+        let mut operands: SmallVec<[Operand; WINDOW]> =
+            op.slots().iter().zip(accesses).map(|(&slot, access)| Operand { read: access.reads().then(|| self.value(slot)), written: None }).collect();
+        for (i, (&slot, access)) in op.slots().iter().zip(accesses).enumerate() {
+            if access.writes() {
+                operands[i].written = Some(match op.op {
+                    Op::Window(w) if w.copies() => self.copy(op.slots()[0], slot),
+                    _ => self.write(slot),
+                });
+            }
+        }
+        operands
+    }
 }
 
 /// A planned trace.
@@ -918,6 +1026,7 @@ mod tests {
     use crate::lboxed::LBoxed;
     use crate::window::windowed;
     use std::collections::HashMap;
+    use std::rc::Rc;
 
     // Ops of each shape, their operands in window order as the emit sites
     // declare them, and one with its output first.
@@ -943,7 +1052,7 @@ mod tests {
         *v = i;
         core::hint::black_box((l, s));
     });
-    windowed!(Move, [], [], |owner, state, base| (a, out d) {
+    windowed!(copy Move, [], [], |owner, state, base| (a, out d) {
         *d = a;
     });
 
@@ -955,6 +1064,7 @@ mod tests {
         fn name(&self) -> &'static str { self.0.name() }
         fn operands(&self) -> &[usize] { self.0.operands() }
         fn accesses(&self) -> &'static [Access] { self.0.accesses() }
+        fn copies(&self) -> bool { self.0.copies() }
         fn captures(&self) -> crate::window::Captures { self.0.captures() }
         fn arity(&self) -> usize { self.0.arity() }
         fn stencil(&self, skip: usize) -> usize { self.0.stencil(skip) }
@@ -1244,6 +1354,37 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// Slots of one class at a block's start name one value, a write names a new one, and a copy's
+    /// output names its input's; a slot whose value dies, and every slot after a flush, names a
+    /// new one.
+    #[test]
+    fn slots_name_values() {
+        let mut values = Values::default();
+        // Slots 0 and 2 hold one value at the block's start.
+        values.enter(Rc::from([Some(7), None, Some(7)]));
+        let (zero, one) = (values.value(0), values.value(1));
+        assert_eq!(values.value(2), zero);
+        assert_ne!(one, zero);
+        let copy = Move::new(&[1, 3]);
+        let operands = values.op(&Framed::new(&copy, 0));
+        assert_eq!(operands[0], Operand { read: Some(one), written: None });
+        assert_eq!(operands[1], Operand { read: None, written: Some(one) });
+        assert_eq!(values.value(3), one);
+        let sum = Bin::new(&[0, 3, 1]);
+        let operands = values.op(&Framed::new(&sum, 0));
+        assert_eq!((operands[0].read, operands[1].read), (Some(zero), Some(one)));
+        let written = operands[2].written.expect("an output");
+        assert!(written != zero && written != one);
+        assert_eq!(values.value(1), written);
+        assert_eq!(values.value(3), one, "the copy keeps the value its source no longer names");
+        let mut dead = Slots::default();
+        dead.insert(3);
+        values.forget(&dead);
+        assert_ne!(values.value(3), one);
+        values.flush();
+        assert_ne!(values.value(0), values.value(2));
     }
 
     /// Every window over three registers and three slots (each register caching

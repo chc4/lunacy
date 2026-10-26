@@ -317,6 +317,11 @@ pub trait Window: std::fmt::Debug {
     fn selects(&self) -> bool {
         false
     }
+    /// Whether its only output is a copy of its only input: the two slots then name one value,
+    /// which the window keeps in one register. See Note [Window values].
+    fn copies(&self) -> bool {
+        false
+    }
     /// Whether the memory it touches is the running closure's, its upvalues, which code in an
     /// inlined call's frame finds only once the frame is made. See Note [Inlined frames].
     fn closure(&self) -> bool {
@@ -531,6 +536,9 @@ pub struct Cells<'a> {
 /// `windowed!(reads Name, ...)` or `windowed!(writes ...)` declares an op that reads, or writes,
 /// memory besides its operands: only one does is given `owner`. See Note [Window memory].
 ///
+/// `windowed!(copy Name, ...)` declares an op whose output is a copy of its input
+/// (`Window::copies`).
+///
 /// `windowed!(guard Name, ...)` declares a dynamic guard's op, whose body
 /// evaluates to whether it passes: the op selects 0 when it does, and its
 /// stencils jump to a second continuation instead. See Note [Exit stencils].
@@ -561,6 +569,10 @@ macro_rules! windowed {
     // Upvalues through a closure it is given. See Note [Window memory].
     (cells $($rest:tt)*) => {
         $crate::window::windowed!(@mem cells $($rest)*);
+    };
+    // A copy of its input into its output, touching no memory.
+    (copy $($rest:tt)*) => {
+        $crate::window::windowed!(@mem copy $($rest)*);
     };
     (
         @mem $mem:ident
@@ -683,11 +695,14 @@ macro_rules! windowed {
     };
     // What the body's `owner` is: nothing to read memory through, or the owner, shared or not.
     (@owner none, $owner:ident) => { $crate::window::NoMemory };
+    (@owner copy, $owner:ident) => { $crate::window::NoMemory };
     (@owner reads, $owner:ident) => { &*$owner };
     (@owner writes, $owner:ident) => { $owner };
     (@owner upvalues, $owner:ident) => { &*$owner };
     (@owner sets_upvalues, $owner:ident) => { $owner };
     (@owner cells, $owner:ident) => { &*$owner };
+    (@copies copy) => { true };
+    (@copies $other:ident) => { false };
     (@closure upvalues) => { true };
     (@closure sets_upvalues) => { true };
     (@closure $other:ident) => { false };
@@ -909,6 +924,7 @@ macro_rules! windowed {
             fn name(&self) -> &'static str { stringify!($name) }
             fn operands(&self) -> &[usize] { &self.operands }
             fn accesses(&self) -> &'static [$crate::window::Access] { Self::ACCESSES }
+            fn copies(&self) -> bool { $crate::window::windowed!(@copies $mem) }
             fn closure(&self) -> bool { $crate::window::windowed!(@closure $mem) }
             fn cells(&self) -> Option<$crate::window::Cells<'_>> { $crate::window::windowed!(@cells $mem, self) }
             fn with_apart(&self, apart: $crate::window::Slots) -> std::rc::Rc<dyn $crate::window::Window> {

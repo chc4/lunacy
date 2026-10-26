@@ -12,7 +12,7 @@ use crate::stack::ValueStack;
 use crate::specialize::{Block, CallEntry, CType, Context, Residual, Specializer, SubPc};
 use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, StencilError, Window, EXITS, WINDOW};
 use crate::window_alloc::{Framed, RENAME, RENAME_STORE};
-use crate::window_alloc::{Cache, Emit, Equal, Packed, Placement, WindowAlloc, SCRATCH};
+use crate::window_alloc::{Cache, Emit, Equal, Packed, Placement, Step, Values, WindowAlloc, SCRATCH};
 use crate::trace::{Block as TraceBlock, Event, Policy, Region, Slots};
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
@@ -998,6 +998,27 @@ fn inline_shift(res: &Residual) -> Option<Rc<dyn Window>> {
     let hold = crate::specialize::Count::hold;
     let (held_a, held_b) = (hold(a), hold(b));
     Some(window_op!(ShiftFrame [] (held_a as u64, held_b as u64, stack) [&[a as usize]]; a, b))
+}
+
+/// The events of a block whose steps are `steps`, as future use sees them. See Note [Future use].
+fn events_of(steps: &[Step]) -> Vec<Event> {
+    let mut events = Vec::new();
+    for step in steps {
+        match step {
+            Step::Op(framed, _, _) => {
+                let operands = || framed.slots().iter().zip(framed.op.accesses());
+                events.extend(operands().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot)));
+                events.extend(operands().filter(|(_, a)| a.writes()).map(|(&slot, _)| Event::Write(slot)));
+            }
+            Step::Read(slot, _) => events.push(Event::Read(*slot)),
+            Step::Kill(slots) => events.extend(slots.iter().map(Event::Write)),
+            Step::Flush => events.push(Event::Flush),
+            Step::Leave => events.push(Event::Leave),
+            Step::Edge(target) => events.push(Event::Edge(*target)),
+            Step::Exit(slots) => events.push(Event::Exit(*slots)),
+        }
+    }
+    events
 }
 
 /// The slots, as the window names them at `offset`, that an `Inline`'s window op kills: the
@@ -2579,81 +2600,105 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         weights[0] = weights[0].max(HOT_EDGE as u64);
         window_dump!(self.jctx, "weights {}", ids.iter().enumerate().map(|(b, id)| format!("{}={} [{}]", id.0, weights[b],
             edge_weights[b].iter().map(|&(to, weight)| format!("->{}:{weight}", ids[to].0)).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(", "));
+        // Each block's steps, its values numbered as its residuals run. See Note [Window values].
+        let mut values = Values::default();
+        let equal: Vec<Equal> = ids.iter().zip(&offsets).map(|(&block, &offset)| self.equal_slots(block, offset)).collect();
+        let steps: Vec<Vec<Step>> = ids
+            .iter()
+            .zip(&offsets)
+            .enumerate()
+            .map(|(b, (block, &offset))| {
+                values.enter(equal[b].clone());
+                let mut steps = Vec::new();
+                let mut offset = offset;
+                let residuals = &self.blocks[block.0].instructions;
+                let mut dies = None;
+                for (off, res) in residuals[..runs_to(residuals)].iter().enumerate() {
+                    if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
+                        let slots = slots_from(end, offset);
+                        values.forget(&slots);
+                        steps.push(Step::Kill(slots));
+                    }
+                    dies = results_end(residuals, off).or(dies);
+                    let at = offset;
+                    offset = offset_past(res, offset);
+                    match res {
+                        Residual::ExecWindow(_) | Residual::GuardDynamic(_) if !skips[b][off].is_empty() => {
+                            let w = windows[b][off].as_ref().expect("a window op");
+                            // Upvalues' cells may be open onto them. See Note [Window memory].
+                            if let Some(cells) = w.cells() {
+                                steps.extend(cell_homes(&cells, at).iter().map(|slot| Step::Read(slot, values.value(slot))));
+                            }
+                            let framed = Framed::new(&**w, at);
+                            let operands = values.op(&framed);
+                            steps.push(Step::Op(framed, skips[b][off].clone(), operands));
+                            if let Some(cells) = w.cells().filter(|cells| cells.access == Access::Write) {
+                                let homes = cell_homes(&cells, at);
+                                values.forget(&homes);
+                                steps.push(Step::Kill(homes));
+                            }
+                        }
+                        Residual::Emit(e) => {
+                            let framed = Framed::emitted(&**e, at);
+                            let operands = values.op(&framed);
+                            steps.push(Step::Op(framed, SmallVec::new(), operands));
+                        }
+                        res if inline_guard(res) => {
+                            let slot = guarded_slot(res) + at;
+                            steps.push(Step::Read(slot, values.value(slot)));
+                        }
+                        Residual::Inline { .. } if !skips[b][off].is_empty() => {
+                            let framed = Framed::new(&**windows[b][off].as_ref().expect("a window op"), at);
+                            let operands = values.op(&framed);
+                            steps.push(Step::Op(framed, skips[b][off].clone(), operands));
+                            let kills = inline_kills(res, at);
+                            values.forget(&kills);
+                            steps.push(Step::Kill(kills));
+                        }
+                        res if keeps_frame(res) => {}
+                        // The base moved, the window kept. See Note [Inlined frames].
+                        Residual::Enter(_) | Residual::Leave(_) => {}
+                        // Reads its field through the witness, no slot.
+                        Residual::GuardWitness { .. } => {}
+                        Residual::Jump(_) | Residual::PatchableJump(_) | Residual::Select(_) | Residual::Branch { .. } => {
+                            for target in jump_targets(res) {
+                                steps.push(match index.get(&target) {
+                                    Some(&i) => Step::Edge(i),
+                                    // A block with code, entered with its window, or a cold edge's
+                                    // exit, which stores the window. See Note [Region selection].
+                                    None => Step::Exit(self.jctx.blocks.get(&target).map_or_else(Slots::default, |block| slots_of(&block.window.regs()))),
+                                });
+                            }
+                        }
+                        // An exit to the interpreter, which reads the stack.
+                        Residual::Thunk(_) | Residual::Tripped(_) => steps.push(Step::Leave),
+                        _ => {
+                            #[cfg(feature = "tracing")]
+                            crate::tracing::instant("jit", "flush", &[
+                                ("region", entry.0.into()),
+                                ("block", block.0.into()),
+                                ("offset", off.into()),
+                                ("residual", format!("{res:?}").as_str().into()),
+                            ]);
+                            values.flush();
+                            steps.push(Step::Flush);
+                        }
+                    }
+                }
+                steps
+            })
+            .collect();
         let region = Region::new(
             ids.iter()
-                .zip(&skips)
-                .zip(&offsets)
-                .map(|((block, skips), &offset)| {
-                    let mut events = Vec::new();
-                    let mut offset = offset;
-                    let residuals = &self.blocks[block.0].instructions;
-                    let mut dies = None;
-                    for (off, res) in residuals[..runs_to(residuals)].iter().enumerate() {
-                        if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
-                            events.extend(slots_from(end, offset).iter().map(Event::Write));
-                        }
-                        dies = results_end(residuals, off).or(dies);
-                        let at = offset;
-                        offset = offset_past(res, offset);
-                        match res {
-                            Residual::ExecWindow(w) | Residual::GuardDynamic(w) if !skips[off].is_empty() => {
-                                // Upvalues' cells may be open onto them. See Note [Window memory].
-                                if let Some(cells) = w.cells() {
-                                    events.extend(cell_homes(&cells, at).iter().map(Event::Read));
-                                }
-                                let operands = w.operands().iter().zip(w.accesses());
-                                events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot.wrapping_add(at))));
-                                events.extend(operands.filter(|(_, a)| a.writes()).map(|(&slot, _)| Event::Write(slot + at)));
-                            }
-                            Residual::Emit(e) => {
-                                let operands = e.operands().iter().zip(e.accesses());
-                                events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot.wrapping_add(at))));
-                                events.extend(operands.filter(|(_, a)| a.writes()).map(|(&slot, _)| Event::Write(slot + at)));
-                            }
-                            res if inline_guard(res) => events.push(Event::Read(guarded_slot(res) + at)),
-                            Residual::Inline { a, .. } if !skips[off].is_empty() => {
-                                events.push(Event::Read(*a as usize + at));
-                                events.extend(inline_kills(res, at).iter().map(Event::Write));
-                            }
-                            res if keeps_frame(res) => {}
-                            // The base moved, the window kept. See Note [Inlined frames].
-                            Residual::Enter(_) | Residual::Leave(_) => {}
-                            // Reads its field through the witness, no slot.
-                            Residual::GuardWitness { .. } => {}
-                            Residual::Jump(_) | Residual::PatchableJump(_) | Residual::Select(_) | Residual::Branch { .. } => {
-                                for target in jump_targets(res) {
-                                    events.push(match index.get(&target) {
-                                        Some(&i) => Event::Edge(i),
-                                        // A block with code, entered with its window, or a cold
-                                        // edge's exit, which stores the window. See Note [Region
-                                        // selection].
-                                        None => Event::Exit(self.jctx.blocks.get(&target).map_or_else(Slots::default, |block| slots_of(&block.window.regs()))),
-                                    });
-                                }
-                            }
-                            // An exit to the interpreter, which reads the stack.
-                            Residual::Thunk(_) | Residual::Tripped(_) => events.push(Event::Leave),
-                            _ => {
-                                #[cfg(feature = "tracing")]
-                                crate::tracing::instant("jit", "flush", &[
-                                    ("region", entry.0.into()),
-                                    ("block", block.0.into()),
-                                    ("offset", off.into()),
-                                    ("residual", format!("{res:?}").as_str().into()),
-                                ]);
-                                events.push(Event::Flush);
-                            }
-                        }
-                    }
-                    TraceBlock {
-                        events,
-                        weight: weights[index[block]],
-                        weights: edge_weights[index[block]].clone(),
-                        id: block.0,
-                        // A block whose countdown hasn't moved never ran. Every
-                        // block starts hot with `immediate_jit`, so none counts.
-                        ran: cfg!(feature = "immediate_jit") || self.blocks[block.0].jit_info.hotness.get() < INITIAL_HOTNESS,
-                    }
+                .zip(&steps)
+                .map(|(block, steps)| TraceBlock {
+                    events: events_of(steps),
+                    weight: weights[index[block]],
+                    weights: edge_weights[index[block]].clone(),
+                    id: block.0,
+                    // A block whose countdown hasn't moved never ran. Every
+                    // block starts hot with `immediate_jit`, so none counts.
+                    ran: cfg!(feature = "immediate_jit") || self.blocks[block.0].jit_info.hotness.get() < INITIAL_HOTNESS,
                 })
                 .collect(),
         );
@@ -2686,6 +2731,23 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     Event::Edge(to) => format!("->{}", ids[*to].0),
                     Event::Exit(slots) => format!("exit({})", listed(slots)),
                 }).collect::<Vec<_>>().join(" ");
+                let shown = steps[b].iter().map(|step| match step {
+                    Step::Op(framed, _, operands) => {
+                        let shown = framed.slots().iter().zip(operands).map(|(slot, operand)| match (operand.read, operand.written) {
+                            (Some(read), Some(written)) => format!("{slot}:v{read}>v{written}"),
+                            (Some(read), None) => format!("{slot}:v{read}"),
+                            (None, Some(written)) => format!("{slot}>v{written}"),
+                            (None, None) => slot.to_string(),
+                        }).collect::<Vec<_>>().join(" ");
+                        format!("{}({shown})", framed.op.name())
+                    }
+                    Step::Read(slot, value) => format!("r{slot}:v{value}"),
+                    Step::Kill(slots) => format!("kill({})", listed(slots)),
+                    Step::Flush => "flush".into(),
+                    Step::Leave => "leave".into(),
+                    Step::Edge(to) => format!("->{}", ids[*to].0),
+                    Step::Exit(slots) => format!("exit({})", listed(slots)),
+                }).collect::<Vec<_>>().join("\n");
                 let instructions = &self.blocks[block.0].instructions;
                 let residuals = instructions[..runs_to(instructions)].iter().enumerate().map(|(off, res)| format!("{off}: {res:?}")).collect::<Vec<_>>().join("\n");
                 crate::tracing::instant("jit", "region_block", &[
@@ -2701,6 +2763,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ("next", next[b].map_or_else(String::new, |n| ids[n].0.to_string()).as_str().into()),
                     ("events", events.as_str().into()),
                     ("residuals", residuals.as_str().into()),
+                    ("steps", shown.as_str().into()),
                 ]);
             }
             let mut visit = vec![0; traces.len()];
@@ -2720,6 +2783,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ]);
             }
         }
+    }
+
+    /// The class of each window slot's value in block `id`'s context, whose frame is at `offset`:
+    /// none for a block that isn't a version. See Note [Window values].
+    fn equal_slots(&self, id: BlockId, offset: usize) -> Equal {
+        let Some(ctx) = &self.blocks[id.0].context else { return Equal::default() };
+        (0..offset + ctx.types.len()).map(|slot| slot.checked_sub(offset).and_then(|slot| ctx.values.slot_class(slot as u16))).collect()
     }
 
     /// JIT compile one block, returning the JIT code offset and optionally the next block to
