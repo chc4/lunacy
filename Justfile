@@ -609,7 +609,7 @@ graph-golden name:
     LUNACY_GOLDEN={{name}} LUNACY_GRAPH_DIR=$PWD/working/graphs/{{name}} {{SHARED}} cargo test --features graph --test golden_tests test_golden
 # `graph-golden`'s graphs of lua_tests/<name>.lua with `env` (an assignment, such as
 # `LUNACY_NO_FUSION=1`) and without, side by side in working/graphs/<name>-vs/index.html
-# (tools/graph_compare.py): searchable, over the residuals whose counts differ.
+# (tools/graph_view.py compare): searchable, over the residuals whose counts differ.
 graph-golden-vs name env:
     #!/usr/bin/env bash
     set -euo pipefail
@@ -618,9 +618,31 @@ graph-golden-vs name env:
     mv working/graphs/{{name}} working/graphs/{{name}}-with
     just graph-golden {{name}}
     mv working/graphs/{{name}} working/graphs/{{name}}-without
-    python3 tools/graph_compare.py --before working/graphs/{{name}}-with --after working/graphs/{{name}}-without \
+    python3 tools/graph_view.py compare --before working/graphs/{{name}}-with --after working/graphs/{{name}}-without \
         --out working/graphs/{{name}}-vs --before-label "{{env}}" --after-label "default" \
         --title "{{name}}" --about "Residual graphs of lua_tests/{{name}}.lua from the golden runner, with {{env}} and without."
+# The first region the JIT traces in each of `runs` (`benchmark:times`, HYPERFINES if none), its
+# traces boxed, as one page to flip through in working/graph-traces/index.html (tools/graph_view.py
+# traces). Each run is traced as `trace` traces it, into working/graph-traces/<benchmark>.fxt.
+graph-traces *runs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runs="{{runs}}"
+    [ -n "$runs" ] || runs="{{HYPERFINES}}"
+    mkdir -p working/graph-traces
+    traces=()
+    for run in $runs; do
+        benchmark=${run%:*}; times=${run#*:}
+        # A benchmark run at several sizes is traced at its first.
+        [[ " ${traces[*]:-} " == *" working/graph-traces/$benchmark.fxt "* ]] && continue
+        if just trace $benchmark $times > working/graph-traces/$benchmark.log 2>&1; then
+            mv working/lunacy.fxt working/graph-traces/$benchmark.fxt
+            traces+=(working/graph-traces/$benchmark.fxt)
+        else
+            echo "$benchmark: its traced run failed (working/graph-traces/$benchmark.log)"
+        fi
+    done
+    python3 tools/graph_view.py traces --out working/graph-traces "${traces[@]}"
 graph-release name:
     mkdir -p working
     luac5.1 -o working/{{name}}.bin {{name}}.lua
