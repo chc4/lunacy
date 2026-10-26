@@ -2686,6 +2686,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     Event::Edge(to) => format!("->{}", ids[*to].0),
                     Event::Exit(slots) => format!("exit({})", listed(slots)),
                 }).collect::<Vec<_>>().join(" ");
+                let instructions = &self.blocks[block.0].instructions;
+                let residuals = instructions[..runs_to(instructions)].iter().enumerate().map(|(off, res)| format!("{off}: {res:?}")).collect::<Vec<_>>().join("\n");
                 crate::tracing::instant("jit", "region_block", &[
                     ("region", entry.0.into()),
                     ("block", block.0.into()),
@@ -2697,6 +2699,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ("hints", hints.as_str().into()),
                     ("next", next[b].map_or_else(String::new, |n| ids[n].0.to_string()).as_str().into()),
                     ("events", events.as_str().into()),
+                    ("residuals", residuals.as_str().into()),
                 ]);
             }
             let mut visit = vec![0; traces.len()];
