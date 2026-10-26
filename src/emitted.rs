@@ -77,9 +77,8 @@ pub trait Emitted: std::fmt::Debug {
     fn operands(&self) -> &[usize];
     /// How the op uses each operand.
     fn accesses(&self) -> &'static [Access];
-    /// The operands it takes and gives as unboxed doubles, in XMM registers: bit `i` for operand
-    /// `i`.
-    fn doubles(&self) -> u8;
+    /// The operands it takes and gives as unboxed doubles, in XMM registers, by index.
+    fn doubles(&self) -> crate::bitset::BitSet;
     /// Its captures' values, in the order it declares them.
     fn captures(&self) -> SmallVec<[u64; 2]>;
     /// Whether it selects an exit: it has a second, or a cold path. See Note [Window exits].
@@ -196,9 +195,9 @@ macro_rules! emitted {
             fn accesses(&self) -> &'static [$crate::window::Access] {
                 &[$($crate::window::Access::$access),*]
             }
-            fn doubles(&self) -> u8 {
+            fn doubles(&self) -> $crate::bitset::BitSet {
                 let forms: &[bool] = &[$($double),*];
-                forms.iter().enumerate().fold(0, |bits, (i, &double)| bits | u8::from(double) << i)
+                forms.iter().enumerate().filter(|&(_, &double)| double).map(|(i, _)| i).collect()
             }
             fn captures(&self) -> smallvec::SmallVec<[u64; 2]> {
                 smallvec::smallvec![$($crate::window::Capture::to_bits(self.$cap)),*]
@@ -252,7 +251,7 @@ fn standalone(op: &dyn Emitted) -> Standing {
     let (mut xmms, mut gps) = (0u8, 0usize);
     let mut regs: SmallVec<[u8; 8]> = SmallVec::new();
     for i in 0..op.operands().len() {
-        if op.doubles() >> i & 1 == 1 {
+        if op.doubles().contains(i) {
             regs.push(xmms);
             xmms += 1;
         } else {
@@ -272,7 +271,7 @@ fn standalone(op: &dyn Emitted) -> Standing {
     for (i, access) in op.accesses().iter().enumerate() {
         if access.reads() {
             let disp = input * 8;
-            if op.doubles() >> i & 1 == 1 {
+            if op.doubles().contains(i) {
                 dynasm!(ops ; .arch x64 ; vmovq Rx(regs[i]), QWORD [rdi + disp]);
             } else {
                 dynasm!(ops ; .arch x64 ; mov Rq(regs[i]), QWORD [rdi + disp]);
@@ -292,7 +291,7 @@ fn standalone(op: &dyn Emitted) -> Standing {
         for (i, access) in op.accesses().iter().enumerate() {
             if access.writes() {
                 let disp = output * 8;
-                if op.doubles() >> i & 1 == 1 {
+                if op.doubles().contains(i) {
                     dynasm!(ops ; .arch x64 ; vmovq QWORD [rsi + disp], Rx(regs[i]));
                 } else {
                     dynasm!(ops ; .arch x64 ; mov QWORD [rsi + disp], Rq(regs[i]));
@@ -332,7 +331,7 @@ pub fn interp(op: &dyn Emitted, state: &mut RunState<'_, '_>) {
     for (i, (&slot, access)) in op.operands().iter().zip(op.accesses()).enumerate() {
         if access.reads() {
             let bits = state.vals[state.base.wrapping_add(slot)].bits();
-            inputs.push(if op.doubles() >> i & 1 == 1 { bits.wrapping_sub(LBoxed::DOUBLE_ENCODE_OFFSET) } else { bits });
+            inputs.push(if op.doubles().contains(i) { bits.wrapping_sub(LBoxed::DOUBLE_ENCODE_OFFSET) } else { bits });
         }
     }
     let mut outputs = [0u64; 8];
@@ -365,7 +364,7 @@ pub fn interp(op: &dyn Emitted, state: &mut RunState<'_, '_>) {
             let bits = outputs[output];
             // SAFETY: an unboxed output is a double the op computed from boxed numbers. See Note
             // [Arithmetic NaNs].
-            state.vals[state.base.wrapping_add(slot)] = if op.doubles() >> i & 1 == 1 {
+            state.vals[state.base.wrapping_add(slot)] = if op.doubles().contains(i) {
                 unsafe { LBoxed::from_arith(f64::from_bits(bits)) }
             } else {
                 unsafe { LBoxed::from_bits(bits) }

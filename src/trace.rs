@@ -9,16 +9,17 @@ use smallvec::SmallVec;
 // Allocation", 2018; docs/trace-register-allocation.md). A compiled region's
 // blocks are partitioned into traces: sequences of blocks where each is a
 // successor of the one before it, joined by forward edges (not retreating edges
-// of the region's depth-first walk from its root; see Note [Region root]).
-// Building the partition is a policy
-// (`Policy`); allocation is correct for any partition. Each trace is then
-// allocated by one backward pass, with the slot liveness computed here, and
-// every edge other than one between consecutive blocks of a trace is resolved
-// at its jump.
+// of the region's depth-first walk from its entry). Building the partition is a
+// policy (`Policy`); allocation is correct for any partition. Each trace is then
+// planned by one forward pass (Note [Trace allocation]), with the slot liveness
+// computed here, and every edge other than one between consecutive blocks of a
+// trace is resolved at its jump.
 //
-// Liveness is of stack slots in the window's sense: a slot is live at a point
-// if a later read in the region can take its value from a register, so a flush
-// point, after which everything is loaded from the stack, ends every live range.
+// Liveness is of stack slots, the variables: a slot is live at a point if its
+// value may be used later, from a register or from its stack home. A flush, an
+// exit to the interpreter and an edge leaving the region may read any slot's
+// stack home, so every slot is live before one. Whether a live value is kept in
+// a register is the allocator's choice, by how far off its next use is.
 // It is one backward pass over the region in postorder, then for each loop (a
 // retreating edge whose target dominates its source) adding what is live into
 // the loop's header to every block of the loop. Slots aren't SSA values, so a
@@ -26,28 +27,7 @@ use smallvec::SmallVec;
 // over-approximation, which costs only register pressure since every slot has
 // its stack home. A region with a retreating edge whose target doesn't
 // dominate its source is irreducible; every block of it gets every slot the
-// region reads, or that a block outside it wants in a register.
-
-// Note [Region root]
-// ~~~~~~~~~~~~~~~~~~
-// Trace register allocation assumes a control-flow graph whose start block has
-// no predecessors, so every loop is entered from outside it at its header, the
-// target of its back edges, and a trace goes through a loop from its entry to
-// its end. A region is compiled from the block an edge compiled (Note [Edge
-// counts]), which may lie inside a loop: its entry can have predecessors in the region, and
-// the loop's own entry, upstream of the entry, isn't in the region at all.
-// Walking the region from its entry would make the edge into the entry the
-// loop's back edge, cutting the loop wherever compilation was triggered.
-//
-// So the region is walked from its root instead: of the blocks on a cycle
-// through the entry (those that reach it, since every block is reachable from
-// the entry), the one at the lowest bytecode PC, the lowest id among versions of
-// that PC. Lua bytecode lays a loop out as a contiguous range of PCs holding the
-// loops nested in it, with its backward jump landing on the range's first
-// instruction, so this is the header of the outermost loop around the entry.
-// Block ids don't serve: they follow the order in which blocks were specialized,
-// and the versions a loop settles into can first be reached anywhere inside it.
-// When the entry is on no cycle it is the root.
+// region uses.
 
 /// What a block does with stack slots and control flow, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -58,6 +38,8 @@ pub enum Event {
     Write(usize),
     /// A residual that clobbers the window or reads the stack.
     Flush,
+    /// An exit to the interpreter, which reads the stack.
+    Leave,
     /// An edge to the region's block with this index.
     Edge(usize),
     /// An edge leaving the region, to a block compiled already, which wants
@@ -66,15 +48,13 @@ pub enum Event {
 }
 
 /// A block of a region. Its weight is how often it ran recently, and each of its edges into the
-/// region has a weight of its own (Note [Most frequent edge]). Its PC finds the region's root
-/// (Note [Region root]).
+/// region has a weight of its own (Note [Most frequent edge]).
 #[derive(Debug, Clone)]
 pub struct Block {
     pub events: Vec<Event>,
     pub weight: u64,
     pub weights: SmallVec<[(usize, u64); 2]>,
     pub id: usize,
-    pub pc: usize,
     pub ran: bool,
 }
 
@@ -85,9 +65,7 @@ pub struct Region {
     pub blocks: Vec<Block>,
     succs: Vec<SmallVec<[usize; 2]>>,
     preds: Vec<SmallVec<[usize; 2]>>,
-    /// Where the depth-first walk starts. See Note [Region root].
-    root: usize,
-    /// Blocks in postorder of the depth-first walk from the root.
+    /// Blocks in postorder of the depth-first walk from the entry.
     postorder: Vec<usize>,
     /// The retreating edges of that walk: to a block still on its stack.
     retreating: Vec<(usize, usize)>,
@@ -114,24 +92,12 @@ impl Region {
                 preds[target].push(b);
             }
         }
-        let mut reaches_entry = vec![false; n];
-        reaches_entry[0] = true;
-        let mut work = vec![0];
-        while let Some(b) = work.pop() {
-            for &p in &preds[b] {
-                if !reaches_entry[p] {
-                    reaches_entry[p] = true;
-                    work.push(p);
-                }
-            }
-        }
-        let root = (0..n).filter(|&b| reaches_entry[b]).min_by_key(|&b| (blocks[b].pc, blocks[b].id)).unwrap();
         // Depth-first walk: 0 unvisited, 1 on the stack, 2 finished.
         let mut state = vec![0u8; n];
         let mut postorder = Vec::with_capacity(n);
         let mut retreating = Vec::new();
-        let mut stack = vec![(root, 0)];
-        state[root] = 1;
+        let mut stack = vec![(0, 0)];
+        state[0] = 1;
         while let Some((b, next)) = stack.last_mut() {
             let b = *b;
             match succs[b].get(*next).copied() {
@@ -154,7 +120,7 @@ impl Region {
             }
         }
         assert_eq!(postorder.len(), n, "every block reachable from the entry");
-        Region { blocks, succs, preds, root, postorder, retreating }
+        Region { blocks, succs, preds, postorder, retreating }
     }
 
     pub fn succs(&self, b: usize) -> &[usize] {
@@ -163,10 +129,6 @@ impl Region {
 
     pub fn postorder(&self) -> &[usize] {
         &self.postorder
-    }
-
-    pub fn root(&self) -> usize {
-        self.root
     }
 
     /// The blocks entered by a retreating edge: the loops' headers.
@@ -178,15 +140,15 @@ impl Region {
         self.retreating.contains(&(from, to))
     }
 
-    /// Whether every path from the root to `b` passes through `d`.
+    /// Whether every path from the entry to `b` passes through `d`.
     fn dominates(&self, d: usize, b: usize) -> bool {
-        if d == self.root || d == b {
+        if d == 0 || d == b {
             return true;
         }
         let mut seen = vec![false; self.blocks.len()];
         seen[d] = true;
-        seen[self.root] = true;
-        let mut work = vec![self.root];
+        seen[0] = true;
+        let mut work = vec![0];
         while let Some(x) = work.pop() {
             if x == b {
                 return false;
@@ -215,8 +177,8 @@ impl Region {
                 for event in &block.events {
                     match event {
                         Event::Read(slot) => every.insert(*slot),
-                        Event::Exit(slots) => every.union(slots),
-                        _ => {}
+                        Event::Flush | Event::Leave | Event::Exit(_) => every = Slots::every(),
+                        Event::Write(_) | Event::Edge(_) => {}
                     }
                 }
             }
@@ -274,7 +236,7 @@ impl Region {
                                 Event::Read(slot) => reads.insert(*slot),
                                 Event::Write(slot) => writes.insert(*slot),
                                 Event::Exit(slots) => reads.union(slots),
-                                Event::Flush | Event::Edge(_) => {}
+                                Event::Flush | Event::Leave | Event::Edge(_) => {}
                             }
                         }
                     }
@@ -314,9 +276,9 @@ pub fn block_live_in(events: &[Event], live_in: impl Fn(usize) -> Slots) -> Slot
         match event {
             Event::Read(slot) => live.insert(*slot),
             Event::Write(slot) => live.remove(*slot),
-            Event::Flush => live = Slots::default(),
             Event::Edge(target) => live.union(&live_in(*target)),
-            Event::Exit(slots) => live.union(slots),
+            // Each may read any slot's stack home.
+            Event::Flush | Event::Leave | Event::Exit(_) => live = Slots::every(),
         }
     }
     live
@@ -328,7 +290,7 @@ pub enum Policy {
     /// Every block its own trace, allocated in postorder.
     SingleBlock,
     /// Start at a block whose predecessors are all in traces (at first the
-    /// root; the most frequent otherwise), and append the most frequent
+    /// entry; the most frequent otherwise), and append the most frequent
     /// successor while it isn't in a trace or across a retreating edge. See
     /// Note [Most frequent edge].
     Unidirectional,
@@ -391,7 +353,7 @@ impl Region {
         }
         while let Some(fallback) = (0..n).filter(|&b| !placed[b]).min_by_key(|&b| hotter(b)) {
             let start = match policy {
-                Policy::Unidirectional if traces.is_empty() => self.root,
+                Policy::Unidirectional if traces.is_empty() => 0,
                 Policy::Unidirectional => (0..n)
                     .filter(|&b| !placed[b] && self.preds[b].iter().all(|&p| placed[p]))
                     .min_by_key(|&b| hotter(b))
@@ -439,16 +401,11 @@ impl Region {
 mod tests {
     use super::*;
 
-    /// A block reading, writing and jumping as `events` say, with hotness 0
-    /// unless `hot` says otherwise (lower is hotter), and its index as its id and PC.
+    /// A block reading, writing and jumping as `events` say, with hotness 0 unless `hot` says
+    /// otherwise (lower is hotter), and its index as its id. A block's weight is the higher the
+    /// hotter it is, and an edge's the sum of its blocks': the heaviest edge out of a block goes to
+    /// its hottest successor, and the heaviest into it comes from its hottest predecessor.
     fn region(blocks: &[&[Event]], hot: &[(usize, usize)]) -> Region {
-        region_at(blocks, hot, &(0..blocks.len()).collect::<Vec<_>>(), &(0..blocks.len()).collect::<Vec<_>>())
-    }
-
-    /// As `region`, with each block's id and PC. A block's weight is the higher the hotter it is,
-    /// and an edge's the sum of its blocks': the heaviest edge out of a block goes to its hottest
-    /// successor, and the heaviest into it comes from its hottest predecessor.
-    fn region_at(blocks: &[&[Event]], hot: &[(usize, usize)], ids: &[usize], pcs: &[usize]) -> Region {
         let weight = |b: usize| 1000 - hot.iter().find(|(x, _)| *x == b).map_or(0, |&(_, h)| h) as u64;
         Region::new(
             blocks
@@ -459,27 +416,10 @@ mod tests {
                         Event::Edge(target) => Some((target, weight(b) + weight(target))),
                         _ => None,
                     }).collect();
-                    Block { events: events.to_vec(), weight: weight(b), weights, id: ids[b], pc: pcs[b], ran: true }
+                    Block { events: events.to_vec(), weight: weight(b), weights, id: b, ran: true }
                 })
                 .collect(),
         )
-    }
-
-    /// Whether `to` is reachable from `from`.
-    fn reaches(region: &Region, from: usize, to: usize) -> bool {
-        let mut seen = vec![false; region.blocks.len()];
-        let mut work = vec![from];
-        while let Some(b) = work.pop() {
-            if b == to {
-                return true;
-            }
-            for &s in region.succs(b) {
-                if !std::mem::replace(&mut seen[s], true) {
-                    work.push(s);
-                }
-            }
-        }
-        false
     }
 
     use Event::{Edge as E, Flush as F, Read as R, Write as W};
@@ -491,17 +431,10 @@ mod tests {
     /// frequency-driven policies join each block to its most frequent successor
     /// (or, growing upwards, predecessor), and end a trace only where a more
     /// frequent neighbour than any that could extend it can't (Note [Most
-    /// frequent edge]). And the region's root is the block at the lowest PC
-    /// (then id) of those reaching the entry.
+    /// frequent edge]).
     fn check(region: &Region, policy: Policy) -> Vec<Vec<usize>> {
         let traces = region.traces(policy);
         let n = region.blocks.len();
-        let key = |b: usize| (region.blocks[b].pc, region.blocks[b].id);
-        let root = region.root();
-        assert!(reaches(region, root, 0), "the root {root} is on a cycle through the entry");
-        for b in (0..n).filter(|&b| reaches(region, b, 0)) {
-            assert!(key(root) <= key(b), "block {b} reaches the entry at a lower PC than the root {root}");
-        }
         let mut trace_of = vec![usize::MAX; n];
         for (t, trace) in traces.iter().enumerate() {
             assert!(!trace.is_empty(), "{policy:?}: an empty trace");
@@ -559,7 +492,7 @@ mod tests {
                     }
                 }
                 if policy == Policy::Unidirectional {
-                    assert_eq!(traces[0][0], root, "the first trace starts at the root");
+                    assert_eq!(traces[0][0], 0, "the first trace starts at the entry");
                 }
             }
         }
@@ -669,61 +602,6 @@ mod tests {
     }
 
     #[test]
-    fn region_entered_inside_its_loop() {
-        // The region's entry 0, the block an edge compiled,
-        // is the end of the loop 1 -> 2 -> 0 -> 1, whose header 1 is at the
-        // lowest PC and exits to 3. The loop is walked from its header.
-        let r = region_at(&[&[R(3), E(1)], &[E(2), E(3)], &[W(3), E(0)], &[]], &[(3, 50)], &[0, 1, 2, 3], &[6, 2, 4, 8]);
-        assert_eq!(r.root(), 1);
-        assert!(r.is_retreating(0, 1));
-        for policy in POLICIES {
-            check(&r, policy);
-        }
-        assert_eq!(check(&r, Policy::Unidirectional), vec![vec![1, 2, 0], vec![3]]);
-        check_liveness(&r);
-    }
-
-    #[test]
-    fn nested_loop_entered_inside_its_inner_loop() {
-        // The region of lua_tests/window_nested_loop.lua, compiled from its
-        // inner loop's first block 0. The outer loop runs 7 -> 8 -> 9 (its body,
-        // entering the inner loop) and 5 (its end, back to 7 or out to 6); the
-        // inner loop is 0, branching to 1 -> 2 or 3 -> 4, which both end it (back
-        // to 0 or on to 5). The lowest id is the inner loop's block 2, first
-        // reached from outside the region; the lowest PC is the outer loop's
-        // header 7, and the walk from it nests the inner loop in the outer.
-        let r = region_at(
-            &[
-                &[R(12), E(1), E(3)],
-                &[W(3), E(2)],
-                &[W(9), E(0), E(5)],
-                &[E(4)],
-                &[W(3), E(0), E(5)],
-                &[W(3), E(7), E(6)],
-                &[],
-                &[W(8), E(8)],
-                &[E(9)],
-                &[W(12), E(0), E(5)],
-            ],
-            &[(1, 30), (2, 29), (3, 34), (4, 34), (5, 57), (6, 64), (7, 57), (8, 57), (9, 57)],
-            &[27, 30, 22, 28, 29, 23, 24, 25, 26, 31],
-            &[10, 12, 16, 14, 16, 17, 20, 5, 8, 16],
-        );
-        assert_eq!(r.root(), 7);
-        let mut retreating = r.retreating.clone();
-        retreating.sort();
-        assert_eq!(retreating, vec![(2, 0), (4, 0), (5, 7)]);
-        for policy in POLICIES {
-            check(&r, policy);
-        }
-        // The inner loop's header follows the outer loop's body into it, and
-        // the trace ends at the inner loop's end 2, which goes back to 0 more
-        // often than on to the outer loop's end 5.
-        assert_eq!(check(&r, Policy::Unidirectional), vec![vec![7, 8, 9, 0, 1, 2], vec![3, 4], vec![5], vec![6]]);
-        check_liveness(&r);
-    }
-
-    #[test]
     fn nested_loops() {
         // 0 -> 1 (outer header) -> 2 (inner header) -> 3 -> 2, 2 -> 4 -> 1, 1 -> 5.
         let r = region(
@@ -777,10 +655,13 @@ mod tests {
     }
 
     #[test]
-    fn a_flush_ends_live_ranges() {
+    fn a_flush_uses_every_slot() {
         let r = region(&[&[W(1), E(1)], &[F, R(1)]], &[]);
         check_liveness(&r);
-        assert_eq!(r.liveness()[1], Slots::default());
+        assert_eq!(r.liveness()[1], Slots::every());
+        let mut written = Slots::every();
+        written.remove(1);
+        assert_eq!(r.liveness()[0], written);
     }
 
     #[test]
@@ -834,7 +715,7 @@ mod tests {
                     for _ in 0..rng.below(3) {
                         events.push(Event::Edge(rng.below(n)));
                     }
-                    Block { events, weight: rng.below(3) as u64 * 20, weights: SmallVec::new(), id: b, pc: rng.below(n), ran: rng.below(4) != 0 }
+                    Block { events, weight: rng.below(3) as u64 * 20, weights: SmallVec::new(), id: b, ran: rng.below(4) != 0 }
                 })
                 .collect();
             // The spanning tree: every block's parent jumps to it somewhere.

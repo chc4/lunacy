@@ -8,6 +8,7 @@ use std::rc::Rc;
 use std::cell::{Cell, RefCell};
 
 use crate::vm::{CallstackEntry, HashWitness, NClosure, NativeFunc, Opcode, Location, Return, Upvalue};
+use crate::bitset::BitSet;
 use crate::classes::{ClassFact, Label, Loc, Root, Target};
 use qcell::{LCell, LCellOwner};
 use crate::{Owner, TLCell, TlcOwner};
@@ -72,7 +73,7 @@ pub struct Block {
     allocates: bool,
     /// A version of a pc's context, which jumps to it enter. See Note [Version
     /// compatibility].
-    context: Option<Rc<Context>>,
+    pub(crate) context: Option<Rc<Context>>,
     /// The upvalue cells holding their upvalue's value whenever the block is entered, by
     /// `cell` index: every cell where its context isn't known. See Note [Upvalue cells].
     pub cells: u32,
@@ -388,108 +389,6 @@ pub enum YieldOp {
     CollectGarbage,
 }
 
-/// A set of slots, as bits: the first 64 inline, as a hash key is cloned with every context.
-/// Sets with the same slots are equal, however many words they have.
-#[derive(Debug, Clone, Default)]
-pub struct SlotSet(SmallVec<[u64; 1]>);
-
-impl SlotSet {
-    /// The words up to the last one with a slot in it.
-    fn words(&self) -> &[u64] {
-        let len = self.0.iter().rposition(|&word| word != 0).map_or(0, |last| last + 1);
-        &self.0[..len]
-    }
-
-    pub fn contains(&self, slot: usize) -> bool {
-        self.0.get(slot / 64).is_some_and(|word| word & 1 << (slot % 64) != 0)
-    }
-
-    pub fn insert(&mut self, slot: usize) {
-        if self.0.len() <= slot / 64 {
-            self.0.resize(slot / 64 + 1, 0);
-        }
-        self.0[slot / 64] |= 1 << (slot % 64);
-    }
-
-    pub fn remove(&mut self, slot: usize) {
-        if let Some(word) = self.0.get_mut(slot / 64) {
-            *word &= !(1 << (slot % 64));
-        }
-    }
-
-    pub fn clear(&mut self) {
-        self.0.clear();
-    }
-
-    /// Keep only the slots `other` has too.
-    pub fn intersect_with(&mut self, other: &SlotSet) {
-        for (i, word) in self.0.iter_mut().enumerate() {
-            *word &= other.0.get(i).copied().unwrap_or(0);
-        }
-    }
-
-    /// Whether `other` has every slot this has.
-    pub fn is_subset(&self, other: &SlotSet) -> bool {
-        self.0.iter().enumerate().all(|(i, &word)| word & !other.0.get(i).copied().unwrap_or(0) == 0)
-    }
-
-    pub fn iter(&self) -> impl Iterator<Item = usize> + '_ {
-        self.0.iter().enumerate().flat_map(|(i, &word)| (0..64).filter(move |bit| word & 1 << bit != 0).map(move |bit| i * 64 + bit))
-    }
-}
-
-impl FromIterator<usize> for SlotSet {
-    fn from_iter<I: IntoIterator<Item = usize>>(slots: I) -> Self {
-        let mut set = SlotSet::default();
-        for slot in slots {
-            set.insert(slot);
-        }
-        set
-    }
-}
-
-impl PartialEq for SlotSet {
-    fn eq(&self, other: &Self) -> bool {
-        self.words() == other.words()
-    }
-}
-
-impl Eq for SlotSet {}
-
-impl std::hash::Hash for SlotSet {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.words().hash(state)
-    }
-}
-
-#[cfg(test)]
-mod slot_set_tests {
-    use super::SlotSet;
-    use std::hash::{BuildHasher, Hash};
-
-    fn hash(set: &SlotSet) -> u64 {
-        rustc_hash::FxBuildHasher.hash_one(set)
-    }
-
-    #[test]
-    fn a_slot_set_is_its_slots() {
-        let mut far: SlotSet = [3, 70, 130].into_iter().collect();
-        assert!(far.contains(3) && far.contains(70) && far.contains(130) && !far.contains(4) && !far.contains(200));
-        assert_eq!(far.iter().collect::<Vec<_>>(), vec![3, 70, 130]);
-        far.remove(70);
-        far.remove(130);
-        let near: SlotSet = [3].into_iter().collect();
-        assert_eq!(far, near, "emptied words count for nothing");
-        assert_eq!(hash(&far), hash(&near));
-        assert!(near.is_subset(&far) && SlotSet::default().is_subset(&near) && !near.is_subset(&SlotSet::default()));
-        let mut both: SlotSet = [3, 9, 100].into_iter().collect();
-        both.intersect_with(&[9, 100, 101].into_iter().collect());
-        assert_eq!(both, [9, 100].into_iter().collect());
-        both.clear();
-        assert_eq!(both, SlotSet::default());
-    }
-}
-
 #[derive(Debug, Clone)]
 pub struct HashKey<'src, 'intern> {
     /// The slot of the table the key is in.
@@ -501,7 +400,7 @@ pub struct HashKey<'src, 'intern> {
     pub known_type: Option<CType>,
     /// The slots access through which is already checked for aliasing, so it needs no epoch
     /// check.
-    pub hazards: SlotSet,
+    pub hazards: BitSet,
     /// Where the table its field is in comes from: `idx`'s register, or down
     /// that register's table's `__index` chain. See Note [Table metatables].
     pub place: Place,
@@ -611,7 +510,7 @@ impl<'src, 'intern> HashKey<'src, 'intern> {
     /// Note [Version compatibility].
     fn free() -> Self {
         HashKey {
-            idx: OUTER, key: crate::chunk::Constant::Nil, known_type: None, hazards: SlotSet::default(), place: Place::Register, chain: None, missing: false, origins: FieldOrigins::default(), made: FieldOrigins::default(),
+            idx: OUTER, key: crate::chunk::Constant::Nil, known_type: None, hazards: BitSet::default(), place: Place::Register, chain: None, missing: false, origins: FieldOrigins::default(), made: FieldOrigins::default(),
             #[cfg(feature = "tracing")]
             origin: 0,
         }
@@ -3602,7 +3501,10 @@ impl Context {
 
     /// Whether a trip falsifies something it knows. See Note [Watched tables].
     fn trips(&self) -> bool {
-        self.values.all_facts().any(|fact| !fact.survives_trip())
+        // Settled, so the facts of classes nothing reaches any more don't count.
+        let mut values = self.values.clone();
+        values.settle();
+        values.all_facts().any(|fact| !fact.survives_trip())
     }
 
     /// The slot of the table, and the name, of the field hash key `href` names: a string key of a
@@ -6418,6 +6320,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 let mut theirs = hkey.clone();
                 theirs.idx = owner;
                 theirs.clear_checks();
+                // A check made through the parameter holds for every caller slot holding that table.
+                if hkey.checked(hkey.idx) {
+                    for slot in (0..caller.types.len()).filter(|&slot| slot == owner || caller.values.same(Loc::root(Root::Slot(slot as u16)), Loc::root(Root::Slot(owner as u16)))) {
+                        theirs.check(slot);
+                    }
+                }
                 gained.push((owner, HashRef(i as u8)));
                 theirs
             },
@@ -8855,10 +8763,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 let recent = self.jctx.edges.count(from, id, count_by);
                 // Only an edge where a region should start compiles one: a loop's back edge, into
                 // a function or back into one, or after JIT code exits. See Note [Edge counts].
-                let starts = count_by > 1 || {
-                    let (source, target) = (&self.blocks[from.0], &self.blocks[id.0]);
-                    source.proto != target.proto || target.pc <= source.pc
-                };
+                let starts = count_by > 1 || id.0 <= from.0 || self.blocks[from.0].proto != self.blocks[id.0].proto;
                 #[cfg(feature = "tracing")]
                 let (edge, exited) = (from, count_by > 1);
                 (from, count_by) = (id, 1);
