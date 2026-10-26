@@ -288,6 +288,21 @@ impl Policy {
 // Taken into a trace, it would have the trace planned through code that
 // hasn't run, and its thunk is a hot exit if it turns out to be the way on.
 
+// Note [Future use]
+// ~~~~~~~~~~~~~~~~~
+// A trace's future use is the slots it, or the hot code it goes on into, reads
+// before writing them: the values worth keeping in the window at its start.
+// Each block goes on into its trace's next block, and a trace's last block into
+// its most frequent successor in the region, which may be in the middle of
+// another trace. So the hot path is followed across traces, round a loop even
+// when traces split it, where the sets settle at a fixpoint. Unlike liveness it
+// follows one path, so it says what the hot path reads, not what any path may.
+//
+// A flush ends every future use, as nothing after it reads a register, and a
+// block's code after its jump into the block it goes on into is the cold path,
+// which it leaves out. An exit is a use only where a trace leaves the region:
+// the slots the block it jumps to wants in registers.
+
 impl Region {
     /// The weight of the edge from block `from` to block `to`: none if it has none.
     pub fn edge(&self, from: usize, to: usize) -> u64 {
@@ -346,6 +361,58 @@ impl Region {
             traces.push(trace.into());
         }
         traces
+    }
+
+    /// The block each block of `traces` goes on into: its trace's next block, or for a trace's last
+    /// block its most frequent successor in the region, if it has one (Note [Most frequent edge]).
+    fn continuations(&self, traces: &[Vec<usize>]) -> Vec<Option<usize>> {
+        let mut next = vec![None; self.blocks.len()];
+        for trace in traces {
+            for pair in trace.windows(2) {
+                next[pair[0]] = Some(pair[1]);
+            }
+            let last = *trace.last().expect("a trace has a block");
+            next[last] = self.succs[last].iter().copied().min_by_key(|&s| (std::cmp::Reverse(self.edge(last, s)), self.blocks[s].id));
+        }
+        next
+    }
+
+    /// The future use of each block of `traces`, from it on. See Note [Future use].
+    pub fn future_uses(&self, traces: &[Vec<usize>]) -> Vec<Slots> {
+        let next = self.continuations(traces);
+        let mut future = vec![Slots::default(); self.blocks.len()];
+        loop {
+            let mut changed = false;
+            for &b in traces.iter().rev().flat_map(|trace| trace.iter().rev()) {
+                let computed = self.block_future_use(b, next[b], &future);
+                if computed != future[b] {
+                    future[b] = computed;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return future;
+            }
+        }
+    }
+
+    /// The future use of block `b`, going on into `next`, or leaving the region if none, given what
+    /// `future` has for the blocks after it.
+    fn block_future_use(&self, b: usize, next: Option<usize>, future: &[Slots]) -> Slots {
+        let events = &self.blocks[b].events;
+        // The block goes on at its last jump into `next`; its code after that jump is the cold path.
+        let on = next.and_then(|n| events.iter().rposition(|event| *event == Event::Edge(n)).map(|at| (n, at)));
+        let (mut live, end) = on.map_or((Slots::default(), events.len()), |(n, at)| (future[n], at));
+        for event in events[..end].iter().rev() {
+            match event {
+                Event::Read(slot) => live.insert(*slot),
+                Event::Write(slot) => live.remove(*slot),
+                Event::Flush => live = Slots::default(),
+                Event::Exit(slots) if on.is_none() => live.union(slots),
+                Event::Exit(_) | Event::Leave | Event::Edge(_) => {}
+            }
+        }
+        live
     }
 }
 
@@ -602,6 +669,45 @@ mod tests {
         let mut written = Slots::every();
         written.remove(1);
         assert_eq!(r.liveness()[0], written);
+    }
+
+    fn slots(of: &[usize]) -> Slots {
+        let mut slots = Slots::default();
+        of.iter().for_each(|&slot| slots.insert(slot));
+        slots
+    }
+
+    /// A block's future use is what it reads before writing, then what the block it goes on into
+    /// does; a flush ends it, and an exit leaving the region uses what its target wants.
+    #[test]
+    fn future_use_follows_the_trace() {
+        let r = region(&[&[R(1), E(1)], &[R(2), W(1), Event::Exit(slots(&[8])), F, R(3)]], &[]);
+        let traces = r.traces(Policy::Unidirectional);
+        assert_eq!(traces, vec![vec![0, 1]]);
+        let future = r.future_uses(&traces);
+        assert_eq!(future[1], slots(&[2, 8]));
+        assert_eq!(future[0], slots(&[1, 2, 8]));
+    }
+
+    /// A loop split across two traces carries the uses of its whole body round it, but not the cold
+    /// exit's.
+    #[test]
+    fn future_use_goes_round_a_split_loop() {
+        // 0 -> 1 -> 2 -> 1, and 2 out to 3, colder.
+        let r = region(&[&[E(1)], &[R(5), E(2)], &[R(6), E(1), E(3)], &[R(7)]], &[(3, 50)]);
+        let future = r.future_uses(&[vec![0, 1], vec![2], vec![3]]);
+        assert_eq!(future[0], slots(&[5, 6]));
+        assert_eq!(future[2], slots(&[5, 6]));
+    }
+
+    /// A block's code after its jump into the block it goes on into is the cold path.
+    #[test]
+    fn future_use_leaves_out_the_cold_path() {
+        // 0 goes on into 1, the hotter; after its jump to 1 it reads 9 on the way to 2.
+        let r = region(&[&[E(1), R(9), E(2)], &[R(4)], &[]], &[(2, 50)]);
+        let traces = r.traces(Policy::Unidirectional);
+        assert_eq!(traces[0], vec![0, 1]);
+        assert_eq!(r.future_uses(&traces)[0], slots(&[4]));
     }
 
     /// An edge back that didn't run recently enters no loop's header, but liveness still follows it.

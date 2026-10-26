@@ -48,8 +48,7 @@ use crate::window::{Access, Window, WINDOW};
 // ([`WindowAlloc::transfer`]): dirty values the target doesn't carry dirty and
 // that are live into it are stored, then its registers are filled as one
 // parallel move. A block's entry window has dirty the slots planned dirty, and
-// those the first jump to it that is compiled brings dirty unless its plan
-// says the edge into it enters a loop (`BlockPlan::rises`).
+// those the first jump to it that is compiled brings dirty.
 // The entry stub, for a block entered from the interpreter, loads its window
 // from the stack.
 
@@ -776,11 +775,10 @@ impl<'a> Framed<'a> {
 
 /// A step of a trace's blocks, as planning sees their residuals.
 pub enum Step<'a> {
-    /// A block's start, with its `Rise` if the edge into it enters more frequent code, the classes
-    /// of its slots' values, and the slots live into it. A block after the trace's head continues
-    /// from its `Continue`.
-    Start { rise: Option<Rise>, equal: Equal, live: Slots },
-    /// The jump into the trace's next block. Steps after it in its block are another path, which
+    /// A block's start, with the classes of its slots' values and the slots live into it. A block
+    /// after the trace's head continues from its `Continue`.
+    Start { equal: Equal, live: Slots },
+    /// The jump into the trace's next block. Steps after it in its block are the cold path, which
     /// the next block isn't entered from.
     Continue,
     /// A window op, and the `SKIP`s it can run at.
@@ -806,13 +804,6 @@ pub enum Step<'a> {
     /// A thunk the trace may leave through, storing the window: the code it lays out may read
     /// any slot.
     Leave,
-}
-
-/// An edge into more frequent code than it leaves: the slots the more frequent code reads, and
-/// those it writes.
-pub struct Rise {
-    pub reads: Slots,
-    pub writes: Slots,
 }
 
 /// A planned trace.

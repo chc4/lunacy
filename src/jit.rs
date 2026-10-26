@@ -1455,10 +1455,6 @@ pub struct BlockPlan {
     /// The slots its entry window has dirty, whichever jump into it is
     /// compiled first.
     dirty: Slots,
-    /// Whether the trace's edge into it enters more frequent code: its entry
-    /// window then has only `dirty` dirty; any other block's also has what the
-    /// first jump into it compiled has dirty.
-    rises: bool,
     /// The classes of its slots' values, which its entry window names together.
     equal: Equal,
     /// Per residual, for a window op with a stencil, its `SKIP` and the placement
@@ -1474,8 +1470,7 @@ impl BlockPlan {
     /// Its entry window, when `from` is the window of the first jump into it
     /// compiled.
     fn entry_window(&self, from: &Cache) -> Cache {
-        let none = Cache::default();
-        Cache::entry(self.entry.unpack(), &self.unboxed, if self.rises { &none } else { from }, &self.dirty, &self.equal)
+        Cache::entry(self.entry.unpack(), &self.unboxed, from, &self.dirty, &self.equal)
     }
 }
 
@@ -2662,12 +2657,16 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         for (b, live) in live_in.iter().enumerate() {
             window_dump!(self.jctx, "live into block {}: {:?}", ids[b].0, live.iter().collect::<Vec<_>>());
         }
-        // The region's blocks, which of them head loops, and its traces, for `just trace-sql`.
+        // The region's blocks, which of them head loops, its traces and their future uses, for `just
+        // trace-sql`.
         #[cfg(feature = "tracing")]
         {
             let headers: Vec<usize> = region.loop_headers().collect();
+            let future = region.future_uses(&traces);
+            let listed = |slots: &Slots| slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(" ");
             for (b, &block) in ids.iter().enumerate() {
                 let edges = region.succs(b).iter().map(|&to| format!("{}:{}", ids[to].0, region.edge(b, to))).collect::<Vec<_>>().join(" ");
+                let uses = listed(&future[b]);
                 crate::tracing::instant("jit", "region_block", &[
                     ("region", entry.0.into()),
                     ("block", block.0.into()),
@@ -2675,11 +2674,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ("weight", region.blocks[b].weight.into()),
                     ("edges", edges.as_str().into()),
                     ("header", u64::from(headers.contains(&b)).into()),
+                    ("future", uses.as_str().into()),
                 ]);
             }
             for (at, trace) in traces.iter().enumerate() {
                 let blocks = trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ");
-                crate::tracing::instant("jit", "trace", &[("region", entry.0.into()), ("trace", at.into()), ("blocks", blocks.as_str().into())]);
+                let uses = listed(&future[trace[0]]);
+                crate::tracing::instant("jit", "trace", &[("region", entry.0.into()), ("trace", at.into()), ("blocks", blocks.as_str().into()), ("future", uses.as_str().into())]);
             }
         }
     }

@@ -302,18 +302,21 @@ TRACE_COLORS = ['#2f6b4f', '#9a5b13', '#3b5a9c', '#8e3b6b', '#56702a', '#2c6f7d'
 
 def first_region(tp):
     """The first region traced in the run `tp` holds: its entry, its function, the edge it tiered
-    up on, its blocks and its traces."""
+    up on, its blocks and its traces, with their future uses."""
     entries = list(tp.query('SELECT region FROM jit_region_block ORDER BY ts LIMIT 1'))
     if not entries:
         return None
     region = entries[0].region
     blocks = [dict(block=r.block, pc=r.pc, weight=r.weight, header=bool(r.header),
-                   edges=[(int(t), int(w)) for t, w in (e.split(':') for e in (r.edges or '').split())])
-              for r in tp.query(f'SELECT block, pc, weight, header, edges FROM jit_region_block WHERE region = {region} ORDER BY ts')]
-    traces = [[int(b) for b in r.blocks.split()] for r in tp.query(f'SELECT trace, blocks FROM jit_trace WHERE region = {region} ORDER BY trace')]
+                   edges=[(int(t), int(w)) for t, w in (e.split(':') for e in (r.edges or '').split())],
+                   future=[int(slot) for slot in (r.future or '').split()])
+              for r in tp.query(f'SELECT block, pc, weight, header, edges, future FROM jit_region_block WHERE region = {region} ORDER BY ts')]
+    rows = list(tp.query(f'SELECT trace, blocks, future FROM jit_trace WHERE region = {region} ORDER BY trace'))
+    traces = [[int(b) for b in r.blocks.split()] for r in rows]
+    futures = [[int(slot) for slot in (r.future or '').split()] for r in rows]
     tier_up = next(iter(tp.query(f'SELECT entered_from, recent, forced FROM jit_tier_up WHERE block = {region} ORDER BY ts LIMIT 1')), None)
     compile_ = next(iter(tp.query(f'SELECT source, line FROM jit_compile WHERE block_id = {region} ORDER BY ts LIMIT 1')), None)
-    return dict(region=region, blocks=blocks, traces=traces,
+    return dict(region=region, blocks=blocks, traces=traces, futures=futures,
                 tier_up=None if tier_up is None else dict(source=tier_up.entered_from, recent=tier_up.recent, forced=bool(tier_up.forced)),
                 function=None if compile_ is None or compile_.source is None else f'{compile_.source}:{compile_.line}')
 
@@ -338,7 +341,8 @@ def region_dot(region):
         for b in trace:
             block = blocks[b]
             label = f'{b}\\npc {block["pc"]} · {block["weight"]}' + ('\\nloop header' if block['header'] else '')
-            extra = ', peripheries=2' if block['header'] else ''
+            extra = f', tooltip="future use: {" ".join(map(str, block["future"])) or "none"}"'
+            extra += ', peripheries=2' if block['header'] else ''
             extra += ', penwidth=2.2' if b == region['region'] else ''
             lines.append(f'    b{b} [label="{label}"{extra}];')
         lines.append('  }')
@@ -424,7 +428,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
 
 <header>
   <h1>__TITLE__</h1>
-  <p class="lede">The first region the JIT traced in each benchmark, entered at the block an edge tiered up. Each box is a trace in the order it was built; a block shows its id, its pc and how often it ran recently. Loop headers have a double border, and edges into them are dashed. An edge is as wide as it is heavy, and a trace's own edges take its color.</p>
+  <p class="lede">The first region the JIT traced in each benchmark, entered at the block an edge tiered up. Each box is a trace in the order it was built; a block shows its id, its pc and how often it ran recently. Loop headers have a double border, and edges into them are dashed. An edge is as wide as it is heavy, and a trace's own edges take its color. Each trace lists its future use, the slots its hot path reads before writing them, following each trace into its last block's hottest successor; hover a block for its own.</p>
 </header>
 
 <div class="bar">
@@ -483,7 +487,8 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
     run.traces.forEach((trace, at) => {
       const li = document.createElement("li"), sw = document.createElement("span"), text = document.createElement("span");
       sw.className = "swatch"; sw.style.background = colors[at % colors.length];
-      text.textContent = "trace " + at + ": " + trace.join(" ");
+      const future = run.futures[at].length ? run.futures[at].join(" ") : "none";
+      text.textContent = "trace " + at + ": " + trace.join(" ") + "  \u00b7  future use: " + future;
       li.append(sw, text); list.append(li);
     });
     view.innerHTML = run.svg;
