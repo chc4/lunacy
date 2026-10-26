@@ -2507,14 +2507,8 @@ pub fn emit_forprep(a: usize, sbx: i32, pc: usize) -> impl Coroutine<ResumeArg, 
 
 // FORLOOP's test, reading its index, limit and step in the integer encoding as
 // `II`, `LI` and `SI` say (see Note [Integers]), and comparing them as integers
-// if all are.
-//
-// Lua sets the loop variable only when the loop continues, but it is local to
-// the loop's body: after the loop exits nothing reads it before writing it,
-// and a closure capturing it has it closed (`CLOSE`) at the end of each
-// iteration, before this runs. So it is set on exit too, and the op needn't
-// read its old value.
-crate::window::windowed!(select ForLoop, [], [II: bool, LI: bool, SI: bool], |owner, state, base, tag| (idx, limit, step, out var) {
+// if all are. See Note [Loop variable].
+crate::window::windowed!(select ForLoop, [], [II: bool, LI: bool, SI: bool], |owner, state, base, tag| (idx, limit, step) {
     let comp = if II && LI && SI {
         let (nidx, nlimit, nstep) = (idx.as_int(), limit.as_int(), step.as_int());
         if nstep < 0 { nlimit <= nidx } else { nidx <= nlimit }
@@ -2522,7 +2516,6 @@ crate::window::windowed!(select ForLoop, [], [II: bool, LI: bool, SI: bool], |ow
         let (nidx, nlimit, nstep) = (number::<II>(idx, tag), number::<LI>(limit, tag), number::<SI>(step, tag));
         if nstep < 0.0 { nlimit <= nidx } else { nidx <= nlimit }
     };
-    *var = idx;
     if comp { 0 } else { 1 }
 });
 
@@ -2540,6 +2533,15 @@ fn for_loop(ii: bool, li: bool, si: bool, operands: &[usize]) -> Rc<dyn Window> 
     }
 }
 
+// Note [Loop variable]
+// ~~~~~~~~~~~~~~~~~~~~
+// Lua sets a numeric for loop's variable to its index only when the loop
+// continues, but the variable is local to the loop's body: after the loop exits
+// nothing reads it before writing it, and a closure capturing it has it closed
+// (`CLOSE`) at the end of each iteration, before FORLOOP runs. So FORLOOP sets it
+// before its test, on both edges, as a move of the index: the variable and the
+// index are one value, which the window keeps in one register.
+
 pub fn emit_forloop(a: usize, sbx: i32, pc: usize) -> impl Coroutine<ResumeArg, Yield = YieldOp, Return = ResumeArg> + Clone + Unpin {
     #[coroutine]
     move |mut arg: ResumeArg| {
@@ -2556,12 +2558,13 @@ pub fn emit_forloop(a: usize, sbx: i32, pc: usize) -> impl Coroutine<ResumeArg, 
         match (idx_number, limit_number, step_number) {
             (ResumeArg::Matched, ResumeArg::Matched, ResumeArg::Matched) => {
                 let (ii, li, si) = (integer_encoded!(a), integer_encoded!(a + 1), integer_encoded!(a + 2));
+                let mut var = emit_move(a + 3, a);
+                drain!(var, arg);
                 use dynasmrt::{dynasm, DynasmApi, DynasmLabelApi};
-                // All three integers, the step a known constant: the compare its sign picks, the
-                // loop variable set between it and its jump, after every input is read. Exit 1
+                // All three integers, the step a known constant: the compare its sign picks. Exit 1
                 // leaves the loop.
-                crate::emitted::emitted!(select ForLoopInt, [], [UP: bool], |ops, exits| (idx, limit, out var) {
-                    dynasm!(ops ; .arch x64 ; cmp Rd(idx), Rd(limit) ; mov Rq(var), Rq(idx));
+                crate::emitted::emitted!(select ForLoopInt, [], [UP: bool], |ops, exits| (idx, limit) {
+                    dynasm!(ops ; .arch x64 ; cmp Rd(idx), Rd(limit));
                     if UP {
                         dynasm!(ops ; .arch x64 ; jg =>exits.exit1);
                     } else {
@@ -2570,13 +2573,11 @@ pub fn emit_forloop(a: usize, sbx: i32, pc: usize) -> impl Coroutine<ResumeArg, 
                 });
                 let step = if ii && li && si { yield YieldOp::KnownInteger(a + 2) } else { ResumeArg::Failed };
                 if let ResumeArg::Integer(step) = step {
-                    let operands = &[a, a + 1, a + 3];
+                    let operands = &[a, a + 1];
                     yield YieldOp::Emit(if step < 0 { Rc::new(ForLoopInt::<false>::new(operands)) } else { Rc::new(ForLoopInt::<true>::new(operands)) });
                 } else {
-                    yield YieldOp::ExecWindow(for_loop(ii, li, si, &[a, a + 1, a + 2, a + 3]));
+                    yield YieldOp::ExecWindow(for_loop(ii, li, si, &[a, a + 1, a + 2]));
                 }
-                let ResumeArg::Type(t) = (yield YieldOp::Typeof(a)) else { unreachable!() };
-                yield YieldOp::SetCTypes(vec![(a + 3, t)]);
             },
             _ => {
                 yield YieldOp::Exec(ResidualExec::new("forloop_other", Rc::new(move |owner, state| {
