@@ -862,16 +862,17 @@ mod tests {
             .collect()
     }
 
-    /// How long each pass over a region takes on regions of 100, 1000 and 10000 blocks, to see how
-    /// it grows with them (`just trace-scaling`, in release).
+    /// How long each pass over a region takes on regions of 100, 1000 and 10000 blocks, the JIT's
+    /// table of slots' values over its events among them, to see how it grows with them (`just
+    /// trace-scaling`, in release).
     #[test]
     #[ignore = "a timing, run by `just trace-scaling`"]
     fn scaling() {
         use std::hint::black_box;
         use std::time::Instant;
         let mut rng = Rng(0x9e3779b97f4a7c15);
-        println!("{:>6} {:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9}", "blocks", "events", "region", "traces", "headers",
-            "future use", "visiting", "total", "ns/event");
+        println!("{:>6} {:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9}", "blocks", "events", "values", "region", "traces",
+            "headers", "future use", "visiting", "total", "ns/event");
         for n in [100, 1000, 10000] {
             let blocks = code_like_region(&mut rng, n);
             let events: usize = blocks.iter().map(|block| block.events.len()).sum();
@@ -884,6 +885,24 @@ mod tests {
                 }
                 start.elapsed().as_secs_f64() / runs as f64
             };
+            // The table of the values slots name, as the JIT's walk keeps it over the events.
+            let values_time = time(&mut || {
+                let mut values = crate::window_alloc::Values::default();
+                for block in &blocks {
+                    values.enter(crate::window_alloc::Equal::default());
+                    for event in &block.events {
+                        match *event {
+                            Event::Read(slot, _) => black_box(values.value(slot)),
+                            Event::Write(slot, _) => black_box(values.write(slot)),
+                            Event::Flush => {
+                                values.flush();
+                                0
+                            }
+                            Event::Leave | Event::Edge(_) | Event::Exit(_) => 0,
+                        };
+                    }
+                }
+            });
             let mut copies = vec![blocks.clone(); runs].into_iter();
             let region_time = time(&mut || {
                 black_box(Region::new(copies.next().unwrap()));
@@ -902,10 +921,10 @@ mod tests {
             let visiting_time = time(&mut || {
                 black_box(r.visiting_order(&traces).count());
             });
-            let total = region_time + traces_time + headers_time + future_time + visiting_time;
+            let total = values_time + region_time + traces_time + headers_time + future_time + visiting_time;
             let us = |seconds: f64| format!("{:.1} us", seconds * 1e6);
-            println!("{n:>6} {events:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9.1}", us(region_time), us(traces_time),
-                us(headers_time), us(future_time), us(visiting_time), us(total), total * 1e9 / events as f64);
+            println!("{n:>6} {events:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9.1}", us(values_time), us(region_time),
+                us(traces_time), us(headers_time), us(future_time), us(visiting_time), us(total), total * 1e9 / events as f64);
         }
     }
 }
