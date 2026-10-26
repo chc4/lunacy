@@ -45,9 +45,8 @@ use crate::window::{Access, Window, WINDOW};
 //
 // Jumps carry the window across block edges. Each block is entered with a
 // window planned for it, and any jump to it transfers the window to that one
-// ([`WindowAlloc::transfer`]): dirty values the target doesn't carry dirty and
-// that are live into it are stored, then its registers are filled as one
-// parallel move. A block's entry window has dirty the slots planned dirty, and
+// ([`WindowAlloc::transfer`]): dirty values the target doesn't carry dirty are
+// stored, then its registers are filled as one parallel move. A block's entry window has dirty the slots planned dirty, and
 // those the first jump to it that is compiled brings dirty.
 // The entry stub, for a block entered from the interpreter, loads its window
 // from the stack.
@@ -452,16 +451,15 @@ impl WindowAlloc {
         &self.cache
     }
 
-    /// Leave the window's current contents for a block expecting `to`, whose live slots are
-    /// `live`. The live dirty values that `to` doesn't carry dirty are stored, then its registers
-    /// are filled. The window itself is unchanged, for the paths that don't take this edge. See
-    /// Note [Window allocation].
-    pub fn transfer(&self, to: &Cache, live: &Slots) -> SmallVec<[Emit; 16]> {
+    /// Leave the window's current contents for a block expecting `to`: store the dirty values `to`
+    /// doesn't carry dirty, then fill its registers (see Note [Window allocation]). The window itself
+    /// is unchanged, for the paths that don't take this edge.
+    pub fn transfer(&self, to: &Cache) -> SmallVec<[Emit; 16]> {
         let now = &self.cache;
         let mut emits: SmallVec<[Emit; 16]> = now
             .dirty
             .iter()
-            .filter(|&&slot| !to.dirty.contains(&slot) && live.contains(slot))
+            .filter(|&&slot| !to.dirty.contains(&slot))
             .map(|&slot| now.store(slot))
             .collect();
         let mut wants: SmallVec<[(Loc, Wanted); WINDOW]> = SmallVec::new();
@@ -775,9 +773,9 @@ impl<'a> Framed<'a> {
 
 /// A step of a trace's blocks, as planning sees their residuals.
 pub enum Step<'a> {
-    /// A block's start, with the classes of its slots' values and the slots live into it. A block
-    /// after the trace's head continues from its `Continue`.
-    Start { equal: Equal, live: Slots },
+    /// A block's start, with the classes of its slots' values. A block after the trace's head
+    /// continues from its `Continue`.
+    Start { equal: Equal },
     /// The jump into the trace's next block. Steps after it in its block are the cold path, which
     /// the next block isn't entered from.
     Continue,
@@ -797,9 +795,8 @@ pub enum Step<'a> {
     /// A jump to the block starting at step `start`, earlier in the trace:
     /// an edge into it, reading its entry window.
     Back(usize),
-    /// An edge leaving the trace into a block `reads` are live into, or that
-    /// is entered with them: the trace's own continuation if `hot`, else a
-    /// side exit (with none, into a block that never ran).
+    /// An edge leaving the trace into a block entered with `reads`: the trace's own continuation
+    /// if `hot`, else a side exit (with none, into a block that never ran).
     Exit { hot: bool, reads: Slots },
     /// A thunk the trace may leave through, storing the window: the code it lays out may read
     /// any slot.
@@ -1286,7 +1283,7 @@ mod tests {
                     machine.current.insert(slot, value);
                 }
                 machine.holding(from);
-                let emits = WindowAlloc::entering(from.clone()).transfer(to, &Slots::every());
+                let emits = WindowAlloc::entering(from.clone()).transfer(to);
                 assert!(from != to || emits.is_empty(), "{from:?} to itself: {emits:?}");
                 for emit in emits {
                     machine.exec(emit, None, &[]);

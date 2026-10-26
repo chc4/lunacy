@@ -71,9 +71,10 @@ The specializer's are also views, one column per argument:
       region as `target:weight`, whether it heads a loop of the region, its
       future use from it on (the slots its hot path reads before writing),
       each of those as `slot:hint`, the region's future uses of one value
-      sharing a hint, and `w` after it if the value comes in written, the block its hot path goes on into (empty if it leaves
-      the region), and the reads, writes, flushes, thunks, edges and exits
-      liveness sees in it.
+      sharing a hint, and `w` after it if the value comes in written, the
+      block its hot path goes on into (empty if it leaves the region), and
+      the reads, writes, flushes, thunks, edges and exits the region sees in
+      it.
   jit_trace(region, trace, blocks, future, visit)
       each trace of each region, in the order they are built: its blocks, its
       future use at its first, and where it comes in the order traces are

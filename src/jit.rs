@@ -1460,8 +1460,6 @@ pub struct BlockPlan {
     /// Per residual, for a window op with a stencil, its `SKIP` and the placement
     /// planned before it.
     placed: Vec<Option<(u8, Packed)>>,
-    /// The slots live into it.
-    live: Slots,
 }
 
 type Plans = HashMap<BlockId, BlockPlan, FxBuildHasher>;
@@ -2005,7 +2003,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         if let Some(block) = self.jctx.blocks.get(&id) {
             debug_assert_eq!((block.depth, block.offset), (depth, offset), "a region entered at another depth than its block's code");
             // Load the window the block is entered with.
-            let loads = WindowAlloc::default().transfer(&block.window, &Slots::every());
+            let loads = WindowAlloc::default().transfer(&block.window);
             jit_note!(self.jctx, ops, "load the window block {} is entered with, and jump to it", id.0);
             let counted = window_count!(self.jctx, &mut ops, loads);
             window_dump!(self.jctx, "block {} compiled already, entered with {}: {}{counted}", id.0, block.window, emits_line(&loads));
@@ -2023,7 +2021,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // got it hot: it's entered with that thunk's window. See Note [Thunk
             // stitching].
             let window = self.jctx.waiting.get(&id).and_then(|sites| sites.last()).map(|site| site.window.clone()).unwrap_or_default();
-            let loads = WindowAlloc::default().transfer(&window, &Slots::every());
+            let loads = WindowAlloc::default().transfer(&window);
             jit_note!(self.jctx, ops, "load the entry window");
             let counted = window_count!(self.jctx, &mut ops, loads);
             window_dump!(self.jctx, "region entry block {} loads {}{counted}", id.0, emits_line(&loads));
@@ -2493,7 +2491,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let (ptr, entry, offset) = (block.ptr, block.window.clone(), block.offset);
         let base = self.jctx.end();
         let mut ops = dynasmrt::VecAssembler::<dynasmrt::x64::X64Relocation>::new(base.0 as usize);
-        let emits = WindowAlloc::entering(window.clone()).transfer(&entry, &Slots::every());
+        let emits = WindowAlloc::entering(window.clone()).transfer(&entry);
         jit_note!(self.jctx, ops, "from the thunk's window {} to block {}'s {}", window, target.0, entry);
         let counted = window_count!(self.jctx, &mut ops, emits);
         window_dump!(self.jctx, "thunk linked from {} into block {} entered with {}: {}{counted}", window, target.0, entry, emits_line(&emits));
@@ -2659,13 +2657,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 })
                 .collect(),
         );
-        let live_in = region.liveness();
         self.jctx.region_headers = region.loop_headers().map(|header| ids[header]).collect();
         let traces = region.traces(policy);
         window_dump!(self.jctx, "traces {}", traces.iter().map(|trace| trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | "));
-        for (b, live) in live_in.iter().enumerate() {
-            window_dump!(self.jctx, "live into block {}: {:?}", ids[b].0, live.iter().collect::<Vec<_>>());
-        }
         // The region's blocks, which of them head loops, its traces and their future uses, for `just
         // trace-sql`.
         #[cfg(feature = "tracing")]
@@ -2776,8 +2770,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             if let Some(target_block) = self.jctx.blocks.get(target) {
                 debug_assert_eq!((target_block.depth, target_block.offset), (depth.get(), offset.get()), "a jump to a block at another depth");
                 // We already JIT compiled the block, and can jump to it directly.
-                let live = plans.get(target).map_or(Slots::every(), |plan| plan.live);
-                let transfer = alloc.transfer(&target_block.window, &live);
+                let transfer = alloc.transfer(&target_block.window);
                 let (counted, count) = if defer { window_deferred!(self.jctx, transfer) } else { (window_count!(self.jctx, ops, transfer), None) };
                 window_dump!(self.jctx, "      to block {} (compiled, entered with {}): {}{counted}", target.0, target_block.window, emits_line(&transfer));
                 if defer {
@@ -2807,8 +2800,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         None => alloc.cache().clone(),
                     },
                 });
-                let live = plans.get(target).map_or(Slots::every(), |plan| plan.live);
-                let transfer = alloc.transfer(&pending.window, &live);
+                let transfer = alloc.transfer(&pending.window);
                 let (counted, count) = if defer { window_deferred!(self.jctx, transfer) } else { (window_count!(self.jctx, ops, transfer), None) };
                 window_dump!(self.jctx, "      to block {} (entered with {}): {}{counted}", target.0, pending.window, emits_line(&transfer));
                 if defer {

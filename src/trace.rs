@@ -1,5 +1,4 @@
-//! Traces over a compiled region, and the liveness of stack slots across it,
-//! for the window allocator. See Note [Trace register allocation].
+//! Traces over a compiled region, for the window allocator. See Note [Trace register allocation].
 
 use std::cell::Cell;
 use std::collections::BinaryHeap;
@@ -15,23 +14,14 @@ use smallvec::SmallVec;
 // successor of the one before it, joined by forward edges (not retreating edges
 // of the region's depth-first walk from its entry). Building the partition is a
 // policy (`Policy`); allocation is correct for any partition. Each trace is then
-// planned by one forward pass (Note [Trace allocation]), with the slot liveness
-// computed here, and every edge other than one between consecutive blocks of a
-// trace is resolved at its jump.
+// planned on its own, and every edge other than one between consecutive blocks
+// of a trace is resolved at its jump.
 //
-// Liveness is of stack slots. A slot is live at a point if its value may be used
-// later, from a register or from its stack home. A flush, an
-// exit to the interpreter and an edge leaving the region may read any slot's
-// stack home, so every slot is live before one. Whether a live value is kept in
-// a register is the allocator's choice, by how far off its next use is.
-// It is one backward pass over the region in postorder, then for each loop (a
-// retreating edge whose target dominates its source) adding what is live into
-// the loop's header to every block of the loop. Slots aren't SSA values, so a
-// slot redefined inside a loop is marked live across all of it. That
-// over-approximates, and costs only register pressure, since every slot has its
-// stack home. A region with a retreating edge whose target doesn't
-// dominate its source is irreducible; every block of it gets every slot the
-// region uses.
+// There is no liveness of slots across the region. An exit to the interpreter
+// reads every slot's stack home, so a value only goes unread if every path
+// overwrites its slot before any exit, which is rare enough that a jump between
+// traces stores every dirty value its target doesn't carry dirty. What is worth
+// keeping in the window is the future use (Note [Future use]).
 
 /// What a block does with stack slots and control flow, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -149,97 +139,6 @@ impl Region {
     pub fn is_retreating(&self, from: usize, to: usize) -> bool {
         self.retreating.contains(&(from, to))
     }
-
-    /// Whether every path from the entry to `b` passes through `d`.
-    fn dominates(&self, d: usize, b: usize) -> bool {
-        if d == 0 || d == b {
-            return true;
-        }
-        let mut seen = vec![false; self.blocks.len()];
-        seen[d] = true;
-        seen[0] = true;
-        let mut work = vec![0];
-        while let Some(x) = work.pop() {
-            if x == b {
-                return false;
-            }
-            for &s in &self.succs[x] {
-                if !seen[s] {
-                    seen[s] = true;
-                    work.push(s);
-                }
-            }
-        }
-        true
-    }
-
-    /// The slots live into each block. See Note [Trace register allocation].
-    pub fn liveness(&self) -> Vec<Slots> {
-        let n = self.blocks.len();
-        let mut live_in = vec![Slots::default(); n];
-        for &b in &self.postorder {
-            let computed = block_live_in(&self.blocks[b].events, |t| live_in[t]);
-            live_in[b] = computed;
-        }
-        if self.retreating.iter().any(|&(s, h)| !self.dominates(h, s)) {
-            let mut every = Slots::default();
-            for block in &self.blocks {
-                for event in &block.events {
-                    match event {
-                        Event::Read(slot) => every.insert(*slot),
-                        Event::Flush | Event::Leave | Event::Exit(_) => every = Slots::every(),
-                        Event::Write(_) | Event::Edge(_) => {}
-                    }
-                }
-            }
-            return vec![every; n];
-        }
-        for &(latch, header) in &self.retreating {
-            let carried = live_in[header];
-            for (b, _) in self.loop_blocks(latch, header).iter().enumerate().filter(|(_, inside)| **inside) {
-                live_in[b].union(&carried);
-            }
-        }
-        live_in
-    }
-
-    /// The loop of the retreating edge from `latch` to `header`, as whether
-    /// each block is in it: the header, and every block reaching the latch
-    /// without passing through the header.
-    fn loop_blocks(&self, latch: usize, header: usize) -> Vec<bool> {
-        let mut in_loop = vec![false; self.blocks.len()];
-        in_loop[header] = true;
-        let mut work = Vec::new();
-        if !in_loop[latch] {
-            in_loop[latch] = true;
-            work.push(latch);
-        }
-        while let Some(b) = work.pop() {
-            for &p in &self.preds[b] {
-                if !in_loop[p] {
-                    in_loop[p] = true;
-                    work.push(p);
-                }
-            }
-        }
-        in_loop
-    }
-}
-
-/// The slots live into a block with `events`, given what is live into its
-/// successors.
-pub fn block_live_in(events: &[Event], live_in: impl Fn(usize) -> Slots) -> Slots {
-    let mut live = Slots::default();
-    for event in events.iter().rev() {
-        match event {
-            Event::Read(slot) => live.insert(*slot),
-            Event::Write(slot) => live.remove(*slot),
-            Event::Edge(target) => live.union(&live_in(*target)),
-            // Each may read any slot's stack home.
-            Event::Flush | Event::Leave | Event::Exit(_) => live = Slots::every(),
-        }
-    }
-    live
 }
 
 /// How a region is partitioned into traces. See docs/trace-register-allocation.md.
@@ -303,8 +202,8 @@ impl Policy {
 // Each block goes on into its trace's next block, and a trace's last block into
 // its most frequent successor in the region, which may be in the middle of
 // another trace. So the hot path is followed across traces, round a loop even
-// when traces split it, where the sets settle at a fixpoint. Unlike liveness it
-// follows one path, so it says what the hot path reads, not what any path may.
+// when traces split it, where the sets settle at a fixpoint. It follows one
+// path, so it says what the hot path reads, not what any path may.
 //
 // A flush ends every future use, as nothing after it reads a register, and a
 // block's code after its jump into the block it goes on into is the cold path,
@@ -635,37 +534,6 @@ mod tests {
         traces
     }
 
-    /// Liveness by iterating the blocks' transfer to a fixpoint.
-    fn fixpoint(region: &Region) -> Vec<Slots> {
-        let n = region.blocks.len();
-        let mut live_in = vec![Slots::default(); n];
-        loop {
-            let mut changed = false;
-            for b in 0..n {
-                let computed = block_live_in(&region.blocks[b].events, |t| live_in[t]);
-                if computed != live_in[b] {
-                    live_in[b] = computed;
-                    changed = true;
-                }
-            }
-            if !changed {
-                return live_in;
-            }
-        }
-    }
-
-    /// The region's liveness covers the exact one, and is exact without cycles.
-    fn check_liveness(region: &Region) {
-        let live = region.liveness();
-        let exact = fixpoint(region);
-        for b in 0..region.blocks.len() {
-            assert!(live[b].covers(&exact[b]), "block {b}: {:?} misses some of {:?}", live[b], exact[b]);
-        }
-        if region.retreating.is_empty() {
-            assert_eq!(live, exact);
-        }
-    }
-
     #[test]
     fn straight_line_is_one_trace() {
         let r = region(&[&[R(1), E(1)], &[W(2), E(2)], &[R(2), E(3)], &[]], &[]);
@@ -673,9 +541,6 @@ mod tests {
             assert_eq!(check(&r, policy), vec![vec![0, 1, 2, 3]]);
         }
         check(&r, Policy::SingleBlock);
-        check_liveness(&r);
-        let live = r.liveness();
-        assert!(live[0].contains(1) && !live[0].contains(2) && live[2].contains(2));
     }
 
     #[test]
@@ -687,8 +552,6 @@ mod tests {
         for policy in POLICIES {
             check(&r, policy);
         }
-        check_liveness(&r);
-        assert!(r.liveness()[1].contains(5));
     }
 
     #[test]
@@ -697,7 +560,6 @@ mod tests {
         // the forward edge 0 -> 2 skipping 1, resolved at its jump.
         let r = region(&[&[E(1), E(2)], &[E(2)], &[]], &[]);
         assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0, 1, 2]]);
-        check_liveness(&r);
     }
 
     /// The loops' headers are the blocks an edge from a block made no earlier enters.
@@ -719,11 +581,6 @@ mod tests {
         for policy in POLICIES {
             check(&r, policy);
         }
-        check_liveness(&r);
-        // Slot 1 is written in 2 and read in the header across the back edge.
-        let live = r.liveness();
-        assert!(live[3].contains(1));
-        assert!(live[0].contains(1));
     }
 
     #[test]
@@ -736,10 +593,6 @@ mod tests {
         for policy in POLICIES {
             check(&r, policy);
         }
-        check_liveness(&r);
-        let live = r.liveness();
-        // The inner loop carries 8 and passes the outer loop's 7 through.
-        assert!(live[3].contains(8) && live[3].contains(7));
     }
 
     #[test]
@@ -749,7 +602,6 @@ mod tests {
         let r = region(&[&[E(1)], &[R(1), E(2)], &[W(1), E(1), E(3)], &[R(1)]], &[(3, 50)]);
         assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0], vec![1, 2], vec![3]]);
         assert_eq!(check(&r, Policy::Bidirectional), vec![vec![0], vec![1, 2], vec![3]]);
-        check_liveness(&r);
         // An exit as frequent as the loop carries the trace on.
         let r = region(&[&[E(1)], &[R(1), E(2)], &[W(1), E(1), E(3)], &[R(1)]], &[]);
         assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0], vec![1, 2, 3]]);
@@ -775,18 +627,6 @@ mod tests {
             check(&r, policy);
         }
         assert!(r.is_retreating(1, 1));
-        check_liveness(&r);
-        assert!(r.liveness()[1].contains(2));
-    }
-
-    #[test]
-    fn a_flush_uses_every_slot() {
-        let r = region(&[&[W(1), E(1)], &[F, R(1)]], &[]);
-        check_liveness(&r);
-        assert_eq!(r.liveness()[1], Slots::every());
-        let mut written = Slots::every();
-        written.remove(1);
-        assert_eq!(r.liveness()[0], written);
     }
 
     fn slots(of: &[usize]) -> Slots {
@@ -876,7 +716,7 @@ mod tests {
         assert_eq!(r.future_uses(&traces)[0].slots, slots(&[4]));
     }
 
-    /// An edge back that didn't run recently enters no loop's header, but liveness still follows it.
+    /// An edge back that didn't run recently enters no loop's header.
     #[test]
     fn a_cold_edge_back_heads_no_loop() {
         // 0 -> 1 -> 2, and 2 back to 1, which reads slot 3, only cold.
@@ -884,8 +724,6 @@ mod tests {
         let r = Region::new(vec![block(0, &[E(1)], &[(1, 10)]), block(1, &[R(3), E(2)], &[(2, 10)]), block(2, &[E(1)], &[(1, 0)])]);
         assert!(r.is_retreating(2, 1));
         assert_eq!(r.loop_headers().count(), 0);
-        check_liveness(&r);
-        assert!(r.liveness()[2].contains(3), "slot 3 live along the cold edge");
     }
 
     #[test]
@@ -894,11 +732,6 @@ mod tests {
         let r = region(&[&[E(1), E(2)], &[R(4), E(2)], &[R(5), E(1), E(3)], &[R(6)]], &[]);
         for policy in POLICIES {
             check(&r, policy);
-        }
-        check_liveness(&r);
-        let live = r.liveness();
-        for b in 0..4 {
-            assert!([4, 5, 6].iter().all(|&slot| live[b].contains(slot)));
         }
     }
 
@@ -917,12 +750,11 @@ mod tests {
     /// Random regions of up to 9 blocks and 6 slots: every block reachable
     /// through a spanning chain, plus random edges (back edges, self-loops,
     /// critical edges and irreducible cycles among them), random reads,
-    /// writes and flushes, and random weights and PCs. Every policy's traces uphold
-    /// the invariants, and liveness covers the exact one.
+    /// writes and flushes, and random weights. Every policy's traces uphold the
+    /// invariants.
     #[test]
     fn random_regions() {
         let mut rng = Rng(0x9e3779b97f4a7c15);
-        let mut irreducible = 0;
         for _ in 0..3000 {
             let n = 1 + rng.below(9);
             let blocks: Vec<Block> = (0..n)
@@ -959,15 +791,10 @@ mod tests {
                 }
             }
             let r = Region::new(blocks);
-            if r.retreating.iter().any(|&(s, h)| !r.dominates(h, s)) {
-                irreducible += 1;
-            }
             for policy in POLICIES {
                 check(&r, policy);
             }
-            check_liveness(&r);
         }
-        assert!(irreducible > 100, "the random regions include irreducible ones ({irreducible})");
     }
 
     /// A region of `n` blocks shaped like compiled code: each jumps to the next, and a third also
@@ -1009,8 +836,8 @@ mod tests {
         use std::hint::black_box;
         use std::time::Instant;
         let mut rng = Rng(0x9e3779b97f4a7c15);
-        println!("{:>6} {:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9}", "blocks", "events", "region", "traces",
-            "headers", "liveness", "future use", "visiting", "total", "ns/event");
+        println!("{:>6} {:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9}", "blocks", "events", "region", "traces", "headers",
+            "future use", "visiting", "total", "ns/event");
         for n in [100, 1000, 10000] {
             let blocks = code_like_region(&mut rng, n);
             let events: usize = blocks.iter().map(|block| block.events.len()).sum();
@@ -1035,19 +862,16 @@ mod tests {
             let headers_time = time(&mut || {
                 black_box(r.loop_headers().count());
             });
-            let liveness_time = time(&mut || {
-                black_box(r.liveness());
-            });
             let future_time = time(&mut || {
                 black_box(r.future_uses(&traces));
             });
             let visiting_time = time(&mut || {
                 black_box(r.visiting_order(&traces).count());
             });
-            let total = region_time + traces_time + headers_time + liveness_time + future_time + visiting_time;
+            let total = region_time + traces_time + headers_time + future_time + visiting_time;
             let us = |seconds: f64| format!("{:.1} us", seconds * 1e6);
-            println!("{n:>6} {events:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9.1}", us(region_time), us(traces_time),
-                us(headers_time), us(liveness_time), us(future_time), us(visiting_time), us(total), total * 1e9 / events as f64);
+            println!("{n:>6} {events:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9.1}", us(region_time), us(traces_time),
+                us(headers_time), us(future_time), us(visiting_time), us(total), total * 1e9 / events as f64);
         }
     }
 }
