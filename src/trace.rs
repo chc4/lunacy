@@ -27,10 +27,10 @@ use smallvec::SmallVec;
 /// What a block does with stack slots and control flow, in order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Event {
-    /// A window read of the slot.
-    Read(usize),
-    /// A window write of the slot.
-    Write(usize),
+    /// A window read of the slot, and the value it names. See Note [Window values].
+    Read(usize, u32),
+    /// A window write of the slot, and the value it names after. See Note [Window values].
+    Write(usize, u32),
     /// A residual that clobbers the window or reads the stack.
     Flush,
     /// An exit to the interpreter, which reads the stack.
@@ -383,13 +383,13 @@ impl Region {
         };
         for event in events[..end].iter().rev() {
             match event {
-                Event::Read(slot) => {
+                Event::Read(slot, _) => {
                     add(&mut live, *slot);
                     live.reads.insert(*slot);
                 }
                 // The value it kills goes on dirty into what follows, and the value it overwrites
                 // is a use of its own.
-                Event::Write(slot) => {
+                Event::Write(slot, _) => {
                     if let Some((_, hint)) = live.hints.iter().find(|&&(s, _)| s == *slot) {
                         hint.written.set(true);
                     }
@@ -462,7 +462,17 @@ mod tests {
         )
     }
 
-    use Event::{Edge as E, Flush as F, Read as R, Write as W};
+    use Event::{Edge as E, Flush as F};
+
+    /// A read of `slot`, of a value future use doesn't look at.
+    fn rd(slot: usize) -> Event {
+        Event::Read(slot, 0)
+    }
+
+    /// A write of `slot`, of a value future use doesn't look at.
+    fn wr(slot: usize) -> Event {
+        Event::Write(slot, 0)
+    }
 
     const POLICIES: [Policy; 3] = [Policy::SingleBlock, Policy::Unidirectional, Policy::Bidirectional];
 
@@ -546,7 +556,7 @@ mod tests {
 
     #[test]
     fn straight_line_is_one_trace() {
-        let r = region(&[&[R(1), E(1)], &[W(2), E(2)], &[R(2), E(3)], &[]], &[]);
+        let r = region(&[&[rd(1), E(1)], &[wr(2), E(2)], &[rd(2), E(3)], &[]], &[]);
         for policy in [Policy::Unidirectional, Policy::Bidirectional] {
             assert_eq!(check(&r, policy), vec![vec![0, 1, 2, 3]]);
         }
@@ -557,7 +567,7 @@ mod tests {
     fn diamond_follows_the_hotter_arm() {
         // 0 branches to 1 (cold) and 2 (hot), both joining at 3: the edges
         // into 3 are critical.
-        let r = region(&[&[E(1), E(2)], &[E(3)], &[E(3)], &[R(5)]], &[(1, 40)]);
+        let r = region(&[&[E(1), E(2)], &[E(3)], &[E(3)], &[rd(5)]], &[(1, 40)]);
         assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0, 2, 3], vec![1]]);
         for policy in POLICIES {
             check(&r, policy);
@@ -576,14 +586,14 @@ mod tests {
     #[test]
     fn a_loop_header_is_entered_from_a_later_block() {
         // 0 enters the loop 1 -> 2 -> 1, whose block 2 holds the loop 2 -> 3 -> 2; 1 exits to 4.
-        let r = region(&[&[E(1)], &[R(5), W(1), E(2), E(4)], &[W(2), E(3), E(1)], &[R(6), W(3), E(2)], &[]], &[]);
+        let r = region(&[&[E(1)], &[rd(5), wr(1), E(2), E(4)], &[wr(2), E(3), E(1)], &[rd(6), wr(3), E(2)], &[]], &[]);
         assert_eq!(r.loop_headers().collect::<Vec<_>>(), vec![1, 2]);
     }
 
     #[test]
     fn loop_ends_its_trace_at_the_back_edge() {
         // 0 enters the loop 1 -> 2 -> 3 -> 1, which exits from 1 to 4.
-        let r = region(&[&[E(1)], &[R(1), E(2), E(4)], &[W(1), E(3)], &[E(1)], &[]], &[(4, 30)]);
+        let r = region(&[&[E(1)], &[rd(1), E(2), E(4)], &[wr(1), E(3)], &[E(1)], &[]], &[(4, 30)]);
         let traces = check(&r, Policy::Unidirectional);
         // The header starts the loop's trace.
         assert_eq!(traces[..2], [vec![0], vec![1, 2, 3]]);
@@ -596,7 +606,7 @@ mod tests {
     fn nested_loops() {
         // 0 -> 1 (outer header) -> 2 (inner header) -> 3 -> 2, 2 -> 4 -> 1, 1 -> 5.
         let r = region(
-            &[&[E(1)], &[R(7), E(2), E(5)], &[R(8), E(3), E(4)], &[W(8), E(2)], &[W(7), E(1)], &[]],
+            &[&[E(1)], &[rd(7), E(2), E(5)], &[rd(8), E(3), E(4)], &[wr(8), E(2)], &[wr(7), E(1)], &[]],
             &[(4, 10), (5, 60)],
         );
         for policy in POLICIES {
@@ -608,11 +618,11 @@ mod tests {
     fn a_loop_end_ends_its_trace_before_a_colder_exit() {
         // 0 enters the loop 1 -> 2 -> 1, whose end 2 also exits to the cold 3:
         // 2's most frequent edge is the loop's, so its trace ends at 2.
-        let r = region(&[&[E(1)], &[R(1), E(2)], &[W(1), E(1), E(3)], &[R(1)]], &[(3, 50)]);
+        let r = region(&[&[E(1)], &[rd(1), E(2)], &[wr(1), E(1), E(3)], &[rd(1)]], &[(3, 50)]);
         assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0], vec![1, 2], vec![3]]);
         assert_eq!(check(&r, Policy::Bidirectional), vec![vec![0], vec![1, 2], vec![3]]);
         // An exit as frequent as the loop carries the trace on.
-        let r = region(&[&[E(1)], &[R(1), E(2)], &[W(1), E(1), E(3)], &[R(1)]], &[]);
+        let r = region(&[&[E(1)], &[rd(1), E(2)], &[wr(1), E(1), E(3)], &[rd(1)]], &[]);
         assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0], vec![1, 2, 3]]);
     }
 
@@ -631,7 +641,7 @@ mod tests {
 
     #[test]
     fn self_loop() {
-        let r = region(&[&[E(1)], &[R(2), W(2), E(1), E(2)], &[]], &[]);
+        let r = region(&[&[E(1)], &[rd(2), wr(2), E(1), E(2)], &[]], &[]);
         for policy in POLICIES {
             check(&r, policy);
         }
@@ -647,7 +657,7 @@ mod tests {
     /// does; a flush ends it, and an exit leaving the region uses what its target wants.
     #[test]
     fn future_use_follows_the_trace() {
-        let r = region(&[&[R(1), E(1)], &[R(2), W(1), Event::Exit(slots(&[8])), F, R(3)]], &[]);
+        let r = region(&[&[rd(1), E(1)], &[rd(2), wr(1), Event::Exit(slots(&[8])), F, rd(3)]], &[]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0, 1]]);
         let future = r.future_uses(&traces);
@@ -669,7 +679,7 @@ mod tests {
     /// hint of its own.
     #[test]
     fn a_write_starts_a_value_of_its_own() {
-        let r = region(&[&[R(1), W(1), E(1)], &[R(1)]], &[]);
+        let r = region(&[&[rd(1), wr(1), E(1)], &[rd(1)]], &[]);
         let future = r.future_uses(&r.traces(Policy::Unidirectional));
         assert_eq!(future[0].uses, slots(&[1]));
         assert_eq!(future[1].uses, slots(&[1]));
@@ -681,12 +691,12 @@ mod tests {
     #[test]
     fn a_value_written_round_a_loop_comes_in_written() {
         // 0 enters the loop 1 -> 2 -> 3 -> 1: 1 reads 3, 2 reads 5, and 3 writes 5.
-        let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), E(1)]], &[]);
+        let r = region(&[&[E(1)], &[rd(3), E(2)], &[rd(5), E(3)], &[wr(5), E(1)]], &[]);
         let future = r.future_uses(&r.traces(Policy::Unidirectional));
         assert_eq!(future[1].uses, slots(&[3, 5]));
         assert!(hint(&future, 1, 5).written.get());
         assert!(!hint(&future, 1, 3).written.get());
-        let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), F, E(1)]], &[]);
+        let r = region(&[&[E(1)], &[rd(3), E(2)], &[rd(5), E(3)], &[wr(5), F, E(1)]], &[]);
         let future = r.future_uses(&r.traces(Policy::Unidirectional));
         assert!(!hint(&future, 1, 5).written.get());
     }
@@ -696,7 +706,7 @@ mod tests {
     #[test]
     fn a_slot_overwritten_round_a_loop_comes_in_written() {
         // 0 enters the loop 1 -> 2 -> 1: 1 writes 5 then reads 2, 2 reads 5.
-        let r = region(&[&[E(1)], &[W(5), R(2), E(2)], &[R(5), E(1)]], &[]);
+        let r = region(&[&[E(1)], &[wr(5), rd(2), E(2)], &[rd(5), E(1)]], &[]);
         let future = r.future_uses(&r.traces(Policy::Unidirectional));
         assert_eq!(future[1].uses, slots(&[2, 5]));
         assert_eq!(future[1].reads, slots(&[2]));
@@ -710,7 +720,7 @@ mod tests {
     #[test]
     fn the_hottest_trace_is_visited_first() {
         // 0 -> 1 -> 2 -> 1, and 2 out to 3, colder; the loop's blocks are the hottest.
-        let r = region(&[&[E(1)], &[R(5), E(2)], &[R(6), E(1), E(3)], &[R(7)]], &[(0, 30), (1, 0), (2, 0), (3, 60)]);
+        let r = region(&[&[E(1)], &[rd(5), E(2)], &[rd(6), E(1), E(3)], &[rd(7)]], &[(0, 30), (1, 0), (2, 0), (3, 60)]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0], vec![1, 2], vec![3]]);
         assert_eq!(r.visiting_order(&traces).collect::<Vec<_>>(), vec![1, 0, 2]);
@@ -721,7 +731,7 @@ mod tests {
     #[test]
     fn future_use_goes_round_a_split_loop() {
         // 0 -> 1 -> 2 -> 1, and 2 out to 3, colder.
-        let r = region(&[&[E(1)], &[R(5), E(2)], &[R(6), E(1), E(3)], &[R(7)]], &[(3, 50)]);
+        let r = region(&[&[E(1)], &[rd(5), E(2)], &[rd(6), E(1), E(3)], &[rd(7)]], &[(3, 50)]);
         let future = r.future_uses(&[vec![0, 1], vec![2], vec![3]]);
         assert_eq!(future[0].uses, slots(&[5, 6]));
         assert_eq!(future[2].uses, slots(&[5, 6]));
@@ -735,7 +745,7 @@ mod tests {
     #[test]
     fn future_use_leaves_out_the_cold_path() {
         // 0 goes on into 1, the hotter; after its jump to 1 it reads 9 on the way to 2.
-        let r = region(&[&[E(1), R(9), E(2)], &[R(4)], &[]], &[(2, 50)]);
+        let r = region(&[&[E(1), rd(9), E(2)], &[rd(4)], &[]], &[(2, 50)]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces[0], vec![0, 1]);
         assert_eq!(r.future_uses(&traces)[0].uses, slots(&[4]));
@@ -746,14 +756,14 @@ mod tests {
     fn a_cold_edge_back_heads_no_loop() {
         // 0 -> 1 -> 2, and 2 back to 1, which reads slot 3, only cold.
         let block = |id: usize, events: &[Event], weights: &[(usize, u64)]| Block { events: events.to_vec(), weight: 1, weights: weights.iter().copied().collect(), id, ran: true };
-        let r = Region::new(vec![block(0, &[E(1)], &[(1, 10)]), block(1, &[R(3), E(2)], &[(2, 10)]), block(2, &[E(1)], &[(1, 0)])]);
+        let r = Region::new(vec![block(0, &[E(1)], &[(1, 10)]), block(1, &[rd(3), E(2)], &[(2, 10)]), block(2, &[E(1)], &[(1, 0)])]);
         assert_eq!(r.loop_headers().count(), 0);
     }
 
     #[test]
     fn irreducible_loop() {
         // 0 enters the cycle 1 <-> 2 at both 1 and 2.
-        let r = region(&[&[E(1), E(2)], &[R(4), E(2)], &[R(5), E(1), E(3)], &[R(6)]], &[]);
+        let r = region(&[&[E(1), E(2)], &[rd(4), E(2)], &[rd(5), E(1), E(3)], &[rd(6)]], &[]);
         for policy in POLICIES {
             check(&r, policy);
         }
@@ -786,10 +796,10 @@ mod tests {
                     let mut events = Vec::new();
                     for _ in 0..rng.below(5) {
                         events.push(match rng.below(4) {
-                            0 => Event::Read(rng.below(6)),
-                            1 => Event::Write(rng.below(6)),
+                            0 => rd(rng.below(6)),
+                            1 => wr(rng.below(6)),
                             2 if rng.below(3) == 0 => Event::Flush,
-                            _ => Event::Read(rng.below(6)),
+                            _ => rd(rng.below(6)),
                         });
                     }
                     for _ in 0..rng.below(3) {
@@ -831,8 +841,8 @@ mod tests {
                 for _ in 0..rng.below(17) {
                     events.push(match rng.below(16) {
                         0 => Event::Flush,
-                        1..=6 => Event::Write(rng.below(64)),
-                        _ => Event::Read(rng.below(64)),
+                        1..=6 => wr(rng.below(64)),
+                        _ => rd(rng.below(64)),
                     });
                 }
                 let mut weights = SmallVec::new();

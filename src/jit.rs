@@ -12,7 +12,7 @@ use crate::stack::ValueStack;
 use crate::specialize::{Block, CallEntry, CType, Context, Residual, Specializer, SubPc};
 use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, StencilError, Window, EXITS, WINDOW};
 use crate::window_alloc::{Framed, RENAME, RENAME_STORE};
-use crate::window_alloc::{Cache, Emit, Equal, Packed, Placement, WindowAlloc, SCRATCH};
+use crate::window_alloc::{Cache, Emit, Equal, Packed, Placement, Values, WindowAlloc, SCRATCH};
 use crate::trace::{Block as TraceBlock, Event, Policy, Region, Slots};
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
@@ -2579,18 +2579,23 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         weights[0] = weights[0].max(HOT_EDGE as u64);
         window_dump!(self.jctx, "weights {}", ids.iter().enumerate().map(|(b, id)| format!("{}={} [{}]", id.0, weights[b],
             edge_weights[b].iter().map(|&(to, weight)| format!("->{}:{weight}", ids[to].0)).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(", "));
+        // The value each event's slot names. See Note [Window values].
+        let mut values = Values::default();
+        let equal: Vec<Equal> = ids.iter().zip(&offsets).map(|(&block, &offset)| self.equal_slots(block, offset)).collect();
         let region = Region::new(
             ids.iter()
                 .zip(&skips)
                 .zip(&offsets)
-                .map(|((block, skips), &offset)| {
+                .zip(&equal)
+                .map(|(((block, skips), &offset), equal)| {
+                    values.enter(equal.clone());
                     let mut events = Vec::new();
                     let mut offset = offset;
                     let residuals = &self.blocks[block.0].instructions;
                     let mut dies = None;
                     for (off, res) in residuals[..runs_to(residuals)].iter().enumerate() {
                         if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
-                            events.extend(slots_from(end, offset).iter().map(Event::Write));
+                            events.extend(slots_from(end, offset).iter().map(|slot| Event::Write(slot, values.write(slot))));
                         }
                         dies = results_end(residuals, off).or(dies);
                         let at = offset;
@@ -2599,21 +2604,28 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             Residual::ExecWindow(w) | Residual::GuardDynamic(w) if !skips[off].is_empty() => {
                                 // Upvalues' cells may be open onto them. See Note [Window memory].
                                 if let Some(cells) = w.cells() {
-                                    events.extend(cell_homes(&cells, at).iter().map(Event::Read));
+                                    events.extend(cell_homes(&cells, at).iter().map(|slot| Event::Read(slot, values.value(slot))));
                                 }
                                 let operands = w.operands().iter().zip(w.accesses());
-                                events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot.wrapping_add(at))));
-                                events.extend(operands.filter(|(_, a)| a.writes()).map(|(&slot, _)| Event::Write(slot + at)));
+                                events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot.wrapping_add(at), values.value(slot.wrapping_add(at)))));
+                                events.extend(operands.filter(|(_, a)| a.writes()).map(|(&slot, _)| {
+                                    let value = if w.copies() { values.copy(w.operands()[0].wrapping_add(at), slot + at) } else { values.write(slot + at) };
+                                    Event::Write(slot + at, value)
+                                }));
+                                // A cell set may have changed the slots it is open onto.
+                                if let Some(cells) = w.cells().filter(|cells| cells.access == Access::Write) {
+                                    values.forget(&cell_homes(&cells, at));
+                                }
                             }
                             Residual::Emit(e) => {
                                 let operands = e.operands().iter().zip(e.accesses());
-                                events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot.wrapping_add(at))));
-                                events.extend(operands.filter(|(_, a)| a.writes()).map(|(&slot, _)| Event::Write(slot + at)));
+                                events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot.wrapping_add(at), values.value(slot.wrapping_add(at)))));
+                                events.extend(operands.filter(|(_, a)| a.writes()).map(|(&slot, _)| Event::Write(slot + at, values.write(slot + at))));
                             }
-                            res if inline_guard(res) => events.push(Event::Read(guarded_slot(res) + at)),
+                            res if inline_guard(res) => events.push(Event::Read(guarded_slot(res) + at, values.value(guarded_slot(res) + at))),
                             Residual::Inline { a, .. } if !skips[off].is_empty() => {
-                                events.push(Event::Read(*a as usize + at));
-                                events.extend(inline_kills(res, at).iter().map(Event::Write));
+                                events.push(Event::Read(*a as usize + at, values.value(*a as usize + at)));
+                                events.extend(inline_kills(res, at).iter().map(|slot| Event::Write(slot, values.write(slot))));
                             }
                             res if keeps_frame(res) => {}
                             // The base moved, the window kept. See Note [Inlined frames].
@@ -2641,6 +2653,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                     ("offset", off.into()),
                                     ("residual", format!("{res:?}").as_str().into()),
                                 ]);
+                                values.flush();
                                 events.push(Event::Flush);
                             }
                         }
@@ -2679,8 +2692,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     format!("{slot}:{}{written}", hint_ids.entry(Rc::as_ptr(hint)).or_insert(fresh))
                 }).collect::<Vec<_>>().join(" ");
                 let events = region.blocks[b].events.iter().map(|event| match event {
-                    Event::Read(slot) => format!("r{slot}"),
-                    Event::Write(slot) => format!("w{slot}"),
+                    Event::Read(slot, value) => format!("r{slot}:v{value}"),
+                    Event::Write(slot, value) => format!("w{slot}>v{value}"),
                     Event::Flush => "flush".into(),
                     Event::Leave => "leave".into(),
                     Event::Edge(to) => format!("->{}", ids[*to].0),
@@ -2720,6 +2733,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ]);
             }
         }
+    }
+
+    /// The class of each window slot's value in block `id`'s context, whose frame is at `offset`:
+    /// none for a block that isn't a version. See Note [Window values].
+    fn equal_slots(&self, id: BlockId, offset: usize) -> Equal {
+        let Some(ctx) = &self.blocks[id.0].context else { return Equal::default() };
+        (0..offset + ctx.types.len()).map(|slot| slot.checked_sub(offset).and_then(|slot| ctx.values.slot_class(slot as u16))).collect()
     }
 
     /// JIT compile one block, returning the JIT code offset and optionally the next block to
