@@ -74,6 +74,9 @@ The specializer's are also views, one column per argument:
   jit_trace(region, trace, blocks, future)
       each trace of each region, in the order they are built: its blocks, and
       its future use at its first.
+  jit_flush(region, block, offset, residual)
+      each residual of a traced region's block that flushes the window, at
+      `offset` among the block's residuals.
   contractible(ts, line, pc, duplicates, origins, context, theirs)
       each version about to be compiled at `pc` for `context` while versions
       (`duplicates`) differ from it only in facts no code relied on, or in a
@@ -152,6 +155,7 @@ VIEWS = {
     'block_summary': ['block', 'line', 'pc', 'residuals', 'code', 'context', 'hotness', 'jit_entry', 'compiled', 'returns', 'returned_from', 'unreachable'],
     'jit_region_block': ['region', 'block', 'pc', 'weight', 'edges', 'header', 'future', 'events'],
     'jit_trace': ['region', 'trace', 'blocks', 'future'],
+    'jit_flush': ['region', 'block', 'offset', 'residual'],
     'contractible': ['line', 'pc', 'duplicates', 'origins', 'context', 'theirs'],
     'contract': ['line', 'origins', 'how', 'offsets', 'forgotten'],
     'contract_deferred': ['line', 'origins', 'at'],
@@ -179,7 +183,7 @@ VIEWS = {
     'field_layout': ['line', 'pc', 'lacks'],
 }
 EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 'block_summary': ('spec', 'block_summary'),
-          'jit_region_block': ('jit', 'region_block'), 'jit_trace': ('jit', 'trace'),
+          'jit_region_block': ('jit', 'region_block'), 'jit_trace': ('jit', 'trace'), 'jit_flush': ('jit', 'flush'),
           'contractible': ('spec', 'contractible'), 'contract': ('spec', 'contract'),
           'contract_deferred': ('spec', 'contract_deferred'), 'contract_refused': ('spec', 'contract_refused'),
           'unreachable': ('spec', 'unreachable'), 'encoding': ('spec', 'encoding'),

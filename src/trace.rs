@@ -131,12 +131,14 @@ impl Region {
         &self.postorder
     }
 
-    /// The loops' headers: the blocks entered by an edge that ran recently from a block made no
-    /// earlier, as tier-up finds a loop's back edge (Note [Edge counts]). A join into a version made
-    /// earlier is one too.
+    /// The loops' headers: the blocks with more than one edge in, one of which ran recently from a
+    /// block made no earlier, as tier-up finds a loop's back edge (Note [Edge counts]). A join into
+    /// a version made earlier is one too.
     pub fn loop_headers(&self) -> impl Iterator<Item = usize> + '_ {
         (0..self.blocks.len()).filter(|&header| {
-            self.preds[header].iter().any(|&latch| self.blocks[header].id <= self.blocks[latch].id && self.edge(latch, header) > 0)
+            // The entry is also entered from outside the region.
+            let edges_in = self.preds[header].len() + usize::from(header == 0);
+            edges_in > 1 && self.preds[header].iter().any(|&latch| self.blocks[header].id <= self.blocks[latch].id && self.edge(latch, header) > 0)
         })
     }
 
@@ -277,7 +279,9 @@ impl Policy {
 // drop the loop's edge, whose target is placed already, and carry the trace on
 // into the exit however cold, planning the loop end's window for the exit.
 // So every neighbour is compared, and the trace ends when the most frequent
-// one can't extend it: already in a trace, or across a retreating edge. An
+// one can't extend it: already in a trace, across a retreating edge, or a
+// loop's header. A header starts its own trace, so that what its loop keeps in
+// the window is planned from the loop, not from the code entering it. An
 // edge's frequency is how often it ran recently (Note [Edge counts]). Among
 // equally frequent neighbours, one that can extend the trace comes first, then
 // the lowest id.
@@ -316,6 +320,8 @@ impl Region {
         let n = self.blocks.len();
         let hotter = |b: usize| (std::cmp::Reverse(self.blocks[b].weight), self.blocks[b].id);
         let mut placed = vec![false; n];
+        let mut header = vec![false; n];
+        self.loop_headers().for_each(|b| header[b] = true);
         let mut traces = Vec::new();
         if policy == Policy::SingleBlock {
             return self.postorder.iter().map(|&b| vec![b]).collect();
@@ -332,7 +338,7 @@ impl Region {
             placed[start] = true;
             let mut trace = std::collections::VecDeque::from([start]);
             if policy == Policy::Bidirectional {
-                let prepends = |placed: &[bool], head: usize, p: usize| !placed[p] && self.blocks[p].ran && self.blocks[head].ran;
+                let prepends = |placed: &[bool], head: usize, p: usize| !placed[p] && !header[head] && self.blocks[p].ran && self.blocks[head].ran;
                 let mut head = start;
                 while let Some(p) = self.preds[head]
                     .iter()
@@ -348,7 +354,7 @@ impl Region {
             }
             let mut last = start;
             let extends = |placed: &[bool], last: usize, s: usize| {
-                !placed[s] && !self.is_retreating(last, s) && self.blocks[last].ran && self.blocks[s].ran
+                !placed[s] && !header[s] && !self.is_retreating(last, s) && self.blocks[last].ran && self.blocks[s].ran
             };
             while let Some(s) = self.succs[last]
                 .iter()
@@ -469,6 +475,11 @@ mod tests {
             }
         }
         assert!(trace_of.iter().all(|&t| t != usize::MAX), "{policy:?}: a block in no trace: {traces:?}");
+        let headers: Vec<usize> = region.loop_headers().collect();
+        let header = |b: usize| headers.contains(&b);
+        for trace in &traces {
+            assert!(trace[1..].iter().all(|&b| !header(b)), "{policy:?}: a loop header inside a trace: {traces:?}");
+        }
         match policy {
             Policy::SingleBlock => {
                 assert!(traces.iter().all(|trace| trace.len() == 1));
@@ -493,7 +504,7 @@ mod tests {
                     // ended is colder than one that couldn't.
                     let last = *trace.last().unwrap();
                     let (open, closed): (Vec<usize>, Vec<usize>) =
-                        region.succs(last).iter().partition(|&&s| !region.is_retreating(last, s) && trace_of[s] > t && ran(last) && ran(s));
+                        region.succs(last).iter().partition(|&&s| !region.is_retreating(last, s) && !header(s) && trace_of[s] > t && ran(last) && ran(s));
                     for s in open {
                         assert!(
                             closed.iter().any(|&c| edge(last, c) > edge(last, s)),
@@ -503,7 +514,7 @@ mod tests {
                     if policy == Policy::Bidirectional {
                         let head = trace[0];
                         let preds = region.preds[head].iter().copied().filter(|&p| !region.is_retreating(p, head));
-                        let (open, closed): (Vec<usize>, Vec<usize>) = preds.partition(|&p| trace_of[p] > t && ran(p) && ran(head));
+                        let (open, closed): (Vec<usize>, Vec<usize>) = preds.partition(|&p| !header(head) && trace_of[p] > t && ran(p) && ran(head));
                         for p in open {
                             assert!(
                                 closed.iter().any(|&c| edge(c, head) > edge(p, head)),
@@ -598,7 +609,8 @@ mod tests {
         // 0 enters the loop 1 -> 2 -> 3 -> 1, which exits from 1 to 4.
         let r = region(&[&[E(1)], &[R(1), E(2), E(4)], &[W(1), E(3)], &[E(1)], &[]], &[(4, 30)]);
         let traces = check(&r, Policy::Unidirectional);
-        assert_eq!(traces[0], vec![0, 1, 2, 3]);
+        // The header starts the loop's trace.
+        assert_eq!(traces[..2], [vec![0], vec![1, 2, 3]]);
         assert!(r.is_retreating(3, 1));
         for policy in POLICIES {
             check(&r, policy);
@@ -631,12 +643,12 @@ mod tests {
         // 0 enters the loop 1 -> 2 -> 1, whose end 2 also exits to the cold 3:
         // 2's most frequent edge is the loop's, so its trace ends at 2.
         let r = region(&[&[E(1)], &[R(1), E(2)], &[W(1), E(1), E(3)], &[R(1)]], &[(3, 50)]);
-        assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0, 1, 2], vec![3]]);
-        assert_eq!(check(&r, Policy::Bidirectional), vec![vec![0, 1, 2], vec![3]]);
+        assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0], vec![1, 2], vec![3]]);
+        assert_eq!(check(&r, Policy::Bidirectional), vec![vec![0], vec![1, 2], vec![3]]);
         check_liveness(&r);
         // An exit as frequent as the loop carries the trace on.
         let r = region(&[&[E(1)], &[R(1), E(2)], &[W(1), E(1), E(3)], &[R(1)]], &[]);
-        assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0, 1, 2, 3]]);
+        assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0], vec![1, 2, 3]]);
     }
 
     #[test]

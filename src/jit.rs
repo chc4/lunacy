@@ -2635,7 +2635,16 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             }
                             // An exit to the interpreter, which reads the stack.
                             Residual::Thunk(_) | Residual::Tripped(_) => events.push(Event::Leave),
-                            _ => events.push(Event::Flush),
+                            _ => {
+                                #[cfg(feature = "tracing")]
+                                crate::tracing::instant("jit", "flush", &[
+                                    ("region", entry.0.into()),
+                                    ("block", block.0.into()),
+                                    ("offset", off.into()),
+                                    ("residual", format!("{res:?}").as_str().into()),
+                                ]);
+                                events.push(Event::Flush);
+                            }
                         }
                     }
                     TraceBlock {
