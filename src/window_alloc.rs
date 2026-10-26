@@ -51,24 +51,6 @@ use crate::window::{Access, Window, WINDOW};
 // The entry stub, for a block entered from the interpreter, loads its window
 // from the stack.
 
-// Note [Window values]
-// ~~~~~~~~~~~~~~~~~~~~
-// The window holds values, which stack slots name: several slots may name one
-// value, which one register holds. As each block's residuals run forward, the
-// slots are a table of the values they name, each value numbered.
-//
-// At a block's start each slot names a value of its own, except that the slots
-// the block's context knows hold one value name one (Note [Window
-// allocation]). An op's outputs are new values, but a copy's output names its
-// input's value: the copy is a rename. A slot whose value dies names a new one,
-// as do the slots below an op's frame that an upvalue's cell may be open onto,
-// after an op setting one (Note [Window memory]), and every slot after a flush,
-// whatever the stack then holds.
-//
-// The JIT's window names values the same way, from the same classes and
-// copies, so planning over values asks the code for one register where it has
-// one value.
-
 // Note [Parallel moves]
 // ~~~~~~~~~~~~~~~~~~~~~
 // A parallel move fills distinct destination registers all at once, each with a
@@ -789,81 +771,6 @@ impl<'a> Framed<'a> {
     }
 }
 
-/// The value each slot names as a region's blocks run forward, each value a number of the
-/// region's. See Note [Window values].
-#[derive(Debug, Default)]
-pub struct Values {
-    /// Each slot's value, once named since its block's start or the last flush.
-    names: std::collections::HashMap<usize, u32, rustc_hash::FxBuildHasher>,
-    /// The classes of the slots' values at the block's start, until a flush.
-    equal: Equal,
-    /// The value each class names.
-    classes: std::collections::HashMap<u32, u32, rustc_hash::FxBuildHasher>,
-    next: u32,
-}
-
-impl Values {
-    fn fresh(&mut self) -> u32 {
-        self.next += 1;
-        self.next - 1
-    }
-
-    /// Start a block whose context's classes are `equal`.
-    pub fn enter(&mut self, equal: Equal) {
-        self.names.clear();
-        self.classes.clear();
-        self.equal = equal;
-    }
-
-    /// The value `slot` names: at the block's start, its class's.
-    pub fn value(&mut self, slot: usize) -> u32 {
-        if let Some(&value) = self.names.get(&slot) {
-            return value;
-        }
-        let value = match self.equal.get(slot).copied().flatten() {
-            Some(class) => match self.classes.get(&class) {
-                Some(&value) => value,
-                None => {
-                    let value = self.fresh();
-                    self.classes.insert(class, value);
-                    value
-                }
-            },
-            None => self.fresh(),
-        };
-        self.names.insert(slot, value);
-        value
-    }
-
-    /// `slot` names a new value.
-    pub fn write(&mut self, slot: usize) -> u32 {
-        let value = self.fresh();
-        self.names.insert(slot, value);
-        value
-    }
-
-    /// `to` names `from`'s value.
-    pub fn copy(&mut self, from: usize, to: usize) -> u32 {
-        let value = self.value(from);
-        self.names.insert(to, value);
-        value
-    }
-
-    /// `slots` name new values: theirs may have changed unseen.
-    pub fn forget(&mut self, slots: &Slots) {
-        for slot in slots.iter() {
-            self.write(slot);
-        }
-    }
-
-    /// Every slot names a new value, whatever the stack holds after a flush.
-    pub fn flush(&mut self) {
-        self.names.clear();
-        self.classes.clear();
-        self.equal = Equal::default();
-    }
-}
-
 /// A step of a trace's blocks, as planning sees their residuals.
 pub enum Step<'a> {
     /// A block's start, with the classes of its slots' values. A block after the trace's head
@@ -1011,7 +918,6 @@ mod tests {
     use crate::lboxed::LBoxed;
     use crate::window::windowed;
     use std::collections::HashMap;
-    use std::rc::Rc;
 
     // Ops of each shape, their operands in window order as the emit sites
     // declare them, and one with its output first.
@@ -1339,29 +1245,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// Slots of one class at a block's start name one value, a write names a new one, and a copy
-    /// names its source's; forgotten slots, and every slot after a flush, name new ones.
-    #[test]
-    fn slots_name_values() {
-        let mut values = Values::default();
-        // Slots 0 and 2 hold one value at the block's start.
-        values.enter(Rc::from([Some(7), None, Some(7)]));
-        let (zero, one) = (values.value(0), values.value(1));
-        assert_eq!(values.value(2), zero);
-        assert_ne!(one, zero);
-        assert_eq!(values.copy(1, 3), one);
-        assert_eq!(values.value(3), one);
-        let written = values.write(1);
-        assert!(written != zero && written != one);
-        assert_eq!(values.value(3), one, "the copy keeps the value its source no longer names");
-        let mut forgotten = Slots::default();
-        forgotten.insert(3);
-        values.forget(&forgotten);
-        assert_ne!(values.value(3), one);
-        values.flush();
-        assert_ne!(values.value(0), values.value(2));
     }
 
     /// Every window over three registers and three slots (each register caching

@@ -75,7 +75,6 @@ The specializer's are also views, one column per argument:
       sharing a hint, and `w` after it if the value comes in written, the
       block its hot path goes on into (empty if it leaves the region), the
       reads, writes, flushes, thunks, edges and exits the region sees in it,
-      a read as `rN:vV` and a write as `wN>vV`, with the value the slot names,
       and its residuals, one `offset: residual` a line.
   jit_trace(region, trace, blocks, future, reads, visit)
       each trace of each region, in the order they are built: its blocks, its

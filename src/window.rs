@@ -318,7 +318,6 @@ pub trait Window: std::fmt::Debug {
         false
     }
     /// Whether its only output is a copy of its only input: the two slots then name one value.
-    /// See Note [Window values].
     fn copies(&self) -> bool {
         false
     }
@@ -448,7 +447,7 @@ pub(crate) use bind_record;
 // onto, which the window leaves as they are.
 
 /// A set of stack slots. A Lua frame has at most 250.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
 pub struct Slots([u64; 4]);
 
 impl Slots {
@@ -479,6 +478,15 @@ impl Slots {
         for (a, b) in self.0.iter_mut().zip(other.0) {
             *a &= b;
         }
+    }
+
+    /// The slots of `self` not in `other`.
+    pub fn without(&self, other: &Slots) -> Slots {
+        let mut slots = *self;
+        for (a, b) in slots.0.iter_mut().zip(other.0) {
+            *a &= !b;
+        }
+        slots
     }
 
     /// Whether every slot in `other` is in `self`.

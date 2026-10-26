@@ -24,7 +24,8 @@ writes DIR/index.html, each TRACE a Perfetto trace named for its benchmark
 
 `futures` lists, for each benchmark traced in both of two directories of such
 traces, whether its first region has the same traces in both and the blocks
-whose future use differs between them, and fails if any does.
+whose future use, future reads or written slots differ between them, and fails
+if any does.
 
     tools/graph_view.py futures BEFORE AFTER
 
@@ -402,8 +403,12 @@ def futures(args):
             print(f'{before_path.stem}: not the same first region')
             differ += 1
             continue
-        uses = {b['block']: b['future'] for b in after['blocks']}
-        changed = [(b['block'], b['future'], uses.get(b['block'])) for b in before['blocks'] if uses.get(b['block']) != b['future']]
+        # A block's future use, reads, and the slots its hints say come in written.
+        def known(block):
+            written = sorted(int(hint.split(':')[0]) for hint in block['hints'].split() if 'w' in hint.split(':')[1])
+            return (block['future'], block['reads'], written)
+        uses = {b['block']: known(b) for b in after['blocks']}
+        changed = [(b['block'], known(b), uses.get(b['block'])) for b in before['blocks'] if uses.get(b['block']) != known(b)]
         same = 'the same traces' if before['traces'] == after['traces'] else 'other traces'
         print(f'{before_path.stem}: {len(before["traces"])} traces before, {len(after["traces"])} after ({same}), '
               f'{len(changed)} of {len(before["blocks"])} blocks\' future uses differ')
