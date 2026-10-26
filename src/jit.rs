@@ -2672,7 +2672,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             let mut hint_ids: HashMap<*const crate::trace::Hint, usize, FxBuildHasher> = HashMap::default();
             for (b, &block) in ids.iter().enumerate() {
                 let edges = region.succs(b).iter().map(|&to| format!("{}:{}", ids[to].0, region.edge(b, to))).collect::<Vec<_>>().join(" ");
-                let uses = listed(&future[b].slots);
+                let (uses, reads) = (listed(&future[b].uses), listed(&future[b].reads));
                 let hints = future[b].hints.iter().map(|(slot, hint)| {
                     let fresh = hint_ids.len();
                     let written = if hint.written.get() { "w" } else { "" };
@@ -2696,6 +2696,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ("edges", edges.as_str().into()),
                     ("header", u64::from(headers.contains(&b)).into()),
                     ("future", uses.as_str().into()),
+                    ("reads", reads.as_str().into()),
                     ("hints", hints.as_str().into()),
                     ("next", next[b].map_or_else(String::new, |n| ids[n].0.to_string()).as_str().into()),
                     ("events", events.as_str().into()),
@@ -2708,12 +2709,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             }
             for (at, trace) in traces.iter().enumerate() {
                 let blocks = trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ");
-                let uses = listed(&future[trace[0]].slots);
+                let (uses, reads) = (listed(&future[trace[0]].uses), listed(&future[trace[0]].reads));
                 crate::tracing::instant("jit", "trace", &[
                     ("region", entry.0.into()),
                     ("trace", at.into()),
                     ("blocks", blocks.as_str().into()),
                     ("future", uses.as_str().into()),
+                    ("reads", reads.as_str().into()),
                     ("visit", visit[at].into()),
                 ]);
             }

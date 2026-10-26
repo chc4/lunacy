@@ -191,21 +191,22 @@ impl Policy {
 // Note [Future use]
 // ~~~~~~~~~~~~~~~~~
 // A trace's future use is the slots it, or the hot code it goes on into, uses:
-// reads, or overwrites. They are the values worth keeping in the window at its
-// start, one read to read it from a register, and one overwritten to carry it
-// dirty round a loop (below).
+// reads, or overwrites. Its future reads are those of them it reads before
+// overwriting: the values worth having in the window at its start, to read
+// them from registers. The others are worth carrying there only dirty round a
+// loop (below).
 // Each block goes on into its trace's next block, and a trace's last block into
 // its most frequent successor in the region, which may be in the middle of
 // another trace. So the hot path is followed across traces, round a loop even
 // when traces split it, where the sets settle at a fixpoint. It follows one
 // path, so it says what the hot path reads, not what any path may.
 //
-// A flush ends every future use, as nothing after it reads a register, and a
-// block's code after its jump into the block it goes on into is the cold path,
-// which it leaves out. So no edge into a trace that flushes before its first use
-// is worth loading registers for, even the edge round a loop. An exit is a use
-// only where a trace leaves the region: the slots the block it jumps to wants in
-// registers.
+// A flush ends every future use and read, as nothing after it reads a register,
+// and a block's code after its jump into the block it goes on into is the cold
+// path, which it leaves out. So no edge into a trace that flushes before its
+// first use is worth loading registers for, even the edge round a loop. An exit
+// is a read only where a trace leaves the region: the slots the block it jumps
+// to wants in registers.
 //
 // A value's future uses share one register hint, so that whichever trace is
 // planned first chooses where the value is kept and the others keep it there.
@@ -237,8 +238,10 @@ pub struct Hint {
 /// A block's future use from its start.
 #[derive(Clone, Default)]
 pub struct FutureUse {
-    pub slots: Slots,
-    /// Each of `slots`, in order, with its value's hint.
+    pub uses: Slots,
+    /// The slots of `uses` read before they are overwritten.
+    pub reads: Slots,
+    /// Each of `uses`, in order, with its value's hint.
     pub hints: Vec<(usize, Rc<Hint>)>,
 }
 
@@ -352,7 +355,7 @@ impl Region {
             let mut changed = false;
             for &b in traces.iter().rev().flat_map(|trace| trace.iter().rev()) {
                 let computed = self.block_future_use(b, next[b], &future);
-                changed |= computed.slots != future[b].slots;
+                changed |= computed.uses != future[b].uses || computed.reads != future[b].reads;
                 future[b] = computed;
             }
             if !changed {
@@ -371,28 +374,35 @@ impl Region {
         // A slot the block goes on into keeps that block's hint. One the block adds is a value of
         // its own, until the scan reaches the block's start.
         let mut added = Slots::default();
-        let mut uses = |live: &mut FutureUse, slot: usize| {
-            if !live.slots.contains(slot) {
-                live.slots.insert(slot);
+        let mut add = |live: &mut FutureUse, slot: usize| {
+            if !live.uses.contains(slot) {
+                live.uses.insert(slot);
                 live.hints.push((slot, Rc::default()));
                 added.insert(slot);
             }
         };
         for event in events[..end].iter().rev() {
             match event {
-                Event::Read(slot) => uses(&mut live, *slot),
+                Event::Read(slot) => {
+                    add(&mut live, *slot);
+                    live.reads.insert(*slot);
+                }
                 // The value it kills goes on dirty into what follows, and the value it overwrites
                 // is a use of its own.
                 Event::Write(slot) => {
                     if let Some((_, hint)) = live.hints.iter().find(|&&(s, _)| s == *slot) {
                         hint.written.set(true);
                     }
-                    live.slots.remove(*slot);
+                    live.uses.remove(*slot);
+                    live.reads.remove(*slot);
                     live.hints.retain(|&(s, _)| s != *slot);
-                    uses(&mut live, *slot);
+                    add(&mut live, *slot);
                 }
                 Event::Flush => live = FutureUse::default(),
-                Event::Exit(slots) if on.is_none() => slots.iter().for_each(|slot| uses(&mut live, slot)),
+                Event::Exit(slots) if on.is_none() => slots.iter().for_each(|slot| {
+                    add(&mut live, slot);
+                    live.reads.insert(slot);
+                }),
                 Event::Exit(_) | Event::Leave | Event::Edge(_) => {}
             }
         }
@@ -641,8 +651,10 @@ mod tests {
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0, 1]]);
         let future = r.future_uses(&traces);
-        assert_eq!(future[1].slots, slots(&[1, 2, 8]));
-        assert_eq!(future[0].slots, slots(&[1, 2, 8]));
+        assert_eq!(future[1].uses, slots(&[1, 2, 8]));
+        assert_eq!(future[1].reads, slots(&[2, 8]));
+        assert_eq!(future[0].uses, slots(&[1, 2, 8]));
+        assert_eq!(future[0].reads, slots(&[1, 2, 8]));
         // 0 carries 2 and 8 into 1; 1 is read in 0 alone.
         assert!(Rc::ptr_eq(hint(&future, 0, 2), hint(&future, 1, 2)));
         assert!(Rc::ptr_eq(hint(&future, 0, 8), hint(&future, 1, 8)));
@@ -659,8 +671,8 @@ mod tests {
     fn a_write_starts_a_value_of_its_own() {
         let r = region(&[&[R(1), W(1), E(1)], &[R(1)]], &[]);
         let future = r.future_uses(&r.traces(Policy::Unidirectional));
-        assert_eq!(future[0].slots, slots(&[1]));
-        assert_eq!(future[1].slots, slots(&[1]));
+        assert_eq!(future[0].uses, slots(&[1]));
+        assert_eq!(future[1].uses, slots(&[1]));
         assert!(!Rc::ptr_eq(hint(&future, 0, 1), hint(&future, 1, 1)));
     }
 
@@ -671,7 +683,7 @@ mod tests {
         // 0 enters the loop 1 -> 2 -> 3 -> 1: 1 reads 3, 2 reads 5, and 3 writes 5.
         let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), E(1)]], &[]);
         let future = r.future_uses(&r.traces(Policy::Unidirectional));
-        assert_eq!(future[1].slots, slots(&[3, 5]));
+        assert_eq!(future[1].uses, slots(&[3, 5]));
         assert!(hint(&future, 1, 5).written.get());
         assert!(!hint(&future, 1, 3).written.get());
         let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), F, E(1)]], &[]);
@@ -686,7 +698,9 @@ mod tests {
         // 0 enters the loop 1 -> 2 -> 1: 1 writes 5 then reads 2, 2 reads 5.
         let r = region(&[&[E(1)], &[W(5), R(2), E(2)], &[R(5), E(1)]], &[]);
         let future = r.future_uses(&r.traces(Policy::Unidirectional));
-        assert_eq!(future[1].slots, slots(&[2, 5]));
+        assert_eq!(future[1].uses, slots(&[2, 5]));
+        assert_eq!(future[1].reads, slots(&[2]));
+        assert_eq!(future[2].reads, slots(&[2, 5]));
         assert!(Rc::ptr_eq(hint(&future, 1, 5), hint(&future, 2, 5)));
         assert!(hint(&future, 1, 5).written.get());
         assert!(!hint(&future, 1, 2).written.get());
@@ -709,8 +723,8 @@ mod tests {
         // 0 -> 1 -> 2 -> 1, and 2 out to 3, colder.
         let r = region(&[&[E(1)], &[R(5), E(2)], &[R(6), E(1), E(3)], &[R(7)]], &[(3, 50)]);
         let future = r.future_uses(&[vec![0, 1], vec![2], vec![3]]);
-        assert_eq!(future[0].slots, slots(&[5, 6]));
-        assert_eq!(future[2].slots, slots(&[5, 6]));
+        assert_eq!(future[0].uses, slots(&[5, 6]));
+        assert_eq!(future[2].uses, slots(&[5, 6]));
         // Each value has one hint all the way round the loop, across both traces.
         for slot in [5, 6] {
             assert!((1..3).all(|b| Rc::ptr_eq(hint(&future, 0, slot), hint(&future, b, slot))));
@@ -724,7 +738,7 @@ mod tests {
         let r = region(&[&[E(1), R(9), E(2)], &[R(4)], &[]], &[(2, 50)]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces[0], vec![0, 1]);
-        assert_eq!(r.future_uses(&traces)[0].slots, slots(&[4]));
+        assert_eq!(r.future_uses(&traces)[0].uses, slots(&[4]));
     }
 
     /// An edge back that didn't run recently enters no loop's header.
