@@ -297,6 +297,8 @@ pub struct HotPath {
     /// The index of each block's last jump to the block it goes on into.
     pub ends: Vec<Option<usize>>,
     pub future: Vec<FutureUse>,
+    /// The slots each block may come into written along the hot path.
+    pub dirty: Vec<Slots>,
     pub numbers: Vec<Vec<Number>>,
     /// Each value read along its trace, by its number, and where along it it is live.
     pub live: HashMap<u32, Live, FxBuildHasher>,
@@ -774,7 +776,7 @@ impl Region {
                 entry.from = entry.from.min(residual(trace, (k, event.saturating_sub(1))));
             }
         }
-        HotPath { next, ends, future, numbers, live }
+        HotPath { next, ends, future, dirty, numbers, live }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest

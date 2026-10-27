@@ -47,8 +47,9 @@ use crate::window_alloc::{Cache, Framed, Placement, RENAME};
 //
 // The assignment before each op is its placement, and at a block's start its entry window. A
 // block's code after its jump into the next block of its trace is its cold path, planned the same
-// way from nothing assigned. A loop's header has dirty the values its back edges bring written,
-// and assigns each of them it hasn't, in its hint's register if that is free.
+// way from nothing assigned. A block's entry has dirty the slots it may come into written along
+// the hot path, and a loop's header assigns each value its back edges bring written that it hasn't,
+// in its hint's register if that is free.
 
 /// A residual as planning sees it.
 pub enum Step<'a> {
@@ -68,8 +69,7 @@ pub struct BlockPlan {
     pub entry: Placement,
     /// Those holding theirs unboxed.
     pub unboxed: BitSet,
-    /// The slots its entry window has dirty, whichever jump into it is
-    /// compiled first.
+    /// The slots its entry window has dirty: those it may come into written along the hot path.
     pub dirty: Slots,
     /// Per residual, for a window op with a stencil, its `SKIP`, or for an emitted op its output's
     /// register, and the placement planned before it.
@@ -81,10 +81,9 @@ pub struct BlockPlan {
 }
 
 impl BlockPlan {
-    /// Its entry window, when `from` is the window of the first jump into it
-    /// compiled.
-    pub fn entry_window(&self, from: &Cache) -> Cache {
-        Cache::entry(self.entry, &self.unboxed, from, &self.dirty, At { numbers: &self.numbers, event: 0 })
+    /// Its entry window.
+    pub fn entry_window(&self) -> Cache {
+        Cache::entry(self.entry, &self.unboxed, &self.dirty, At { numbers: &self.numbers, event: 0 })
     }
 }
 
@@ -187,10 +186,8 @@ impl<'a, 'op> Planner<'a, 'op> {
             }
             let start = self.at(b, 0);
             let future = &self.hot.future[b];
-            let mut dirty = Slots::default();
             if headers.contains(&b) {
                 for (slot, hint) in future.hints.iter().filter(|(_, hint)| hint.written.get()) {
-                    dirty.insert(*slot);
                     let (Some(reg), Some(value)) = (hint.register.get(), start.value(*slot)) else { continue };
                     if state.free(reg) && state.register(value).is_none() {
                         self.assign(&mut state, reg, value, LATER);
@@ -200,7 +197,7 @@ impl<'a, 'op> Planner<'a, 'op> {
             plans[b] = Some(BlockPlan {
                 entry: state.placement(),
                 unboxed: BitSet::default(),
-                dirty,
+                dirty: self.hot.dirty[b],
                 placed,
                 numbers: self.hot.numbers[b].clone(),
                 firsts: firsts.clone(),

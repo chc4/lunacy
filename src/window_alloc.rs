@@ -40,8 +40,8 @@ use crate::window::{Access, Window, WINDOW};
 // Jumps carry the window across block edges. Each block is entered with a
 // window planned for it, and any jump to it transfers the window to that one
 // ([`Cache::transfer`]): dirty values the target doesn't carry dirty are
-// stored, then its registers are filled as one parallel move. A block's entry window has dirty the slots planned dirty, and
-// those the first jump to it that is compiled brings dirty.
+// stored, then its registers are filled as one parallel move. A block's entry window has dirty the
+// slots its plan has dirty, whichever jump into it is compiled first.
 // The entry stub, for a block entered from the interpreter, loads its window
 // from the stack.
 
@@ -197,14 +197,13 @@ impl std::fmt::Display for Cache {
 
 impl Cache {
     /// A block's entry window: `regs`, those of `unboxed` unboxed, named as the block's values are
-    /// at its start, `at`. `from` is the window of the first jump to the block. A slot is dirty if
-    /// it is dirty in `from` or planned dirty in `dirty`. A clean value marked dirty is only stored
-    /// again, so any slot can be.
-    pub fn entry(regs: Placement, unboxed: &BitSet, from: &Cache, dirty: &Slots, at: At) -> Cache {
+    /// at its start, `at`, those of `dirty` dirty. A clean value marked dirty is only stored again,
+    /// so any slot can be.
+    pub fn entry(regs: Placement, unboxed: &BitSet, dirty: &Slots, at: At) -> Cache {
         let mut entry = Cache::default();
         entry.hold(&regs, |reg, _| unboxed.contains(reg));
         entry.name(at);
-        entry.dirty = entry.names.iter().filter(|&(&slot, _)| from.is_dirty(slot) || dirty.contains(slot)).map(|(&slot, &value)| (slot, value)).collect();
+        entry.dirty = entry.names.iter().filter(|&(&slot, _)| dirty.contains(slot)).map(|(&slot, &value)| (slot, value)).collect();
         entry
     }
 

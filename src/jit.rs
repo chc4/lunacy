@@ -14,7 +14,7 @@ use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, Stenci
 use crate::window_alloc::{Framed, RENAME, RENAME_STORE};
 use crate::window_alloc::{Cache, Emit, Placement, WindowAlloc, SCRATCH};
 use crate::trace::{At, Block as TraceBlock, Event, Policy, Region, Slots};
-use crate::window_plan::BlockPlan;
+use crate::window_plan::{BlockPlan, Step};
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
 use smallvec::SmallVec;
@@ -1896,28 +1896,16 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     /// The region entered at `id`, whose code is `depth` inlined calls deep, its frame `offset`
     /// slots past the window's (`offset_past`): its traces are built and traced (`just trace-sql`),
     /// and it is left to the interpreter. Whether it was compiled.
-    pub fn jit_compile(&mut self, id: BlockId, _owner: &mut Owner, _depth: usize, offset: usize, selects: bool) -> bool {
-        #[cfg(feature = "tracing")]
-        crate::tracing::begin("jit", "compile", &[("block_id", id.0.into())]);
-        // See Note [Region selection].
-        self.jctx.region_set = selects.then(|| self.select_region(id));
-        window_dump!(self.jctx, "== region entered at block {}", id.0);
-        if let Some(policy) = self.jctx.trace_policy {
-            self.trace_region(id, policy, offset);
-        }
-        self.jctx.region_set = None;
-        #[cfg(feature = "tracing")]
-        {
-            let source = unsafe { String::from_utf8_lossy((*self.proto).source.data).to_string().replace("\0", "") };
-            let line = unsafe { (*self.proto).line_defined };
-            crate::tracing::end("jit", "compile", &[("source", source.as_str().into()), ("line", (line as u64).into())]);
-        }
-        false
+    pub fn jit_compile(&mut self, id: BlockId, owner: &mut Owner, depth: usize, offset: usize, selects: bool) -> bool {
+        let Some(policy) = self.jctx.trace_policy else { return false };
+        self.compile_region(id, owner, depth, offset, selects, policy);
+        true
     }
 
     /// JIT compile the region entered at `id`, whose code is `depth` inlined calls deep, its frame
-    /// `offset` slots past the window's (`offset_past`), its window allocated streaming.
-    pub fn compile_region(&mut self, id: BlockId, owner: &mut Owner, depth: usize, offset: usize, selects: bool) {
+    /// `offset` slots past the window's (`offset_past`), its window planned by traces `policy`
+    /// builds.
+    fn compile_region(&mut self, id: BlockId, owner: &mut Owner, depth: usize, offset: usize, selects: bool, policy: Policy) {
         #[cfg(feature = "tracing")]
         crate::tracing::begin("jit", "compile", &[("block_id", id.0.into())]);
         // See Note [Region selection].
@@ -1973,7 +1961,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let mut compiled_offsets = Vec::new();
         let mut pool = Pool::default();
         pool.exits = (0..=crate::specialize::MAX_INLINE_DEPTH as usize).map(|_| ops.new_dynamic_label()).collect();
-        let plans = Plans::default();
+        let mut plans = Plans::default();
         // We may have already JIT this block, if it was jumped to by another block
         // first. In that case we just have to jump to it.
         let mut successor = None;
@@ -1992,13 +1980,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             ; jmp extern block.ptr.0 as usize
             );
         } else {
-            // Load the window planned for the block, clean from the stack, with the slots
-            // dirty that the thunk waiting to be linked into it, the one whose path got it
-            // hot, has dirty. See Note [Thunk stitching].
-            let waiting = self.jctx.waiting.get(&id).and_then(|sites| sites.last()).map(|site| site.window.clone()).unwrap_or_default();
+            // Load the window planned for the block, clean from the stack. See Note [Thunk
+            // stitching].
+            plans = self.trace_region(id, policy, offset);
             // TODO: Plan the block's entry window from the waiting thunk's, so that linking the
             // thunk is a jump.
-            let window = plans[&id].entry_window(&waiting);
+            let window = plans[&id].entry_window();
             let loads = Cache::default().transfer(&window);
             jit_note!(self.jctx, ops, "load the entry window");
             let counted = window_count!(self.jctx, &mut ops, loads);
@@ -2489,10 +2476,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         stub
     }
 
-    /// The traces of the region compiled from `entry`: the blocks reachable from it not compiled
-    /// yet, partitioned into traces by `policy`, traced with their edges' weights and the loops'
-    /// headers. See Note [Trace register allocation].
-    fn trace_region(&mut self, entry: BlockId, policy: Policy, offset: usize) {
+    /// The plans of the region compiled from `entry`: the blocks reachable from it not compiled
+    /// yet, partitioned into traces by `policy`, each block planned by its trace (Note [Window
+    /// planning]), and traced with their edges' weights and the loops' headers. See Note [Trace
+    /// register allocation].
+    fn trace_region(&mut self, entry: BlockId, policy: Policy, offset: usize) -> Plans {
         let mut ids = vec![entry];
         // Each block's frame offset (`offset_past`), the entry's `offset`.
         let mut offsets = vec![offset];
@@ -2664,28 +2652,27 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         self.jctx.region_headers = region.loop_headers().map(|header| ids[header]).collect();
         let traces = region.traces(policy);
         window_dump!(self.jctx, "traces {}", traces.iter().map(|trace| trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | "));
-        // The region's blocks, which of them head loops, its traces and their future uses, for `just
-        // trace-sql`.
+        let hot = region.hot_path(&traces);
+        // Each residual as planning sees it: a window op as the walk's events have it.
+        let steps: Vec<Vec<Step>> = ids
+            .iter()
+            .enumerate()
+            .map(|(b, block)| {
+                let residuals = &self.blocks[block.0].instructions;
+                ats[b].iter().enumerate().map(|(off, &at)| match (&windows[b][off], &residuals[off]) {
+                    (Some(w), Residual::ExecWindow(op) | Residual::GuardDynamic(op)) if !skips[b][off].is_empty() && op.copies() => Step::Move(Framed::new(&**w, at)),
+                    (Some(w), _) if !skips[b][off].is_empty() => Step::Window(Framed::new(&**w, at), skips[b][off].clone()),
+                    (_, Residual::Emit(e)) => Step::Emitted(Framed::emitted(&**e, at)),
+                    _ => Step::Other,
+                }).collect()
+            })
+            .collect();
+        let plans = crate::window_plan::plan(&region, &traces, &hot, &steps);
+        // The region's blocks, which of them head loops, its traces, their future uses and plans,
+        // for `just trace-sql`.
         #[cfg(feature = "tracing")]
         {
             let headers: Vec<usize> = region.loop_headers().collect();
-            use crate::window_plan::Step;
-            let hot = region.hot_path(&traces);
-            // Each residual as planning sees it: a window op as the walk's events have it.
-            let steps: Vec<Vec<Step>> = ids
-                .iter()
-                .enumerate()
-                .map(|(b, block)| {
-                    let residuals = &self.blocks[block.0].instructions;
-                    ats[b].iter().enumerate().map(|(off, &at)| match (&windows[b][off], &residuals[off]) {
-                        (Some(w), Residual::ExecWindow(op) | Residual::GuardDynamic(op)) if !skips[b][off].is_empty() && op.copies() => Step::Move(Framed::new(&**w, at)),
-                        (Some(w), _) if !skips[b][off].is_empty() => Step::Window(Framed::new(&**w, at), skips[b][off].clone()),
-                        (_, Residual::Emit(e)) => Step::Emitted(Framed::emitted(&**e, at)),
-                        _ => Step::Other,
-                    }).collect()
-                })
-                .collect();
-            let plans = crate::window_plan::plan(&region, &traces, &hot, &steps);
             let crate::trace::HotPath { next, future, numbers, .. } = &hot;
             // Each register a placement gives a value, with the slots naming it at `event` of
             // block `b`, those of `dirty` marked `*`.
@@ -2764,6 +2751,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ]);
             }
         }
+        ids.into_iter().zip(plans).collect()
     }
 
     /// The class of each window slot's value in block `id`'s context, whose frame is at `offset`:
@@ -2852,8 +2840,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     offset: offset.get(),
                     label: ops.new_dynamic_label(),
                     window: match plans.get(target) {
-                        Some(plan) => plan.entry_window(alloc.cache()),
-                        // Streaming: entered with the window of the first jump to it.
+                        Some(plan) => plan.entry_window(),
+                        // A cold edge, whose exit stores the window the jump brings.
                         None => alloc.cache().clone(),
                     },
                 });
