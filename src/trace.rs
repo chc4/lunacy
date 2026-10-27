@@ -243,12 +243,14 @@ impl Policy {
 // Note [Value numbering]
 // ~~~~~~~~~~~~~~~~~~~~~~
 // The window holds values, which stack slots name: several slots may name one
-// value, which one register holds. A block gives each value its slots name a
-// number of its own, where the value starts: at the block's start for one the
-// block is entered with, and after a write of its slot for one the write makes.
-// Its slot names it until the slot is written, may change unseen (a cell an op
-// sets, Note [Window memory]) or is flushed. After a flush every slot names a
-// new value, whatever the stack holds.
+// value, which one register holds. Each value a trace's slots name has a number
+// of its own, from where it starts: at the trace's start for one it is entered
+// with, and after a write of its slot for one the write makes. Its slot names it
+// until the slot is written, may change unseen (a cell an op sets, Note [Window
+// memory]) or is flushed. After a flush every slot names a new value, whatever
+// the stack holds. A block after another in its trace is entered with the values
+// the other's slots name as it goes on into it, so a value keeps its number
+// along the trace, and a slot a block doesn't touch carries its value through.
 //
 // A copy's output names its input's value, and at a block's start the slots its
 // context knows hold one value name one. The values a copy or a class joins are
@@ -368,8 +370,10 @@ ascent::ascent! {
     // hottest edge goes to.
     relation followed(BlockId);
     followed(*b) <-- trace(t, at, b), let after = *at + 1, trace(t, after, _);
+    relation step(BlockId, BlockId);
+    step(*b, *n) <-- trace(t, at, b), let after = *at + 1, trace(t, after, n);
     relation next(BlockId, BlockId);
-    next(*b, *n) <-- trace(t, at, b), let after = *at + 1, trace(t, after, n);
+    next(*b, *n) <-- step(b, n);
     next(*b, *n) <-- trace(_, _, b), !followed(b), hottest(b, n);
 
     // A block goes on at its last jump into the block it goes on into: its events before it are on
@@ -463,26 +467,41 @@ ascent::ascent! {
     renamed(*b, *slot, *i) <-- write(b, i, slot);
     renamed(*b, slot, *i) <-- clobber(b, i, slots), for slot in slots.iter();
     renamed(*b, *slot, *i) <-- flush(b, i), touched(b, slot);
-    // Each value, by its number, with its slot and the event it starts at: at the block's start,
-    // or after its slot is renamed. Its rules read only relations it doesn't make, so each value
-    // is numbered once.
+    // The slots a block or one after it in its trace touches, which name values all through it.
+    relation present(BlockId, usize);
+    present(*b, *slot) <-- touched(b, slot);
+    present(*b, *slot) <-- step(b, n), present(n, slot);
+    relation head(BlockId);
+    head(*b) <-- trace(_, 0, b);
+    // The runs of a block's events over which a slot names one value: from the block's start, or
+    // after the slot is renamed, to its next renaming, else past the block's last event.
+    relation starts(BlockId, usize, usize);
+    starts(*b, *slot, 0) <-- present(b, slot);
+    starts(*b, *slot, *i + 1) <-- renamed(b, slot, i);
+    relation renamed_after(BlockId, usize, usize, usize);
+    renamed_after(*b, *slot, *start, *i) <-- starts(b, slot, start), renamed(b, slot, i), if i >= start;
+    relation segment(BlockId, usize, usize, usize);
+    segment(*b, *slot, *start, last) <-- starts(b, slot, start), agg last = min(i) in renamed_after(b, slot, start, i);
+    segment(*b, *slot, *start, *count) <-- starts(b, slot, start), !renamed_after(b, slot, start, _), events(b, count);
+    // Each run's value, by its number: a new one at a trace's head's start or after its slot is
+    // renamed, in rules that read only relations the numbering doesn't make, so that each value is
+    // numbered once. A block after another in its trace is entered with the values the other's
+    // slots name as it goes on into it.
     relation begins(BlockId, usize, u32, usize);
-    begins(*b, *slot, fresh(), 0) <-- touched(b, slot);
+    begins(*b, *slot, fresh(), 0) <-- head(b), present(b, slot);
     begins(*b, *slot, fresh(), *i + 1) <-- renamed(b, slot, i);
-    // Each value's last event: its slot's first renaming at or after its start, else past the
-    // block's last.
-    lattice number(BlockId, usize, u32, usize, Dual<usize>);
-    number(*b, *slot, *value, *start, Dual(*count)) <-- begins(b, slot, value, start), events(b, count);
-    number(*b, *slot, *value, *start, Dual(*i)) <-- begins(b, slot, value, start), renamed(b, slot, i), if i >= start;
-    // The values a copy joins, and those the slots of a class name at the block's start, are one,
+    relation numbered(BlockId, usize, usize, u32);
+    numbered(*b, *slot, *start, *value) <-- begins(b, slot, value, start);
+    numbered(*n, *slot, 0, *value) <-- step(b, n), end(b, e), present(n, slot), segment(b, slot, start, last), if start <= e && e <= last, numbered(b, slot, start, value);
+    // The values a copy joins, and those the slots of a class name at a block's start, are one,
     // known by the lowest of their numbers.
-    lattice value(BlockId, u32, Dual<u32>);
-    value(*b, *value, Dual(*value)) <-- begins(b, _, value, _);
-    value(*b, *ours, *first) <-- class(b, slot, class), begins(b, slot, ours, 0), class(b, other, class), begins(b, other, theirs, 0), value(b, theirs, first);
-    relation joined(BlockId, u32, u32);
-    joined(*b, *output, *input) <-- copy(b, i, from, to), let after = *i + 1, begins(b, to, output, after), number(b, from, input, start, ?Dual(last)), if start <= i && i <= last;
-    value(*b, *output, *first) <-- joined(b, output, input), value(b, input, first);
-    value(*b, *input, *first) <-- joined(b, output, input), value(b, output, first);
+    lattice value(u32, Dual<u32>);
+    value(*value, Dual(*value)) <-- begins(_, _, value, _);
+    value(*ours, *first) <-- class(b, slot, class), numbered(b, slot, 0, ours), class(b, other, class), numbered(b, other, 0, theirs), value(theirs, first);
+    relation joined(u32, u32);
+    joined(*output, *input) <-- copy(b, i, from, to), let after = *i + 1, numbered(b, to, after, output), segment(b, from, start, last), if start <= i && i <= last, numbered(b, from, start, input);
+    value(*output, *first) <-- joined(output, input), value(input, first);
+    value(*input, *first) <-- joined(output, input), value(output, first);
 }
 
 
@@ -632,13 +651,17 @@ impl Region {
                 FutureUse { uses: uses[b], reads: reads[b], hints }
             })
             .collect();
-        let mut first_of: HashMap<(BlockId, u32), u32, FxBuildHasher> = HashMap::default();
-        for &(b, value, Dual(first)) in &program.value {
-            first_of.insert((b, value), first);
+        let mut first_of: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
+        for &(value, Dual(first)) in &program.value {
+            first_of.insert(value, first);
+        }
+        let mut value_of: HashMap<(BlockId, usize, usize), u32, FxBuildHasher> = HashMap::default();
+        for &(b, slot, start, value) in &program.numbered {
+            assert!(value_of.insert((b, slot, start), value).is_none(), "a run of {slot}'s events with two values");
         }
         let mut numbers = vec![Vec::new(); n];
-        for &(b, slot, value, start, Dual(last)) in &program.number {
-            numbers[index[&b]].push(Number { slot, start, last, value: first_of[&(b, value)] });
+        for &(b, slot, start, last) in &program.segment {
+            numbers[index[&b]].push(Number { slot, start, last, value: first_of[&value_of[&(b, slot, start)]] });
         }
         for block in &mut numbers {
             block.sort_unstable_by_key(|number| (number.slot, number.start));
@@ -955,6 +978,30 @@ mod tests {
         others.sort_unstable();
         others.dedup();
         assert_eq!(others.len(), 8);
+    }
+
+    /// A block after another in its trace is entered with the values the other's slots name as it
+    /// goes on into it, a slot the other doesn't touch carrying its value through.
+    #[test]
+    fn values_keep_their_numbers_along_a_trace() {
+        // 0 reads 0, writes 1 and goes on into 1, which reads 0, 1 and 2.
+        let r = region(&[&[R(0), W(1), E(1)], &[R(0), R(1), R(2)]], &[]);
+        let traces = r.traces(Policy::Unidirectional);
+        assert_eq!(traces, vec![vec![0, 1]]);
+        let numbers = r.hot_path(&traces).numbers;
+        let value = |b: usize, slot: usize, start: usize| {
+            numbers[b].iter().find(|number| number.slot == slot && number.start == start).expect("a value").value
+        };
+        assert_eq!(value(1, 0, 0), value(0, 0, 0));
+        assert_eq!(value(1, 1, 0), value(0, 1, 2));
+        assert_eq!(value(1, 2, 0), value(0, 2, 0), "carried through the block that doesn't touch it");
+        assert_ne!(value(0, 1, 0), value(0, 1, 2));
+        // A slot a block writes before going on enters the next with the written value alone.
+        let r = region(&[&[R(0), W(0), E(1)], &[R(0)]], &[]);
+        let numbers = r.hot_path(&r.traces(Policy::Unidirectional)).numbers;
+        let entry: Vec<u32> = numbers[1].iter().filter(|number| number.slot == 0 && number.start == 0).map(|number| number.value).collect();
+        let written = numbers[0].iter().find(|number| number.slot == 0 && number.start == 2).expect("the written value").value;
+        assert_eq!(entry, vec![written]);
     }
 
     /// Traces are planned hottest first, by their hottest block.
