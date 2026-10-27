@@ -2021,6 +2021,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // dirty that the thunk waiting to be linked into it, the one whose path got it
             // hot, has dirty. See Note [Thunk stitching].
             let waiting = self.jctx.waiting.get(&id).and_then(|sites| sites.last()).map(|site| site.window.clone()).unwrap_or_default();
+            // TODO: Plan the block's entry window from the waiting thunk's, so that linking the
+            // thunk is a jump.
             let window = plans[&id].entry_window(&waiting);
             let loads = Cache::default().transfer(&window);
             jit_note!(self.jctx, ops, "load the entry window");
