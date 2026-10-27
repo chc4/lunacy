@@ -8,7 +8,7 @@ use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 
 use crate::bitset::BitSet;
-use crate::trace::{At, Event, FutureUse, Hint, HotPath, Number, Region, Slots};
+use crate::trace::{At, Event, Hint, HotPath, Number, Region, Slots};
 use crate::window::WINDOW;
 use crate::window_alloc::{Cache, Framed, Placement, RENAME};
 
@@ -48,8 +48,10 @@ use crate::window_alloc::{Cache, Framed, Placement, RENAME};
 // The assignment before each op is its placement, and at a block's start its entry window. A
 // block's code after its jump into the next block of its trace is its cold path, planned the same
 // way from nothing assigned. A block's entry has dirty the slots it may come into written along
-// the hot path, and a loop's header assigns each value its back edges bring written that it hasn't,
-// in its hint's register if that is free.
+// the hot path. What a block's entry holds is its future reads, and at a loop's header the values
+// its back edges bring written too, each in its cell's register: a loop's header assigns those it
+// hasn't, and a trace going on into a block not planned yet starts from them, so that both ends of
+// a loop agree whichever is planned first.
 
 /// A residual as planning sees it.
 pub enum Step<'a> {
@@ -146,9 +148,9 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
             }
         }
     }
-    let mut planner = Planner { region, hot, steps, cells, clock: LATER };
+    let mut planner = Planner { region, hot, steps, cells, headers, clock: LATER };
     for t in region.visiting_order(traces) {
-        planner.trace(&traces[t], &headers, &mut plans);
+        planner.trace(&traces[t], &mut plans);
     }
     plans.into_iter().map(|plan| plan.expect("every block in a trace")).collect()
 }
@@ -158,6 +160,7 @@ struct Planner<'a, 'op> {
     hot: &'a HotPath,
     steps: &'a [Vec<Step<'op>>],
     cells: HashMap<u32, SmallVec<[Rc<Hint>; 2]>, FxBuildHasher>,
+    headers: Vec<usize>,
     /// The step being planned, counted down from the region's last.
     clock: usize,
 }
@@ -168,7 +171,7 @@ impl<'a, 'op> Planner<'a, 'op> {
         At { numbers: &self.hot.numbers[b], event }
     }
 
-    fn trace(&mut self, trace: &[usize], headers: &[usize], plans: &mut [Option<BlockPlan>]) {
+    fn trace(&mut self, trace: &[usize], plans: &mut [Option<BlockPlan>]) {
         let last = *trace.last().expect("a trace has a block");
         let mut state = self.start(last, plans);
         for &b in trace.iter().rev() {
@@ -184,15 +187,8 @@ impl<'a, 'op> Planner<'a, 'op> {
             for off in (0..hot).rev() {
                 self.step(b, off, &mut state, &mut placed);
             }
-            let start = self.at(b, 0);
-            let future = &self.hot.future[b];
-            if headers.contains(&b) {
-                for (slot, hint) in future.hints.iter().filter(|(_, hint)| hint.written.get()) {
-                    let (Some(reg), Some(value)) = (hint.register.get(), start.value(*slot)) else { continue };
-                    if state.free(reg) && state.register(value).is_none() {
-                        self.assign(&mut state, reg, value, LATER);
-                    }
-                }
+            if self.headers.contains(&b) {
+                self.enter(&mut state, b, self.at(b, 0));
             }
             plans[b] = Some(BlockPlan {
                 entry: state.placement(),
@@ -220,31 +216,37 @@ impl<'a, 'op> Planner<'a, 'op> {
                     }
                 }
             }
-            None => {
-                // Its cells are its slots', as it may be numbered apart from the trace.
-                let future = &self.hot.future[next];
-                let mut unhinted: SmallVec<[(usize, u32); WINDOW]> = SmallVec::new();
-                for slot in future.reads.iter() {
-                    let Some(value) = here.value(slot) else { continue };
-                    if state.register(value).is_some() {
-                        continue;
-                    }
-                    match cell(future, slot).and_then(|cell| cell.register.get()) {
-                        Some(reg) if state.free(reg) => self.assign(&mut state, reg, value, LATER),
-                        _ => unhinted.push((slot, value)),
-                    }
-                }
-                for (slot, value) in unhinted {
-                    if state.register(value).is_none() && let Some(reg) = self.free(&state, &[], value) {
-                        self.assign(&mut state, reg, value, LATER);
-                        if let Some(cell) = cell(future, slot) && cell.register.get().is_none() {
-                            cell.register.set(Some(reg));
-                        }
-                    }
+            None => self.enter(&mut state, next, here),
+        }
+        state
+    }
+
+    /// Assign what block `b`'s entry holds that `state` doesn't, its values as `at` names them: its
+    /// future reads, and at a loop's header the values its back edges bring written, each in its
+    /// cell's register if that is free, else in another free one, which a cell no register is given
+    /// yet gets. Its cells are its slots', as `at` may be of another block, numbered apart from it.
+    fn enter(&self, state: &mut Assignment, b: usize, at: At) {
+        let future = &self.hot.future[b];
+        let header = self.headers.contains(&b);
+        let mut unhinted: SmallVec<[(&Rc<Hint>, u32); WINDOW]> = SmallVec::new();
+        for (slot, cell) in future.hints.iter().filter(|(slot, cell)| future.reads.contains(*slot) || header && cell.written.get()) {
+            let Some(value) = at.value(*slot) else { continue };
+            if state.register(value).is_some() {
+                continue;
+            }
+            match cell.register.get() {
+                Some(reg) if state.free(reg) => self.assign(state, reg, value, LATER),
+                _ => unhinted.push((cell, value)),
+            }
+        }
+        for (cell, value) in unhinted {
+            if state.register(value).is_none() && let Some(reg) = self.free(state, &[], value) {
+                self.assign(state, reg, value, LATER);
+                if cell.register.get().is_none() {
+                    cell.register.set(Some(reg));
                 }
             }
         }
-        state
     }
 
     /// Plan residual `off` of block `b`: from `state`, the assignment after it, to the assignment
@@ -333,9 +335,10 @@ impl<'a, 'op> Planner<'a, 'op> {
                         continue;
                     }
                     // Its register is free for the output once it is read, if nothing names it
-                    // after the op.
+                    // after the op, unless its hint gives it another.
+                    let hinted = self.hint(value).is_some_and(|reg| !taken.contains(&reg) && state.free(reg));
                     match out {
-                        Some(out) if state.free(out) && after.named(value).next().is_none() => self.assign(state, out, value, now),
+                        Some(out) if !hinted && state.free(out) && after.named(value).next().is_none() => self.assign(state, out, value, now),
                         _ => self.place(state, value, now, &taken),
                     }
                     assert!(state.register(value).is_some(), "an emitted op's input with no register");
@@ -429,9 +432,4 @@ impl<'a, 'op> Planner<'a, 'op> {
     fn hint(&self, value: u32) -> Option<usize> {
         self.cells.get(&value)?.iter().find_map(|cell| cell.register.get())
     }
-}
-
-/// `future`'s cell of `slot`, if it has one.
-fn cell(future: &FutureUse, slot: usize) -> Option<&Rc<Hint>> {
-    future.hints.iter().find(|(s, _)| *s == slot).map(|(_, hint)| hint)
 }
