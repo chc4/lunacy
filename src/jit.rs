@@ -13,7 +13,8 @@ use crate::specialize::{Block, CallEntry, CType, Context, Residual, Specializer,
 use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, StencilError, Window, EXITS, WINDOW};
 use crate::window_alloc::{Framed, RENAME, RENAME_STORE};
 use crate::window_alloc::{Cache, Emit, Placement, WindowAlloc, SCRATCH};
-use crate::trace::{At, Block as TraceBlock, Event, Number, Policy, Region, Slots};
+use crate::trace::{At, Block as TraceBlock, Event, Policy, Region, Slots};
+use crate::window_plan::BlockPlan;
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
 use smallvec::SmallVec;
@@ -1446,33 +1447,7 @@ pub struct Pending {
     offset: usize,
 }
 
-/// Where planning placed a block's window ops. See Note [Window allocation].
-pub struct BlockPlan {
-    /// The registers of its entry window.
-    entry: Placement,
-    /// Those holding theirs unboxed.
-    unboxed: BitSet,
-    /// The slots its entry window has dirty, whichever jump into it is
-    /// compiled first.
-    dirty: Slots,
-    /// Per residual, for a window op with a stencil, its `SKIP` and the placement
-    /// planned before it.
-    placed: Vec<Option<(u8, Placement)>>,
-    /// Its value numbers, which its placements' values are. See Note [Value numbering].
-    numbers: Vec<Number>,
-    /// The index of each of its residuals' first event, then its event count.
-    firsts: Vec<usize>,
-}
-
 type Plans = HashMap<BlockId, BlockPlan, FxBuildHasher>;
-
-impl BlockPlan {
-    /// Its entry window, when `from` is the window of the first jump into it
-    /// compiled.
-    fn entry_window(&self, from: &Cache) -> Cache {
-        Cache::entry(self.entry, &self.unboxed, from, &self.dirty, At { numbers: &self.numbers, event: 0 })
-    }
-}
 
 /// The tag test of a guard of `expected` on the value in register `v`: a
 /// match jumps to `pass`, a mismatch falls through. `numeric` if the value is
@@ -2582,6 +2557,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         weights[0] = weights[0].max(HOT_EDGE as u64);
         window_dump!(self.jctx, "weights {}", ids.iter().enumerate().map(|(b, id)| format!("{}={} [{}]", id.0, weights[b],
             edge_weights[b].iter().map(|&(to, weight)| format!("->{}:{weight}", ids[to].0)).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(", "));
+        // Each residual's frame offset, by block.
+        let mut ats: Vec<Vec<usize>> = Vec::with_capacity(ids.len());
         let region = Region::new(
             ids.iter()
                 .zip(&skips)
@@ -2592,6 +2569,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     let mut copies = Vec::new();
                     let mut clobbers = Vec::new();
                     let mut firsts = Vec::new();
+                    let mut at_each = Vec::new();
                     let mut offset = offset;
                     let residuals = &self.blocks[block.0].instructions;
                     let mut dies = None;
@@ -2602,6 +2580,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         }
                         dies = results_end(residuals, off).or(dies);
                         let at = offset;
+                        at_each.push(at);
                         offset = offset_past(res, offset);
                         match res {
                             Residual::ExecWindow(w) | Residual::GuardDynamic(w) if !skips[off].is_empty() => {
@@ -2665,6 +2644,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         }
                     }
                     firsts.push(events.len());
+                    ats.push(at_each);
                     TraceBlock {
                         events,
                         weight: weights[index[block]],
@@ -2689,7 +2669,33 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         #[cfg(feature = "tracing")]
         {
             let headers: Vec<usize> = region.loop_headers().collect();
-            let crate::trace::HotPath { next, future, numbers } = region.hot_path(&traces);
+            use crate::window_plan::Step;
+            let hot = region.hot_path(&traces);
+            // Each residual as planning sees it: a window op as the walk's events have it.
+            let steps: Vec<Vec<Step>> = ids
+                .iter()
+                .enumerate()
+                .map(|(b, block)| {
+                    let residuals = &self.blocks[block.0].instructions;
+                    ats[b].iter().enumerate().map(|(off, &at)| match (&windows[b][off], &residuals[off]) {
+                        (Some(w), Residual::ExecWindow(op) | Residual::GuardDynamic(op)) if !skips[b][off].is_empty() && op.copies() => Step::Move(Framed::new(&**w, at)),
+                        (Some(w), _) if !skips[b][off].is_empty() => Step::Window(Framed::new(&**w, at), skips[b][off].clone()),
+                        (_, Residual::Emit(e)) => Step::Emitted(Framed::emitted(&**e, at)),
+                        _ => Step::Other,
+                    }).collect()
+                })
+                .collect();
+            let plans = crate::window_plan::plan(&region, &traces, &hot, &steps);
+            let crate::trace::HotPath { next, future, numbers, .. } = &hot;
+            // Each register a placement gives a value, with the slots naming it at `event` of
+            // block `b`, those of `dirty` marked `*`.
+            let window = |b: usize, event: usize, placement: &Placement, dirty: &Slots| {
+                (0..WINDOW).filter_map(|reg| {
+                    let value = placement[reg]?;
+                    let names = At { numbers: &numbers[b], event }.named(value).map(|slot| format!("{slot}{}", if dirty.contains(slot) { "*" } else { "" })).collect::<Vec<_>>().join(",");
+                    Some(format!("w{reg}=v{value}[{names}]"))
+                }).collect::<Vec<_>>().join(" ")
+            };
             let listed = |slots: &Slots| slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(" ");
             // Each hint by the order it is first seen in.
             let mut hint_ids: HashMap<*const crate::trace::Hint, usize, FxBuildHasher> = HashMap::default();
@@ -2699,7 +2705,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 let hints = future[b].hints.iter().map(|(slot, hint)| {
                     let fresh = hint_ids.len();
                     let written = if hint.written.get() { "w" } else { "" };
-                    format!("{slot}:{}{written}", hint_ids.entry(Rc::as_ptr(hint)).or_insert(fresh))
+                    let register = hint.register.get().map_or_else(String::new, |reg| format!("@{reg}"));
+                    format!("{slot}:{}{written}{register}", hint_ids.entry(Rc::as_ptr(hint)).or_insert(fresh))
                 }).collect::<Vec<_>>().join(" ");
                 let events = region.blocks[b].events.iter().map(|event| match event {
                     Event::Read(slot) => format!("r{slot}"),
@@ -2727,6 +2734,17 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ("numbers", numbers[b].iter().map(|number| {
                         format!("{}@{}..{}=v{}", number.slot, number.start, number.last, number.value)
                     }).collect::<Vec<_>>().join(" ").as_str().into()),
+                    ("entry", window(b, 0, &plans[b].entry, &plans[b].dirty).as_str().into()),
+                    ("plan", plans[b].placed.iter().enumerate().filter_map(|(off, placed)| {
+                        let (at, want) = (*placed)?;
+                        let what = match &steps[b][off] {
+                            Step::Emitted(op) if op.op.accesses().iter().any(|access| access.writes()) => format!("out w{at}"),
+                            Step::Emitted(_) => "emitted".into(),
+                            Step::Move(_) => "rename".into(),
+                            _ => format!("skip {at}"),
+                        };
+                        Some(format!("{off} {what}: {}", window(b, plans[b].firsts[off], &want, &Slots::default())))
+                    }).collect::<Vec<_>>().join("\n").as_str().into()),
                 ]);
             }
             let mut visit = vec![0; traces.len()];
@@ -4005,7 +4023,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         let framed = Framed::new(&**w, offset.get());
                         // A `Move` planned as a rename. See `WindowAlloc::rename`.
                         if skip as usize >= RENAME {
-                            return alloc.rename(framed.slots()[0], framed.slots()[1], skip as usize == RENAME_STORE);
+                            let mut emits = alloc.reconcile(&want, &framed, &[]);
+                            emits.extend(alloc.rename(framed.slots()[0], framed.slots()[1], skip as usize == RENAME_STORE));
+                            return emits;
                         }
                         let mut emits = alloc.reconcile(&want, &framed, &framed.run(skip as usize));
                         emits.extend(alloc.op(&framed, skip as usize));

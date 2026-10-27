@@ -43,6 +43,8 @@ pub mod window_alloc;
 #[cfg(feature = "jit")]
 pub mod trace;
 #[cfg(feature = "jit")]
+pub mod window_plan;
+#[cfg(feature = "jit")]
 pub mod jit;
 #[cfg(feature = "jit_disasm")]
 pub mod disasm;

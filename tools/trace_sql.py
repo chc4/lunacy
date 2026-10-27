@@ -65,19 +65,24 @@ The specializer's are also views, one column per argument:
   inline_copies(site, line, pc, callee, entered, made)
       each copy of an inlined call, at `site` (its call's block and offset):
       whether its frame was entered (the base moved) and made.
-  jit_region_block(region, block, pc, weight, edges, header, future, reads, hints, next, events, residuals, numbers)
+  jit_region_block(region, block, pc, weight, edges, header, future, reads, hints, next, events, residuals, numbers, entry, plan)
       each block of each region the JIT traces, `region` the block it is
       entered at: how often it ran recently (its edges in), its edges into the
       region as `target:weight`, whether it heads a loop of the region, its
       future use from it on (the slots its hot path reads or overwrites), its
       future reads (those it reads before overwriting), each future use as
       `slot:hint`, the region's future uses of one value
-      sharing a hint, and `w` after it if the value comes in written, the
+      sharing a hint, `w` after it if the value comes in written and `@r` if
+      planning put it in register `r`, the
       block its hot path goes on into (empty if it leaves the region), the
       reads, writes, flushes, thunks, edges and exits the region sees in it,
       its residuals, one `offset: residual` a line, and the values its slots
       name, each as `slot@start..last=vN` over the events from `start` to
-      `last`, `N` the lowest number of the values it is one with.
+      `last`, `N` the lowest number of the values it is one with. Then its
+      planned entry window, each register as `wR=vN[slots]`, a slot it has
+      dirty marked `*`, and the window planned before each window op, one
+      `offset what: window` a line, `what` its `SKIP`, a rename, or an
+      emitted op's output register.
   jit_trace(region, trace, blocks, future, reads, visit)
       each trace of each region, in the order they are built: its blocks, its
       future use and reads at its first, and where it comes in the order
@@ -161,7 +166,7 @@ VIEWS = {
     'spec_version': ['line', 'pc', 'outcome', 'block', 'versions', 'context', 'joined', 'witnessed_dropped', 'origins'],
     'spec_block': ['block', 'line', 'pc', 'context', 'inline'],
     'block_summary': ['block', 'line', 'pc', 'residuals', 'code', 'context', 'hotness', 'jit_entry', 'compiled', 'returns', 'returned_from', 'unreachable'],
-    'jit_region_block': ['region', 'block', 'pc', 'weight', 'edges', 'header', 'future', 'reads', 'hints', 'next', 'events', 'residuals', 'numbers'],
+    'jit_region_block': ['region', 'block', 'pc', 'weight', 'edges', 'header', 'future', 'reads', 'hints', 'next', 'events', 'residuals', 'numbers', 'entry', 'plan'],
     'jit_trace': ['region', 'trace', 'blocks', 'future', 'reads', 'visit'],
     'jit_flush': ['region', 'block', 'offset', 'residual'],
     'contractible': ['line', 'pc', 'duplicates', 'origins', 'context', 'theirs'],

@@ -291,6 +291,8 @@ impl FutureUse {
 /// numbering].
 pub struct HotPath {
     pub next: Vec<Option<usize>>,
+    /// The index of each block's last jump to the block it goes on into.
+    pub ends: Vec<Option<usize>>,
     pub future: Vec<FutureUse>,
     pub numbers: Vec<Vec<Number>>,
 }
@@ -657,6 +659,10 @@ impl Region {
         for &(b, to) in &program.next {
             next[index[&b]] = Some(index[&to]);
         }
+        let mut ends = vec![None; n];
+        for &(b, end) in &program.end {
+            ends[index[&b]] = Some(end);
+        }
         // One hint for each value, keyed by its slot and the first block it is carried through.
         let mut hints: HashMap<(usize, BlockId), Rc<Hint>, FxBuildHasher> = HashMap::default();
         let mut cell_of: HashMap<(BlockId, usize), BlockId, FxBuildHasher> = HashMap::default();
@@ -693,7 +699,7 @@ impl Region {
         for block in &mut numbers {
             block.sort_unstable_by_key(|number| (number.slot, number.start));
         }
-        HotPath { next, future, numbers }
+        HotPath { next, ends, future, numbers }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest

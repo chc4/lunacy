@@ -316,8 +316,9 @@ def first_region(tp):
     region = entries[0].region
     blocks = [dict(block=r.block, pc=r.pc, weight=r.weight, header=bool(r.header),
                    edges=[(int(t), int(w)) for t, w in (e.split(':') for e in (r.edges or '').split())],
-                   future=[int(slot) for slot in (r.future or '').split()], reads=r.reads or '', hints=r.hints or '')
-              for r in tp.query(f'SELECT block, pc, weight, header, edges, future, reads, hints FROM jit_region_block WHERE region = {region} ORDER BY ts')]
+                   future=[int(slot) for slot in (r.future or '').split()], reads=r.reads or '', hints=r.hints or '',
+                   entry=r.entry or '', plan=r.plan or '')
+              for r in tp.query(f'SELECT block, pc, weight, header, edges, future, reads, hints, entry, plan FROM jit_region_block WHERE region = {region} ORDER BY ts')]
     rows = list(tp.query(f'SELECT trace, blocks, future, reads, visit FROM jit_trace WHERE region = {region} ORDER BY trace'))
     traces = [[int(b) for b in r.blocks.split()] for r in rows]
     futures = [[int(slot) for slot in (r.future or '').split()] for r in rows]
@@ -350,7 +351,9 @@ def region_dot(region):
         for b in trace:
             block = blocks[b]
             label = f'{b}\\npc {block["pc"]} · {block["weight"]}' + ('\\nloop header' if block['header'] else '')
-            extra = f', tooltip="future use (slot:hint): {block["hints"] or "none"}\\nfuture reads: {block["reads"] or "none"}"'
+            plan = block['plan'].replace('\n', '\\n') or 'none'
+            extra = (f', tooltip="future use (slot:hint): {block["hints"] or "none"}\\nfuture reads: {block["reads"] or "none"}'
+                     f'\\nentry window: {block["entry"] or "none"}\\nplan:\\n{plan}"')
             extra += ', peripheries=2' if block['header'] else ''
             extra += ', penwidth=2.2' if b == region['region'] else ''
             lines.append(f'    b{b} [label="{label}"{extra}];')
