@@ -2718,7 +2718,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ("events", events.as_str().into()),
                     ("residuals", residuals.as_str().into()),
                     ("numbers", numbers[b].iter().map(|number| {
-                        format!("{}@{}..{}=v({}@{})", number.slot, number.start, number.last, number.value.0, number.value.1)
+                        format!("{}@{}..{}=v{}", number.slot, number.start, number.last, number.value)
                     }).collect::<Vec<_>>().join(" ").as_str().into()),
                 ]);
             }

@@ -76,8 +76,8 @@ The specializer's are also views, one column per argument:
       block its hot path goes on into (empty if it leaves the region), the
       reads, writes, flushes, thunks, edges and exits the region sees in it,
       its residuals, one `offset: residual` a line, and the values its slots
-      name, each as `slot@start..last=v(slot@start)` over the events from
-      `start` to `last`, the value by the first id of those it is one with.
+      name, each as `slot@start..last=vN` over the events from `start` to
+      `last`, `N` the lowest number of the values it is one with.
   jit_trace(region, trace, blocks, future, reads, visit)
       each trace of each region, in the order they are built: its blocks, its
       future use and reads at its first, and where it comes in the order

@@ -243,17 +243,17 @@ impl Policy {
 // Note [Value numbering]
 // ~~~~~~~~~~~~~~~~~~~~~~
 // The window holds values, which stack slots name: several slots may name one
-// value, which one register holds. A block numbers the values its slots name
-// from its start. A value is known by its slot and the event it starts at: the
-// block's start for one it is entered with, and the event after a write of the
-// slot for one the write makes. Its slot names it until the slot is written,
-// may change unseen (a cell an op sets, Note [Window memory]) or is flushed,
-// and after a flush every slot names a new value, whatever the stack holds.
+// value, which one register holds. A block gives each value its slots name a
+// number of its own, where the value starts: at the block's start for one the
+// block is entered with, and after a write of its slot for one the write makes.
+// Its slot names it until the slot is written, may change unseen (a cell an op
+// sets, Note [Window memory]) or is flushed. After a flush every slot names a
+// new value, whatever the stack holds.
 //
 // A copy's output names its input's value, and at a block's start the slots its
 // context knows hold one value name one. The values a copy or a class joins are
-// one value, known by the first of their ids. The JIT's window names values the
-// same way, from the same classes and copies.
+// one value, known by the lowest of their numbers. The JIT's window names
+// values the same way, from the same classes and copies.
 
 /// What a value the hot path carries is known by, shared by its future uses. See Note [Future
 /// use].
@@ -298,8 +298,22 @@ pub struct Number {
     pub start: usize,
     /// Its last event, or the block's event count for one named to the block's end.
     pub last: usize,
-    /// The value, by the slot and start of the first of those it is one value with.
-    pub value: (usize, usize),
+    /// The value's number: the lowest of those it is one value with.
+    pub value: u32,
+}
+
+thread_local! {
+    /// The next value's number, from 0 as a region's program runs. See Note [Value numbering].
+    static NEXT_VALUE: Cell<u32> = const { Cell::new(0) };
+}
+
+/// A new value's number.
+fn fresh() -> u32 {
+    NEXT_VALUE.with(|next| {
+        let value = next.get();
+        next.set(value + 1);
+        value
+    })
 }
 
 /// Sets of slots ordered by inclusion, joined by union.
@@ -449,26 +463,26 @@ ascent::ascent! {
     renamed(*b, *slot, *i) <-- write(b, i, slot);
     renamed(*b, slot, *i) <-- clobber(b, i, slots), for slot in slots.iter();
     renamed(*b, *slot, *i) <-- flush(b, i), touched(b, slot);
-    relation begins(BlockId, usize, usize);
-    begins(*b, *slot, 0) <-- touched(b, slot);
-    begins(*b, *slot, *i + 1) <-- renamed(b, slot, i);
-    // Each value's last event: the first after its start at which its slot is renamed, or past
-    // the block's last.
-    lattice number(BlockId, usize, usize, Dual<usize>);
-    number(*b, *slot, *start, Dual(*count)) <-- begins(b, slot, start), events(b, count);
-    number(*b, *slot, *start, Dual(*i)) <-- begins(b, slot, start), renamed(b, slot, i), if i >= start;
-    // The values a copy or a class joins are one, by the first of their slots and starts.
-    lattice value(BlockId, usize, usize, Dual<OrdLattice<(usize, usize)>>);
-    value(*b, *slot, *start, Dual(OrdLattice((*slot, *start)))) <-- begins(b, slot, start);
-    relation class_touched(BlockId, usize, u32);
-    class_touched(*b, *slot, *class) <-- class(b, slot, class), touched(b, slot);
-    relation class_first(BlockId, u32, usize);
-    class_first(*b, *class, first) <-- class_touched(b, _, class), agg first = min(slot) in class_touched(b, slot, class);
-    value(*b, *slot, 0, Dual(OrdLattice((*first, 0)))) <-- class_touched(b, slot, class), class_first(b, class, first);
-    relation joined(BlockId, usize, usize, usize, usize);
-    joined(*b, *to, *i + 1, *from, *start) <-- copy(b, i, from, to), number(b, from, start, ?Dual(last)), if start <= i && i <= last;
-    value(*b, *to, *at, *first) <-- joined(b, to, at, from, start), value(b, from, start, first);
-    value(*b, *from, *start, *first) <-- joined(b, to, at, from, start), value(b, to, at, first);
+    // Each value, by its number, with its slot and the event it starts at: at the block's start,
+    // or after its slot is renamed. Its rules read only relations it doesn't make, so each value
+    // is numbered once.
+    relation begins(BlockId, usize, u32, usize);
+    begins(*b, *slot, fresh(), 0) <-- touched(b, slot);
+    begins(*b, *slot, fresh(), *i + 1) <-- renamed(b, slot, i);
+    // Each value's last event: its slot's first renaming at or after its start, else past the
+    // block's last.
+    lattice number(BlockId, usize, u32, usize, Dual<usize>);
+    number(*b, *slot, *value, *start, Dual(*count)) <-- begins(b, slot, value, start), events(b, count);
+    number(*b, *slot, *value, *start, Dual(*i)) <-- begins(b, slot, value, start), renamed(b, slot, i), if i >= start;
+    // The values a copy joins, and those the slots of a class name at the block's start, are one,
+    // known by the lowest of their numbers.
+    lattice value(BlockId, u32, Dual<u32>);
+    value(*b, *value, Dual(*value)) <-- begins(b, _, value, _);
+    value(*b, *ours, *first) <-- class(b, slot, class), begins(b, slot, ours, 0), class(b, other, class), begins(b, other, theirs, 0), value(b, theirs, first);
+    relation joined(BlockId, u32, u32);
+    joined(*b, *output, *input) <-- copy(b, i, from, to), let after = *i + 1, begins(b, to, output, after), number(b, from, input, start, ?Dual(last)), if start <= i && i <= last;
+    value(*b, *output, *first) <-- joined(b, output, input), value(b, input, first);
+    value(*b, *input, *first) <-- joined(b, output, input), value(b, output, first);
 }
 
 
@@ -582,7 +596,9 @@ impl Region {
         for (t, trace) in traces.iter().enumerate() {
             program.trace.extend(trace.iter().enumerate().map(|(at, &b)| (t, at, id(b))));
         }
+        NEXT_VALUE.with(|next| next.set(0));
         program.run();
+        assert_eq!(NEXT_VALUE.with(Cell::get) as usize, program.begins.len(), "a value numbered more than once");
         let by_block = |facts: &[(BlockId, Slots)]| {
             let mut sets = vec![Slots::default(); n];
             for &(b, slots) in facts {
@@ -616,13 +632,13 @@ impl Region {
                 FutureUse { uses: uses[b], reads: reads[b], hints }
             })
             .collect();
-        let mut value_of: HashMap<(BlockId, usize, usize), (usize, usize), FxBuildHasher> = HashMap::default();
-        for &(b, slot, start, Dual(OrdLattice(value))) in &program.value {
-            value_of.insert((b, slot, start), value);
+        let mut first_of: HashMap<(BlockId, u32), u32, FxBuildHasher> = HashMap::default();
+        for &(b, value, Dual(first)) in &program.value {
+            first_of.insert((b, value), first);
         }
         let mut numbers = vec![Vec::new(); n];
-        for &(b, slot, start, Dual(last)) in &program.number {
-            numbers[index[&b]].push(Number { slot, start, last, value: value_of[&(b, slot, start)] });
+        for &(b, slot, value, start, Dual(last)) in &program.number {
+            numbers[index[&b]].push(Number { slot, start, last, value: first_of[&(b, value)] });
         }
         for block in &mut numbers {
             block.sort_unstable_by_key(|number| (number.slot, number.start));
@@ -928,21 +944,17 @@ mod tests {
         let block = Block { events, ran: true, copies: vec![(1, 0, 1)], classes: vec![None, None, Some(9), Some(9)], ..Block::default() };
         let r = Region::new(vec![block]);
         let numbers = &r.hot_path(&r.traces(Policy::Unidirectional)).numbers[0];
-        let number = |slot: usize, start: usize, last: usize, value: (usize, usize)| Number { slot, start, last, value };
-        assert_eq!(numbers, &vec![
-            number(0, 0, 3, (0, 0)),
-            number(0, 4, 4, (0, 4)),
-            number(0, 5, 8, (0, 5)),
-            number(1, 0, 1, (1, 0)),
-            // The copy's output is its input's value.
-            number(1, 2, 4, (0, 0)),
-            number(1, 5, 8, (1, 5)),
-            // One class at the start, two values after the flush.
-            number(2, 0, 4, (2, 0)),
-            number(2, 5, 8, (2, 5)),
-            number(3, 0, 4, (2, 0)),
-            number(3, 5, 8, (3, 5)),
-        ]);
+        let ranges: Vec<(usize, usize, usize)> = numbers.iter().map(|number| (number.slot, number.start, number.last)).collect();
+        assert_eq!(ranges, vec![(0, 0, 3), (0, 4, 4), (0, 5, 8), (1, 0, 1), (1, 2, 4), (1, 5, 8), (2, 0, 4), (2, 5, 8), (3, 0, 4), (3, 5, 8)]);
+        // The copy's output is its input's value, and the class is one value at the start: every
+        // other value is one of its own.
+        let value = |at: usize| numbers[at].value;
+        assert_eq!(value(4), value(0));
+        assert_eq!(value(8), value(6));
+        let mut others: Vec<u32> = [0, 1, 2, 3, 5, 6, 7, 9].iter().map(|&at| value(at)).collect();
+        others.sort_unstable();
+        others.dedup();
+        assert_eq!(others.len(), 8);
     }
 
     /// Traces are planned hottest first, by their hottest block.
