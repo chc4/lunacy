@@ -1,7 +1,6 @@
 //! Register allocation for window ops in the JIT: which window register caches
-//! which stack slot. Placements are planned over a compiled region, trace by
-//! trace, then code is generated doing what they say. See Note [Register window] and Note [Window
-//! allocation].
+//! which stack slot, and the code doing what a plan says. See Note [Register window] and Note
+//! [Window allocation].
 
 use smallvec::SmallVec;
 
@@ -18,23 +17,17 @@ use crate::window::{Access, Window, WINDOW};
 // holds its value. Every edge into a block must deliver its entry window, so the
 // window names only what every edge agrees on: one slot per register, and the
 // slots the block's context knows hold that slot's value. A version's context
-// knows two slots equal only if every jump it accepts does. Allocation has two
-// passes over a compiled region, trace by trace (see Note [Trace register
-// allocation]):
+// knows two slots equal only if every jump it accepts does.
 //
-// * Planning placements, one trace at a time. A `Placement` says which slot's
-//   current value the code wants in each register before a window op, and at a
-//   block's start (its entry window); each op gets its `SKIP`.
-//
-// * Generating code, doing exactly what planning decided.
-//   Before each window op, the window is reconciled with the placement planned
-//   before it ([`WindowAlloc::reconcile`]): the dirty values it overwrites that
-//   survive nowhere else and that the op doesn't rewrite are stored, then its
-//   wanted registers are filled as one parallel move (see Note [Parallel
-//   moves]). The op then runs at its planned `SKIP` ([`WindowAlloc::op`]).
-//   Registers a placement doesn't care about keep their values. Each op's
-//   `SKIP` and placement, and each block's entry window, are kept from
-//   planning, packed ([`Packed`]).
+// A plan gives each window op a `SKIP` and a `Placement`, which says which
+// slot's current value the code wants in each register before the op, and
+// gives each block its entry window. Code generation does exactly what the plan
+// says. Before each window op, the window is reconciled with its placement
+// ([`WindowAlloc::reconcile`]): the dirty values it overwrites that survive
+// nowhere else and that the op doesn't rewrite are stored, then its wanted
+// registers are filled as one parallel move (see Note [Parallel moves]). The op
+// then runs at its `SKIP` ([`WindowAlloc::op`]). Registers a placement doesn't
+// care about keep their values.
 //
 // Any other residual ends a run of window ops and flushes every dirty
 // register, except an inline type guard: it tests the register caching its
@@ -81,13 +74,6 @@ use crate::window::{Access, Window, WINDOW};
 // or boxing it on the way. Nothing outside the JIT knows a value is unboxed: on
 // the stack, and to every residual, values are boxed, so every edge leaving
 // the window (a store, a flush, a snapshot's stores) boxes what it stores.
-//
-// A trace's head, and a block entered from outside a loop it is in, has each
-// value of its entry window in the form its next read in the trace wants: the
-// edge into the block converts it once, rather than the code it enters each
-// time that runs. So a loop's header has the doubles the loop computes unboxed,
-// as its back edge brings them. A block continuing its trace otherwise keeps
-// each value in the form the jump into it has.
 
 /// A window register's index for [`Emit`]: `0..WINDOW`, or `SCRATCH`.
 pub const SCRATCH: usize = WINDOW;
@@ -105,11 +91,6 @@ pub struct Loc {
 /// stencil passes on. The rest are passed through every op untouched.
 pub const ALLOCATED: usize = WINDOW;
 const _: () = assert!(ALLOCATED <= WINDOW);
-
-const MEMORY_COST: u32 = 4;
-const MOVE_COST: u32 = 1;
-/// A move between a register's halves, boxing or unboxing on the way.
-const CONVERT_COST: u32 = 2;
 
 /// Code the JIT emits for window ops, over [`SCRATCH`] and the window registers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -148,17 +129,6 @@ impl std::fmt::Display for Emit {
             Emit::Move { dst, src } => write!(f, "{dst} <- {src}"),
             Emit::Op { skip } => write!(f, "op at w{skip}"),
             Emit::Emitted => write!(f, "emitted op"),
-        }
-    }
-}
-
-impl Emit {
-    fn cost(self) -> u32 {
-        match self {
-            Emit::Load { .. } | Emit::Store { .. } => MEMORY_COST,
-            Emit::Move { dst, src } if dst.unboxed != src.unboxed => CONVERT_COST,
-            Emit::Move { .. } => MOVE_COST,
-            Emit::Op { .. } | Emit::Emitted => 0,
         }
     }
 }
@@ -326,12 +296,6 @@ impl Cache {
         regs().find(|&reg| self.unboxed.contains(reg) == unboxed).or_else(|| regs().next()).map(|reg| self.loc(reg))
     }
 
-    /// Whether a register other than `reg`, of those `keeps` says keep their values, holds `reg`'s
-    /// value: taking `reg` loses nothing.
-    fn copied(&self, reg: usize, keeps: impl Fn(usize) -> bool) -> bool {
-        self.regs[reg].is_some_and(|value| (0..WINDOW).any(|other| other != reg && self.regs[other] == Some(value) && keeps(other)))
-    }
-
     /// The store bringing dirty `slot`'s stack home up to date.
     fn store(&self, slot: usize) -> Emit {
         let reg = self.position(slot).expect("dirty slot in a register");
@@ -412,38 +376,21 @@ impl Cache {
 
 /// An op placed on its operands' registers: what it emits and the cache it leaves.
 struct Plan {
-    cost: u32,
-    /// Cached values its run overwrites.
-    overwritten: usize,
-    skip: usize,
     emits: SmallVec<[Emit; 16]>,
     after: Cache,
 }
 
 /// Allocates the window registers of a run of window residuals. See Note
 /// [Window allocation].
-#[derive(Debug)]
+#[derive(Debug, Default)]
 pub struct WindowAlloc {
-    /// Window registers in use: `ALLOCATED`, or fewer to test register pressure.
-    width: usize,
     cache: Cache,
 }
 
-impl Default for WindowAlloc {
-    fn default() -> Self {
-        Self::with_width(ALLOCATED)
-    }
-}
-
 impl WindowAlloc {
-    fn with_width(width: usize) -> Self {
-        assert!(width <= WINDOW);
-        WindowAlloc { width, cache: Cache::default() }
-    }
-
     /// Start a block entered with its window holding `cache`.
     pub fn entering(cache: Cache) -> Self {
-        WindowAlloc { cache, ..Self::default() }
+        WindowAlloc { cache }
     }
 
     /// What the window holds now.
@@ -480,54 +427,11 @@ impl WindowAlloc {
         self.cache.regs.iter().all(Option::is_none)
     }
 
-    /// The next op of the run: resculpt the window for it at the cheapest of the
-    /// `skips` it can run at, and run it. `None` if there are none.
-    pub fn op(&mut self, op: &Framed, skips: impl IntoIterator<Item = usize>) -> Option<SmallVec<[Emit; 16]>> {
-        let accesses = op.op.accesses();
-        let slots = op.slots();
-        let plan = skips
-            .into_iter()
-            .filter(|&skip| skip + slots.len() <= self.width)
-            .map(|skip| self.plan(slots, accesses, &op.op.doubles(), &op.run(skip), Some(skip)))
-            .min_by_key(|plan| (plan.cost, plan.overwritten, plan.skip))?;
+    /// The next op of the run: bring its inputs into its run at `skip`, and run it.
+    pub fn op(&mut self, op: &Framed, skip: usize) -> SmallVec<[Emit; 16]> {
+        let plan = self.plan(op.slots(), op.op.accesses(), &op.op.doubles(), &op.run(skip), Some(skip));
         self.cache = plan.after;
-        Some(plan.emits)
-    }
-
-    /// Registers for an emitted op's operands from the window as it is, with nothing planned:
-    /// each input where it is, or in a free register, its output in an input's register it
-    /// overwrites, else a free one, else one no input is in. See Note [Emitted ops].
-    pub fn free_regs(&self, op: &Framed) -> SmallVec<[usize; WINDOW]> {
-        let (slots, accesses) = (op.slots(), op.op.accesses());
-        let now = &self.cache;
-        let mut regs: SmallVec<[usize; WINDOW]> = SmallVec::new();
-        let mut taken: SmallVec<[usize; WINDOW]> = SmallVec::new();
-        let free = |taken: &[usize]| {
-            (0..self.width)
-                .filter(|reg| !taken.contains(reg))
-                .min_by_key(|&reg| match now.regs[reg] {
-                    None => 0,
-                    Some(_) if now.copied(reg, |other| !taken.contains(&other)) => 0,
-                    Some(value) if now.named(value).all(|slot| !now.dirty.contains(&slot)) => 1,
-                    Some(_) => 2,
-                })
-                .expect("a register for an emitted op's operand")
-        };
-        for (i, (&slot, access)) in slots.iter().zip(accesses).enumerate() {
-            let reg = match access {
-                Access::Write => match (0..i).find(|&j| accesses[j].reads() && slots[j] == slot) {
-                    Some(j) => regs[j],
-                    None => free(&taken),
-                },
-                _ => match (0..i).find(|&j| accesses[j].reads() && slots[j] == slot) {
-                    Some(j) => regs[j],
-                    None => now.position(slot).filter(|reg| !taken.contains(reg)).unwrap_or_else(|| free(&taken)),
-                },
-            };
-            regs.push(reg);
-            taken.push(reg);
-        }
-        regs
+        plan.emits
     }
 
     /// The next op of the run, an emitted op, its operands in `regs`: bring its inputs there and
@@ -647,12 +551,8 @@ impl WindowAlloc {
         // A displaced value no other register keeps has its dirty names stored, unless the op
         // rewrites them.
         let mut emits = SmallVec::new();
-        let mut overwritten = 0;
         for reg in regs.iter().copied().filter(|&reg| now.regs[reg].is_some()) {
             let value = now.regs[reg].unwrap();
-            if after.regs[reg] != Some(value) {
-                overwritten += 1;
-            }
             if after.regs.contains(&Some(value)) || now.regs.iter().position(|&v| v == Some(value)) != Some(reg) {
                 continue;
             }
@@ -683,8 +583,7 @@ impl WindowAlloc {
         for slot in &after.dirty {
             assert!(named.contains(slot), "dirty slot {slot} dropped without a store");
         }
-        let cost = emits.iter().map(|&emit| emit.cost()).sum();
-        Plan { cost, overwritten, skip: skip.unwrap_or(0), emits, after }
+        Plan { emits, after }
     }
 }
 
@@ -769,54 +668,6 @@ impl<'a> Framed<'a> {
             })
             .collect()
     }
-}
-
-/// A step of a trace's blocks, as planning sees their residuals.
-pub enum Step<'a> {
-    /// A block's start, with the classes of its slots' values. A block after the trace's head
-    /// continues from its `Continue`.
-    Start { equal: Equal },
-    /// The jump into the trace's next block. Steps after it in its block are the cold path, which
-    /// the next block isn't entered from.
-    Continue,
-    /// A window op, and the `SKIP`s it can run at.
-    Op(Framed<'a>, SmallVec<[usize; WINDOW]>),
-    /// An inline guard testing `slot` in its register, if the window has one.
-    Read(usize),
-    /// A residual that flushes the window.
-    Flush,
-    /// Slots whose dirty values are stored, kept in their registers: an op's memory may be their
-    /// stack homes. See Note [Window memory].
-    Store(Slots),
-    /// Slots whose values die, which the window drops without storing them: an inlined callee's
-    /// frame past its arguments, its caller's dead temporaries, which it nils. See Note [Inlined
-    /// calls].
-    Kill(Slots),
-    /// A jump to the block starting at step `start`, earlier in the trace:
-    /// an edge into it, reading its entry window.
-    Back(usize),
-    /// An edge leaving the trace into a block entered with `reads`: the trace's own continuation
-    /// if `hot`, else a side exit (with none, into a block that never ran).
-    Exit { hot: bool, reads: Slots },
-    /// A thunk the trace may leave through, storing the window: the code it lays out may read
-    /// any slot.
-    Leave,
-}
-
-/// A planned trace.
-pub struct TracePlan {
-    /// Per step: at a block's start its entry window, before an op the window
-    /// the op wants.
-    pub windows: Vec<Placement>,
-    pub skips: Vec<usize>,
-    /// Per block start, the registers its entry window has unboxed.
-    pub unboxed: Vec<BitSet>,
-    /// Per block start, the slots its entry window has dirty.
-    pub dirty: Vec<Slots>,
-    /// Per `Exit`, the window the trace leaves along it.
-    pub exits: Vec<Option<Cache>>,
-    /// Whether it is a trivial trace, its blocks entered with the hint as it is.
-    pub trivial: bool,
 }
 
 /// What a destination of a parallel move is filled with: a value registers hold, by its id in
@@ -915,110 +766,12 @@ fn parallel_move(wants: &[(Loc, Wanted)], holding: &[(Loc, u32)], emits: &mut Sm
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::lboxed::LBoxed;
     use crate::window::windowed;
     use std::collections::HashMap;
 
-    // Ops of each shape, their operands in window order as the emit sites
-    // declare them, and one with its output first.
-    windowed!(Bin, [], [], |owner, state, base| (a, b, out d) {
-        *d = LBoxed::from_number(crate::unchecked_unwrap(a.as_number()) + crate::unchecked_unwrap(b.as_number()));
-    });
-    windowed!(BinFirst, [], [], |owner, state, base| (out d, a, b) {
-        *d = LBoxed::from_number(crate::unchecked_unwrap(a.as_number()) + crate::unchecked_unwrap(b.as_number()));
-    });
     windowed!(Get, [], [], |owner, state, base| (a, out d) {
         *d = a;
     });
-    windowed!(Set, [], [], |owner, state, base| (a, b) {
-        core::hint::black_box((a, b));
-    });
-    windowed!(Store, [], [], |owner, state, base| (a, b, c) {
-        core::hint::black_box((a, b, c));
-    });
-    windowed!(Out, [], [], |owner, state, base| (out d) {
-        *d = LBoxed::NIL;
-    });
-    windowed!(Loop, [], [], |owner, state, base| (i, l, s, out v) {
-        *v = i;
-        core::hint::black_box((l, s));
-    });
-    windowed!(copy Move, [], [], |owner, state, base| (a, out d) {
-        *d = a;
-    });
-
-    /// A test op that takes and gives the operands of `1` unboxed.
-    #[derive(Debug)]
-    struct Doubles(Box<dyn Window>, BitSet);
-
-    impl Window for Doubles {
-        fn name(&self) -> &'static str { self.0.name() }
-        fn operands(&self) -> &[usize] { self.0.operands() }
-        fn accesses(&self) -> &'static [Access] { self.0.accesses() }
-        fn copies(&self) -> bool { self.0.copies() }
-        fn captures(&self) -> crate::window::Captures { self.0.captures() }
-        fn arity(&self) -> usize { self.0.arity() }
-        fn stencil(&self, skip: usize) -> usize { self.0.stencil(skip) }
-        fn next(&self) -> usize { self.0.next() }
-        fn doubles(&self) -> BitSet { self.1.clone() }
-        unsafe fn run<'src, 'intern>(&self, owner: &mut crate::Owner, state: &mut crate::vm::RunState<'src, 'intern>, base: *mut LBoxed<'src, 'intern>, w: &mut crate::window::Regs<'src, 'intern>, skip: usize) {
-            unsafe { self.0.run(owner, state, base, w, skip) }
-        }
-        fn on_stack<'src, 'intern>(&self, owner: &mut crate::Owner, state: &mut crate::vm::RunState<'src, 'intern>) { self.0.on_stack(owner, state) }
-    }
-
-    /// A test emitted op, of a window op's operands, accesses and forms. See Note [Emitted ops].
-    #[derive(Debug)]
-    struct TestEmitted(Box<dyn Window>, BitSet);
-
-    impl Emitted for TestEmitted {
-        fn name(&self) -> &'static str { self.0.name() }
-        fn label(&self) -> String { self.0.name().into() }
-        fn operands(&self) -> &[usize] { self.0.operands() }
-        fn accesses(&self) -> &'static [Access] { self.0.accesses() }
-        fn doubles(&self) -> BitSet { self.1.clone() }
-        fn captures(&self) -> SmallVec<[u64; 2]> { SmallVec::new() }
-        fn selects(&self) -> bool { false }
-        fn emit(&self, _: &mut crate::emitted::Assembler, _: &[u8], _: &crate::emitted::Exits) {}
-        fn cold(&self) -> Option<crate::emitted::Cold> { None }
-        fn with_operands(&self, _: &[usize]) -> std::rc::Rc<dyn Emitted> { unreachable!() }
-    }
-
-    /// A test op as a window op, or as an emitted op.
-    enum Built {
-        Window(Box<dyn Window>),
-        Emitted(Box<dyn Emitted>),
-    }
-
-    impl Built {
-        fn framed(&self) -> Framed<'_> {
-            match self {
-                Built::Window(w) => Framed::new(&**w, 0),
-                Built::Emitted(e) => Framed::emitted(&**e, 0),
-            }
-        }
-    }
-
-    /// An op of a test run: its input slots, then its output slot.
-    #[derive(Debug, Clone, Copy)]
-    enum TestOp {
-        /// Arithmetic, `(a, b, out d)`.
-        Bin(usize, usize, usize),
-        /// Arithmetic declared `(out d, a, b)`.
-        BinFirst(usize, usize, usize),
-        /// A table get or move, `(a, out d)`.
-        Get(usize, usize),
-        /// A table set, `(table, value)`.
-        Set(usize, usize),
-        /// An array set, `(table, key, value)`.
-        Store(usize, usize, usize),
-        /// An upvalue get or constant load, `(out d)`.
-        Out(usize),
-        /// A for loop step, `(idx, limit, step, out var)`.
-        Loop(usize, usize, usize, usize),
-        /// A move, `(a, out d)`, which a plan may do as a rename.
-        Move(usize, usize),
-    }
 
     /// Runs allocator output on symbolic values and checks it. Each op must read its inputs' current
     /// values in the forms it takes, each store must write a slot's current value, and at the end
@@ -1095,158 +848,6 @@ mod tests {
         }
     }
 
-    /// The ops of a run, the `i`th taking the operands of `doubles(i)` unboxed, its arithmetic and
-    /// gets emitted ops if `emitted`.
-    fn built(ops: &[TestOp], doubles: impl Fn(usize) -> BitSet, emitted: bool) -> Vec<Built> {
-        windows(ops, &doubles)
-            .into_iter()
-            .zip(ops)
-            .enumerate()
-            .map(|(i, (w, op))| match op {
-                TestOp::Bin(..) | TestOp::BinFirst(..) | TestOp::Get(..) | TestOp::Set(..) if emitted => {
-                    // An emitted op takes each of its operands in one form.
-                    let forms = if (0..w.arity()).any(|operand| doubles(i).contains(operand)) { (0..w.arity()).collect() } else { BitSet::default() };
-                    Built::Emitted(Box::new(TestEmitted(w, forms)))
-                }
-                _ => Built::Window(w),
-            })
-            .collect()
-    }
-
-    /// The ops of a run, the `i`th taking the operands of `doubles(i)` unboxed.
-    fn windows(ops: &[TestOp], doubles: impl Fn(usize) -> BitSet) -> Vec<Box<dyn Window>> {
-        ops.iter()
-            .enumerate()
-            .map(|(i, op)| -> Box<dyn Window> {
-                let w: Box<dyn Window> = match *op {
-                    TestOp::Bin(a, b, d) => Box::new(Bin::new(&[a, b, d])),
-                    TestOp::BinFirst(a, b, d) => Box::new(BinFirst::new(&[d, a, b])),
-                    TestOp::Get(a, d) => Box::new(Get::new(&[a, d])),
-                    TestOp::Set(a, b) => Box::new(Set::new(&[a, b])),
-                    TestOp::Store(a, b, c) => Box::new(Store::new(&[a, b, c])),
-                    TestOp::Out(d) => Box::new(Out::new(&[d])),
-                    TestOp::Loop(i, l, s, v) => Box::new(Loop::new(&[i, l, s, v])),
-                    TestOp::Move(a, d) => Box::new(Move::new(&[a, d])),
-                };
-                let forms: BitSet = doubles(i).iter().filter(|&operand| operand < w.arity()).collect();
-                if forms == BitSet::default() { w } else { Box::new(Doubles(w, forms)) }
-            })
-            .collect()
-    }
-
-    /// Allocate a run streaming and execute it in a window of `width` registers.
-    fn run(width: usize, ops: &[TestOp], doubles: impl Fn(usize) -> BitSet, emitted: bool) {
-        let built = built(ops, doubles, emitted);
-        let mut alloc = WindowAlloc::with_width(width);
-        let mut machine = Machine::default();
-        for b in &built {
-            let framed = b.framed();
-            match b {
-                Built::Window(_) => {
-                    for emit in alloc.op(&framed, 0..WINDOW).unwrap() {
-                        machine.exec(emit, Some(framed.op), &[]);
-                    }
-                }
-                Built::Emitted(_) => {
-                    let regs = alloc.free_regs(&framed);
-                    for emit in alloc.emitted(&framed, &regs) {
-                        machine.exec(emit, Some(framed.op), &regs);
-                    }
-                }
-            }
-        }
-        finish(alloc, machine, ops)
-    }
-
-    /// Flush the window and check the stack holds every slot's latest version.
-    fn finish(mut alloc: WindowAlloc, mut machine: Machine, ops: &[TestOp]) {
-        for emit in alloc.flush() {
-            machine.exec(emit, None, &[]);
-        }
-        assert!(alloc.is_empty());
-        for (&slot, &version) in &machine.current {
-            assert_eq!(Machine::version(&machine.memory, slot), version, "slot {slot} not flushed in {ops:?}");
-        }
-    }
-
-    use TestOp::{Bin as B, Get as G, Loop as L, Out as U, Set as S};
-
-    /// Every sequence of `len` slots over at most `max` distinct slots, up to
-    /// renaming: slots numbered in order of first use.
-    fn slot_patterns(len: usize, max: usize) -> Vec<Vec<usize>> {
-        fn extend(pattern: &mut Vec<usize>, len: usize, max: usize, out: &mut Vec<Vec<usize>>) {
-            if pattern.len() == len {
-                out.push(pattern.clone());
-                return;
-            }
-            let fresh = pattern.iter().max().map_or(0, |m| m + 1);
-            for slot in 0..=fresh.min(max - 1) {
-                pattern.push(slot);
-                extend(pattern, len, max, out);
-                pattern.pop();
-            }
-        }
-        let mut out = Vec::new();
-        extend(&mut Vec::new(), len, max, &mut out);
-        out
-    }
-
-    /// Every run of two or three ops of every shape with at most eight operands
-    /// between them, over up to four slots (up to renaming, which the allocator
-    /// is indifferent to), is allocated correctly in 4 registers (or as many as
-    /// its widest op), so that the runs overwrite dirty values, streaming, with
-    /// every operand boxed, and with ops taking some unboxed.
-    #[test]
-    fn exhaustive_small_runs() {
-        let arity = |op: &TestOp| match op {
-            TestOp::Bin(..) | TestOp::BinFirst(..) | TestOp::Store(..) => 3,
-            TestOp::Get(..) | TestOp::Set(..) | TestOp::Move(..) => 2,
-            TestOp::Out(..) => 1,
-            TestOp::Loop(..) => 4,
-        };
-        let shapes = [B(0, 0, 0), TestOp::BinFirst(0, 0, 0), G(0, 0), S(0, 0), TestOp::Store(0, 0, 0), U(0), L(0, 0, 0, 0)];
-        let mut runs: Vec<Vec<TestOp>> = Vec::new();
-        for x in shapes {
-            for y in shapes {
-                if arity(&x) + arity(&y) <= 8 {
-                    runs.push(vec![x, y]);
-                }
-                for z in shapes {
-                    if arity(&x) + arity(&y) + arity(&z) <= 8 {
-                        runs.push(vec![x, y, z]);
-                    }
-                }
-            }
-        }
-        for run_shapes in runs {
-            for pattern in slot_patterns(run_shapes.iter().map(arity).sum(), 4) {
-                let mut slots = pattern.into_iter();
-                let mut next = || slots.next().unwrap();
-                let ops: Vec<TestOp> = run_shapes
-                    .iter()
-                    .map(|shape| match shape {
-                        TestOp::Bin(..) => B(next(), next(), next()),
-                        TestOp::BinFirst(..) => TestOp::BinFirst(next(), next(), next()),
-                        TestOp::Get(..) => G(next(), next()),
-                        TestOp::Set(..) => S(next(), next()),
-                        TestOp::Store(..) => TestOp::Store(next(), next(), next()),
-                        TestOp::Out(..) => U(next()),
-                        TestOp::Loop(..) => L(next(), next(), next(), next()),
-                        TestOp::Move(..) => TestOp::Move(next(), next()),
-                    })
-                    .collect();
-                let width = ops.iter().map(arity).max().unwrap().max(4);
-                let forms = |operands: &[usize]| -> BitSet { operands.iter().copied().collect() };
-                let patterns: [&dyn Fn(usize) -> BitSet; 3] = [&|_| forms(&[]), &|i| if i % 2 == 0 { forms(&[0, 2]) } else { forms(&[1, 2]) }, &|_| forms(&[0, 1, 2])];
-                for doubles in patterns {
-                    for emitted in [false, true] {
-                        run(width, &ops, doubles, emitted);
-                    }
-                }
-            }
-        }
-    }
-
     /// Every window over three registers and three slots (each register caching
     /// a slot or nothing, each cached slot dirty or not, every value boxed, or
     /// unboxed, or only the second register's) transfers to every other:
@@ -1304,7 +905,7 @@ mod tests {
     fn renamed_slots_share_a_register() {
         let mut alloc = WindowAlloc::default();
         let get = Get::new(&[0, 1]);
-        alloc.op(&Framed::new(&get, 0), [0]).unwrap();
+        alloc.op(&Framed::new(&get, 0), 0);
         let reg = alloc.register_of(1).unwrap();
         assert!(alloc.rename(1, 2, false).is_empty(), "a rename is no code");
         assert_eq!(alloc.register_of(2), Some(reg));

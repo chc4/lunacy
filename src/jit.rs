@@ -3919,24 +3919,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; call extern (JitHelper::gc_safepoint as *const () as usize)
                     );
                 },
-                // Its code on the registers planned for its operands, or streaming, those the
-                // window has. See Note [Emitted ops].
+                // Its code on the registers planned for its operands. See Note [Emitted ops].
                 Residual::Emit(e) => {
                     let framed = Framed::emitted(&**e, offset.get());
-                    let (regs, emits) = match plans.get(&id).and_then(|plan| plan.placed[off]) {
-                        Some((out, want)) => {
-                            let want = want.unpack();
-                            let regs = framed.placed(&want, out as usize);
-                            let mut emits = alloc.reconcile(&want, &framed, &regs);
-                            emits.extend(alloc.emitted(&framed, &regs));
-                            (regs, emits)
-                        }
-                        None => {
-                            let regs = alloc.free_regs(&framed);
-                            let emits = alloc.emitted(&framed, &regs);
-                            (regs, emits)
-                        }
-                    };
+                    let (out, want) = plans[&id].placed[off].expect("a placed emitted op");
+                    let want = want.unpack();
+                    let regs = framed.placed(&want, out as usize);
+                    let mut emits = alloc.reconcile(&want, &framed, &regs);
+                    emits.extend(alloc.emitted(&framed, &regs));
                     let counted = window_count!(self.jctx, ops, emits);
                     window_dump!(self.jctx, "      {}{counted}", emits_line(&emits));
                     let machine: SmallVec<[u8; WINDOW]> = regs.iter().enumerate()
@@ -4003,24 +3993,16 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             emit_window_move(ops, emit, offset.get());
                         }
                     }
-                    let emits = match plans.get(&id) {
+                    let emits = plans[&id].placed[off].map(|(skip, want)| {
+                        let framed = Framed::new(&**w, offset.get());
                         // A `Move` planned as a rename. See `WindowAlloc::rename`.
-                        Some(plan) if plan.placed[off].is_some_and(|(skip, _)| skip as usize >= RENAME) => {
-                            let framed = Framed::new(&**w, offset.get());
-                            let store = plan.placed[off].is_some_and(|(skip, _)| skip as usize == RENAME_STORE);
-                            Some(alloc.rename(framed.slots()[0], framed.slots()[1], store))
+                        if skip as usize >= RENAME {
+                            return alloc.rename(framed.slots()[0], framed.slots()[1], skip as usize == RENAME_STORE);
                         }
-                        Some(plan) => plan.placed[off].map(|(skip, want)| {
-                            let framed = Framed::new(&**w, offset.get());
-                            let mut emits = alloc.reconcile(&want.unpack(), &framed, &framed.run(skip as usize));
-                            emits.extend(alloc.op(&Framed::new(&**w, offset.get()), [skip as usize]).expect("a placed op runs at its SKIP"));
-                            emits
-                        }),
-                        // Streaming: the op picks its `SKIP` from the window it finds.
-                        None => {
-                            alloc.op(&Framed::new(&**w, offset.get()), usable_skips(stencils, &**w))
-                        }
-                    };
+                        let mut emits = alloc.reconcile(&want.unpack(), &framed, &framed.run(skip as usize));
+                        emits.extend(alloc.op(&framed, skip as usize));
+                        emits
+                    });
                     // How its exits are laid out: a guard falls through to its failure
                     // edge, exit 1 jumping to its pass edge; before a `Select` it falls
                     // through to exit 1's way, as the test of `select` would, when its
