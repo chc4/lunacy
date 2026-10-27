@@ -1,7 +1,7 @@
 //! Traces over a compiled region, for the window allocator. See Note [Trace register allocation].
 
 use std::cell::Cell;
-use std::collections::{BinaryHeap, HashMap};
+use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
 
 use ascent::aggregators::{max, min};
@@ -246,14 +246,16 @@ impl Policy {
 // Note [Value numbering]
 // ~~~~~~~~~~~~~~~~~~~~~~
 // The window holds values, which stack slots name: several slots may name one
-// value, which one register holds. Each value a trace's slots name has a number
-// of its own, from where it starts: at the trace's start for one it is entered
-// with, and after a write of its slot for one the write makes. Its slot names it
-// until the slot is written, may change unseen (a cell an op sets, Note [Window
-// memory]) or is flushed. After a flush every slot names a new value, whatever
-// the stack holds. A block after another in its trace is entered with the values
-// the other's slots name as it goes on into it, so a value keeps its number
-// along the trace, and a slot a block doesn't touch carries its value through.
+// value, which one register holds. A trace's blocks, each up to its jump into
+// the next, are one run of events, along which each slot the trace touches
+// names a value from the trace's start to its end. A renaming of the slot ends
+// the value it names there and starts a new one: a write of the slot, an op
+// setting a cell it may be the home of (Note [Window memory]), or a flush, after
+// which every slot names a new value, whatever the stack holds. Each value has a
+// number of its own, which it keeps through every block it lasts into. A block's
+// cold path, its events after its jump into the next block of its trace, goes on
+// from the values its slots name at the jump, and a renaming there starts a
+// value that lasts to the block's end.
 //
 // A copy's output names its input's value, and at a block's start the slots its
 // context knows hold one value name one. The values a copy or a class joins are
@@ -295,6 +297,15 @@ pub struct HotPath {
     pub ends: Vec<Option<usize>>,
     pub future: Vec<FutureUse>,
     pub numbers: Vec<Vec<Number>>,
+}
+
+/// A run of events along which slots name values, one after another. See Note [Value numbering].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum Line {
+    /// A trace's blocks, each up to its jump into the next.
+    Trace(usize),
+    /// A block's cold path, its events after its jump into the next block of its trace.
+    Cold(BlockId),
 }
 
 /// A value a block's slot names over a run of its events. See Note [Value numbering].
@@ -491,44 +502,64 @@ ascent::ascent! {
     touched(*b, *slot) <-- write(b, _, slot);
     touched(*b, slot) <-- clobber(b, _, slots), for slot in slots.iter();
     touched(*b, slot) <-- exit(b, _, slots), for slot in slots.iter();
-    // The events after which a slot names a new value.
+    // The slots a trace touches.
+    relation traced(usize, usize);
+    traced(*t, *slot) <-- trace(t, _, b), touched(b, slot);
+    // The events after which a slot names a new value: after a flush every slot its trace touches.
     relation renamed(BlockId, usize, usize);
     renamed(*b, *slot, *i) <-- write(b, i, slot);
     renamed(*b, slot, *i) <-- clobber(b, i, slots), for slot in slots.iter();
-    renamed(*b, *slot, *i) <-- flush(b, i), touched(b, slot);
-    // The slots a block or one after it in its trace touches, which name values all through it.
-    relation present(BlockId, usize);
-    present(*b, *slot) <-- touched(b, slot);
-    present(*b, *slot) <-- step(b, n), present(n, slot);
-    relation head(BlockId);
-    head(*b) <-- trace(_, 0, b);
-    // The runs of a block's events over which a slot names one value: from the block's start, or
-    // after the slot is renamed, to its next renaming, else past the block's last event.
-    relation starts(BlockId, usize, usize);
-    starts(*b, *slot, 0) <-- present(b, slot);
-    starts(*b, *slot, *i + 1) <-- renamed(b, slot, i);
-    relation renamed_after(BlockId, usize, usize, usize);
-    renamed_after(*b, *slot, *start, *i) <-- starts(b, slot, start), renamed(b, slot, i), if i >= start;
-    relation segment(BlockId, usize, usize, usize);
-    segment(*b, *slot, *start, last) <-- starts(b, slot, start), agg last = min(i) in renamed_after(b, slot, start, i);
-    segment(*b, *slot, *start, *count) <-- starts(b, slot, start), !renamed_after(b, slot, start, _), events(b, count);
-    // Each run's value, by its number: a new one at a trace's head's start or after its slot is
-    // renamed, in rules that read only relations the numbering doesn't make, so that each value is
-    // numbered once. A block after another in its trace is entered with the values the other's
-    // slots name as it goes on into it.
-    relation begins(BlockId, usize, u32, usize);
-    begins(*b, *slot, fresh(), 0) <-- head(b), present(b, slot);
-    begins(*b, *slot, fresh(), *i + 1) <-- renamed(b, slot, i);
-    relation numbered(BlockId, usize, usize, u32);
-    numbered(*b, *slot, *start, *value) <-- begins(b, slot, value, start);
-    numbered(*n, *slot, 0, *value) <-- step(b, n), end(b, e), present(n, slot), segment(b, slot, start, last), if start <= e && e <= last, numbered(b, slot, start, value);
+    renamed(*b, *slot, *i) <-- flush(b, i), trace(t, _, b), traced(t, slot);
+    // The events before which a block's are on its trace: up to its jump into the next block of its
+    // trace, or all of the trace's last block's.
+    relation limit(BlockId, usize);
+    limit(*b, *e + 1) <-- step(b, _), end(b, e);
+    limit(*b, *count) <-- trace(_, _, b), !step(b, _), events(b, count);
+    // Each block's events on a line, from `lo` up to `hi`, at its place `k` on the line: on its
+    // trace up to its limit, on its own cold path after it.
+    relation span(Line, BlockId, usize, usize, usize);
+    span(Line::Trace(*t), *b, *k, 0, *l) <-- trace(t, k, b), limit(b, l);
+    span(Line::Cold(*b), *b, *k, *l, *count) <-- trace(_, k, b), step(b, _), limit(b, l), events(b, count);
+    // A line's first and last positions.
+    relation bounds(Line, (usize, usize), (usize, usize));
+    bounds(Line::Trace(*t), (0, 0), (*k, *l)) <-- trace(t, k, b), !step(b, _), limit(b, l);
+    bounds(Line::Cold(*b), (*k, *l), (*k, *count)) <-- trace(_, k, b), step(b, _), limit(b, l), events(b, count);
+    // The slots naming values along a line: those its trace touches.
+    relation lined(Line, usize);
+    lined(*line, *slot) <-- span(line, b, _, _, _), trace(t, _, b), traced(t, slot);
+    // A renaming on a line, at its position there.
+    relation cut(Line, usize, (usize, usize));
+    cut(*line, *slot, (*k, *i)) <-- span(line, b, k, lo, hi), renamed(b, slot, i), if lo <= i && i < hi;
+    // Where each value a slot names along a line starts, at the line's start or after a cut, and
+    // its last position: the slot's next cut, else the line's end.
+    relation start(Line, usize, (usize, usize));
+    start(*line, *slot, *first) <-- bounds(line, first, _), lined(line, slot);
+    start(*line, *slot, (at.0, at.1 + 1)) <-- cut(line, slot, at);
+    lattice range(Line, usize, (usize, usize), Dual<(usize, usize)>);
+    range(*line, *slot, *from, Dual(*last)) <-- start(line, slot, from), bounds(line, _, last);
+    range(*line, *slot, *from, Dual(*at)) <-- start(line, slot, from), cut(line, slot, at), if at >= from;
+    // Each value, by its number: a new one at a trace's start or after a cut, in rules that read
+    // only relations the numbering doesn't make, so that each value is numbered once. A cold path
+    // starts with the values its trace's slots name at its block's jump into the next.
+    relation begins(Line, usize, (usize, usize), u32);
+    begins(Line::Trace(*t), *slot, (0, 0), fresh()) <-- traced(t, slot);
+    begins(*line, *slot, (at.0, at.1 + 1), fresh()) <-- cut(line, slot, at);
+    relation valued(Line, usize, (usize, usize), u32);
+    valued(*line, *slot, *from, *value) <-- begins(line, slot, from, value);
+    valued(Line::Cold(*b), *slot, (*k, *l), *value) <-- trace(t, k, b), step(b, _), limit(b, l), let line = Line::Trace(*t), let jump = (*k, *l - 1),
+        range(line, slot, from, ?Dual(to)), if *from <= jump && jump <= *to, valued(line, slot, from, value);
+    // Each run of a block's events over which a slot names one value, with its first and last
+    // events and its value: a range's part in each block of its line it reaches.
+    relation segment(BlockId, usize, usize, usize, u32);
+    segment(*b, *slot, first, last, *value) <-- valued(line, slot, from, value), range(line, slot, from, ?Dual(to)), span(line, b, k, lo, hi),
+        if from.0 <= *k && *k <= to.0, let first = if from.0 == *k { from.1 } else { *lo }, let last = if to.0 == *k { to.1 } else { *hi - 1 };
     // The values a copy joins, and those the slots of a class name at a block's start, are one,
     // known by the lowest of their numbers.
     lattice value(u32, Dual<u32>);
-    value(*value, Dual(*value)) <-- begins(_, _, value, _);
-    value(*ours, *first) <-- class(b, slot, class), numbered(b, slot, 0, ours), class(b, other, class), numbered(b, other, 0, theirs), value(theirs, first);
+    value(*value, Dual(*value)) <-- begins(_, _, _, value);
+    value(*ours, *first) <-- class(b, slot, class), segment(b, slot, 0, _, ours), class(b, other, class), segment(b, other, 0, _, theirs), value(theirs, first);
     relation joined(u32, u32);
-    joined(*output, *input) <-- copy(b, i, from, to), let after = *i + 1, numbered(b, to, after, output), segment(b, from, start, last), if start <= i && i <= last, numbered(b, from, start, input);
+    joined(*output, *input) <-- copy(b, i, from, to), let after = *i + 1, segment(b, to, after, _, output), segment(b, from, start, last, input), if start <= i && i <= last;
     value(*output, *first) <-- joined(output, input), value(input, first);
     value(*input, *first) <-- joined(output, input), value(output, first);
 }
@@ -688,13 +719,11 @@ impl Region {
         for &(value, Dual(first)) in &program.value {
             first_of.insert(value, first);
         }
-        let mut value_of: HashMap<(BlockId, usize, usize), u32, FxBuildHasher> = HashMap::default();
-        for &(b, slot, start, value) in &program.numbered {
-            assert!(value_of.insert((b, slot, start), value).is_none(), "a run of {slot}'s events with two values");
-        }
+        let mut runs: HashSet<(BlockId, usize, usize), FxBuildHasher> = HashSet::default();
         let mut numbers = vec![Vec::new(); n];
-        for &(b, slot, start, last) in &program.segment {
-            numbers[index[&b]].push(Number { slot, start, last, value: first_of[&value_of[&(b, slot, start)]] });
+        for &(b, slot, start, last, value) in &program.segment {
+            assert!(runs.insert((b, slot, start)), "a run of {slot}'s events with two values");
+            numbers[index[&b]].push(Number { slot, start, last, value: first_of[&value] });
         }
         for block in &mut numbers {
             block.sort_unstable_by_key(|number| (number.slot, number.start));
@@ -1035,6 +1064,17 @@ mod tests {
         let entry: Vec<u32> = numbers[1].iter().filter(|number| number.slot == 0 && number.start == 0).map(|number| number.value).collect();
         let written = numbers[0].iter().find(|number| number.slot == 0 && number.start == 2).expect("the written value").value;
         assert_eq!(entry, vec![written]);
+        // A block touching no slot names the values the trace's slots name as it is entered, and a
+        // write after a block's jump into the next renames its slot on its cold path alone.
+        let r = region(&[&[R(0), E(1), W(1)], &[]], &[]);
+        assert_eq!(r.traces(Policy::Unidirectional), vec![vec![0, 1]]);
+        let numbers = r.hot_path(&r.traces(Policy::Unidirectional)).numbers;
+        let value = |b: usize, slot: usize, start: usize| {
+            numbers[b].iter().find(|number| number.slot == slot && number.start == start).expect("a value").value
+        };
+        assert_eq!(value(1, 0, 0), value(0, 0, 0));
+        assert_eq!(value(1, 1, 0), value(0, 1, 0), "the trace's value, not the cold path's");
+        assert_ne!(value(0, 1, 3), value(0, 1, 0));
     }
 
     /// Traces are planned hottest first, by their hottest block.
