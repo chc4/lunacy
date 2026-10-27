@@ -2584,7 +2584,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 .zip(&skips)
                 .zip(&offsets)
                 .map(|((block, skips), &offset)| {
+                    let classes = self.slot_classes(*block, offset);
                     let mut events = Vec::new();
+                    let mut copies = Vec::new();
+                    let mut clobbers = Vec::new();
                     let mut offset = offset;
                     let residuals = &self.blocks[block.0].instructions;
                     let mut dies = None;
@@ -2603,7 +2606,18 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                 }
                                 let operands = w.operands().iter().zip(w.accesses());
                                 events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot.wrapping_add(at))));
-                                events.extend(operands.filter(|(_, a)| a.writes()).map(|(&slot, _)| Event::Write(slot + at)));
+                                for (&slot, _) in operands.filter(|(_, a)| a.writes()) {
+                                    if w.copies() {
+                                        copies.push((events.len(), w.operands()[0].wrapping_add(at), slot + at));
+                                    }
+                                    events.push(Event::Write(slot + at));
+                                }
+                                if let Some(cells) = w.cells().filter(|cells| cells.access == Access::Write) {
+                                    let homes = cell_homes(&cells, at);
+                                    if homes != Slots::default() {
+                                        clobbers.push((events.len() - 1, homes));
+                                    }
+                                }
                             }
                             Residual::Emit(e) => {
                                 let operands = e.operands().iter().zip(e.accesses());
@@ -2653,6 +2667,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         // A block whose countdown hasn't moved never ran. Every
                         // block starts hot with `immediate_jit`, so none counts.
                         ran: cfg!(feature = "immediate_jit") || self.blocks[block.0].jit_info.hotness.get() < INITIAL_HOTNESS,
+                        copies,
+                        clobbers,
+                        classes,
                     }
                 })
                 .collect(),
@@ -2665,7 +2682,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         #[cfg(feature = "tracing")]
         {
             let headers: Vec<usize> = region.loop_headers().collect();
-            let crate::trace::HotPath { next, future } = region.hot_path(&traces);
+            let crate::trace::HotPath { next, future, numbers } = region.hot_path(&traces);
             let listed = |slots: &Slots| slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(" ");
             // Each hint by the order it is first seen in.
             let mut hint_ids: HashMap<*const crate::trace::Hint, usize, FxBuildHasher> = HashMap::default();
@@ -2700,6 +2717,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     ("next", next[b].map_or_else(String::new, |n| ids[n].0.to_string()).as_str().into()),
                     ("events", events.as_str().into()),
                     ("residuals", residuals.as_str().into()),
+                    ("numbers", numbers[b].iter().map(|number| {
+                        format!("{}@{}..{}=v({}@{})", number.slot, number.start, number.last, number.value.0, number.value.1)
+                    }).collect::<Vec<_>>().join(" ").as_str().into()),
                 ]);
             }
             let mut visit = vec![0; traces.len()];
@@ -2719,6 +2739,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ]);
             }
         }
+    }
+
+    /// The class of each window slot's value in block `id`'s context, whose frame is at `offset`:
+    /// none for a block that isn't a version. See Note [Value numbering].
+    fn slot_classes(&self, id: BlockId, offset: usize) -> Vec<Option<u32>> {
+        let Some(ctx) = &self.blocks[id.0].context else { return Vec::new() };
+        (0..offset + ctx.types.len()).map(|slot| slot.checked_sub(offset).and_then(|slot| ctx.values.slot_class(slot as u16))).collect()
     }
 
     /// JIT compile one block, returning the JIT code offset and optionally the next block to

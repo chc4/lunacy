@@ -65,7 +65,7 @@ The specializer's are also views, one column per argument:
   inline_copies(site, line, pc, callee, entered, made)
       each copy of an inlined call, at `site` (its call's block and offset):
       whether its frame was entered (the base moved) and made.
-  jit_region_block(region, block, pc, weight, edges, header, future, reads, hints, next, events, residuals)
+  jit_region_block(region, block, pc, weight, edges, header, future, reads, hints, next, events, residuals, numbers)
       each block of each region the JIT traces, `region` the block it is
       entered at: how often it ran recently (its edges in), its edges into the
       region as `target:weight`, whether it heads a loop of the region, its
@@ -75,7 +75,9 @@ The specializer's are also views, one column per argument:
       sharing a hint, and `w` after it if the value comes in written, the
       block its hot path goes on into (empty if it leaves the region), the
       reads, writes, flushes, thunks, edges and exits the region sees in it,
-      and its residuals, one `offset: residual` a line.
+      its residuals, one `offset: residual` a line, and the values its slots
+      name, each as `slot@start..last=v(slot@start)` over the events from
+      `start` to `last`, the value by the first id of those it is one with.
   jit_trace(region, trace, blocks, future, reads, visit)
       each trace of each region, in the order they are built: its blocks, its
       future use and reads at its first, and where it comes in the order
@@ -159,7 +161,7 @@ VIEWS = {
     'spec_version': ['line', 'pc', 'outcome', 'block', 'versions', 'context', 'joined', 'witnessed_dropped', 'origins'],
     'spec_block': ['block', 'line', 'pc', 'context', 'inline'],
     'block_summary': ['block', 'line', 'pc', 'residuals', 'code', 'context', 'hotness', 'jit_entry', 'compiled', 'returns', 'returned_from', 'unreachable'],
-    'jit_region_block': ['region', 'block', 'pc', 'weight', 'edges', 'header', 'future', 'reads', 'hints', 'next', 'events', 'residuals'],
+    'jit_region_block': ['region', 'block', 'pc', 'weight', 'edges', 'header', 'future', 'reads', 'hints', 'next', 'events', 'residuals', 'numbers'],
     'jit_trace': ['region', 'trace', 'blocks', 'future', 'reads', 'visit'],
     'jit_flush': ['region', 'block', 'offset', 'residual'],
     'contractible': ['line', 'pc', 'duplicates', 'origins', 'context', 'theirs'],

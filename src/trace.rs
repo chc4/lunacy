@@ -51,13 +51,21 @@ pub enum Event {
 
 /// A block of a region. Its weight is how often it ran recently, and each of its edges into the
 /// region has a weight of its own (Note [Most frequent edge]).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct Block {
     pub events: Vec<Event>,
     pub weight: u64,
     pub weights: SmallVec<[(usize, u64); 2]>,
     pub id: usize,
     pub ran: bool,
+    /// Each copy, as the index of the event writing its output, its input's slot and its output's.
+    /// See Note [Value numbering].
+    pub copies: Vec<(usize, usize, usize)>,
+    /// The slots whose values may change unseen after the event at each index: the homes of the
+    /// cells an op sets. See Note [Window memory].
+    pub clobbers: Vec<(usize, Slots)>,
+    /// The class of each slot's value at the block's start, if its context knows one.
+    pub classes: Vec<Option<u32>>,
 }
 
 pub use crate::window::Slots;
@@ -232,6 +240,21 @@ impl Policy {
 // before reading it, which the header keeps though its trace doesn't read it
 // there.
 
+// Note [Value numbering]
+// ~~~~~~~~~~~~~~~~~~~~~~
+// The window holds values, which stack slots name: several slots may name one
+// value, which one register holds. A block numbers the values its slots name
+// from its start. A value is known by its slot and the event it starts at: the
+// block's start for one it is entered with, and the event after a write of the
+// slot for one the write makes. Its slot names it until the slot is written,
+// may change unseen (a cell an op sets, Note [Window memory]) or is flushed,
+// and after a flush every slot names a new value, whatever the stack holds.
+//
+// A copy's output names its input's value, and at a block's start the slots its
+// context knows hold one value name one. The values a copy or a class joins are
+// one value, known by the first of their ids. The JIT's window names values the
+// same way, from the same classes and copies.
+
 /// What a value the hot path carries is known by, shared by its future uses. See Note [Future
 /// use].
 #[derive(Default)]
@@ -258,11 +281,25 @@ impl FutureUse {
     }
 }
 
-/// The hot path through a region's traces: the block each block goes on into, and each block's
-/// future use from its start. See Note [Future use].
+/// The hot path through a region's traces: the block each block goes on into, each block's
+/// future use from its start, and the values its slots name. See Notes [Future use] and [Value
+/// numbering].
 pub struct HotPath {
     pub next: Vec<Option<usize>>,
     pub future: Vec<FutureUse>,
+    pub numbers: Vec<Vec<Number>>,
+}
+
+/// A value a block's slot names over a run of its events. See Note [Value numbering].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Number {
+    pub slot: usize,
+    /// The event it starts at.
+    pub start: usize,
+    /// Its last event, or the block's event count for one named to the block's end.
+    pub last: usize,
+    /// The value, by the slot and start of the first of those it is one value with.
+    pub value: (usize, usize),
 }
 
 /// Sets of slots ordered by inclusion, joined by union.
@@ -397,6 +434,41 @@ ascent::ascent! {
     cell(*b, *slot, Dual(OrdLattice(*b))) <-- member(b, slot);
     cell(*b, *slot, *first) <-- carried(b, n, slot), cell(n, slot, first);
     cell(*n, *slot, *first) <-- carried(b, n, slot), cell(b, slot, first);
+
+    // The values each block's slots name. See Note [Value numbering].
+    relation copy(BlockId, usize, usize, usize);
+    relation clobber(BlockId, usize, Slots);
+    relation class(BlockId, usize, u32);
+    relation touched(BlockId, usize);
+    touched(*b, *slot) <-- read(b, _, slot);
+    touched(*b, *slot) <-- write(b, _, slot);
+    touched(*b, slot) <-- clobber(b, _, slots), for slot in slots.iter();
+    touched(*b, slot) <-- exit(b, _, slots), for slot in slots.iter();
+    // The events after which a slot names a new value.
+    relation renamed(BlockId, usize, usize);
+    renamed(*b, *slot, *i) <-- write(b, i, slot);
+    renamed(*b, slot, *i) <-- clobber(b, i, slots), for slot in slots.iter();
+    renamed(*b, *slot, *i) <-- flush(b, i), touched(b, slot);
+    relation begins(BlockId, usize, usize);
+    begins(*b, *slot, 0) <-- touched(b, slot);
+    begins(*b, *slot, *i + 1) <-- renamed(b, slot, i);
+    // Each value's last event: the first after its start at which its slot is renamed, or past
+    // the block's last.
+    lattice number(BlockId, usize, usize, Dual<usize>);
+    number(*b, *slot, *start, Dual(*count)) <-- begins(b, slot, start), events(b, count);
+    number(*b, *slot, *start, Dual(*i)) <-- begins(b, slot, start), renamed(b, slot, i), if i >= start;
+    // The values a copy or a class joins are one, by the first of their slots and starts.
+    lattice value(BlockId, usize, usize, Dual<OrdLattice<(usize, usize)>>);
+    value(*b, *slot, *start, Dual(OrdLattice((*slot, *start)))) <-- begins(b, slot, start);
+    relation class_touched(BlockId, usize, u32);
+    class_touched(*b, *slot, *class) <-- class(b, slot, class), touched(b, slot);
+    relation class_first(BlockId, u32, usize);
+    class_first(*b, *class, first) <-- class_touched(b, _, class), agg first = min(slot) in class_touched(b, slot, class);
+    value(*b, *slot, 0, Dual(OrdLattice((*first, 0)))) <-- class_touched(b, slot, class), class_first(b, class, first);
+    relation joined(BlockId, usize, usize, usize, usize);
+    joined(*b, *to, *i + 1, *from, *start) <-- copy(b, i, from, to), number(b, from, start, ?Dual(last)), if start <= i && i <= last;
+    value(*b, *to, *at, *first) <-- joined(b, to, at, from, start), value(b, from, start, first);
+    value(*b, *from, *start, *first) <-- joined(b, to, at, from, start), value(b, to, at, first);
 }
 
 
@@ -502,6 +574,11 @@ impl Region {
                 }
             }
         }
+        for (b, block) in self.blocks.iter().enumerate() {
+            program.copy.extend(block.copies.iter().map(|&(at, from, to)| (id(b), at, from, to)));
+            program.clobber.extend(block.clobbers.iter().map(|&(at, slots)| (id(b), at, slots)));
+            program.class.extend(block.classes.iter().enumerate().filter_map(|(slot, class)| Some((id(b), slot, (*class)?))));
+        }
         for (t, trace) in traces.iter().enumerate() {
             program.trace.extend(trace.iter().enumerate().map(|(at, &b)| (t, at, id(b))));
         }
@@ -539,7 +616,18 @@ impl Region {
                 FutureUse { uses: uses[b], reads: reads[b], hints }
             })
             .collect();
-        HotPath { next, future }
+        let mut value_of: HashMap<(BlockId, usize, usize), (usize, usize), FxBuildHasher> = HashMap::default();
+        for &(b, slot, start, Dual(OrdLattice(value))) in &program.value {
+            value_of.insert((b, slot, start), value);
+        }
+        let mut numbers = vec![Vec::new(); n];
+        for &(b, slot, start, Dual(last)) in &program.number {
+            numbers[index[&b]].push(Number { slot, start, last, value: value_of[&(b, slot, start)] });
+        }
+        for block in &mut numbers {
+            block.sort_unstable_by_key(|number| (number.slot, number.start));
+        }
+        HotPath { next, future, numbers }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest
@@ -581,7 +669,7 @@ mod tests {
                         Event::Edge(target) => Some((target, weight(b) + weight(target))),
                         _ => None,
                     }).collect();
-                    Block { events: events.to_vec(), weight: weight(b), weights, id: b, ran: true }
+                    Block { events: events.to_vec(), weight: weight(b), weights, id: b, ran: true, ..Block::default() }
                 })
                 .collect(),
         )
@@ -831,6 +919,32 @@ mod tests {
         assert!(!hint(&future, 1, 2).written.get());
     }
 
+    /// A slot names a value from the block's start or a write until its next write or a flush; a
+    /// copy's output names its input's value, and slots of one class at the block's start name one.
+    #[test]
+    fn slots_name_values() {
+        // 0 reads 0, copies it to 1, reads 1, writes 0, flushes, then reads 1, 2 and 3.
+        let events = vec![R(0), W(1), R(1), W(0), F, R(1), R(2), R(3)];
+        let block = Block { events, ran: true, copies: vec![(1, 0, 1)], classes: vec![None, None, Some(9), Some(9)], ..Block::default() };
+        let r = Region::new(vec![block]);
+        let numbers = &r.hot_path(&r.traces(Policy::Unidirectional)).numbers[0];
+        let number = |slot: usize, start: usize, last: usize, value: (usize, usize)| Number { slot, start, last, value };
+        assert_eq!(numbers, &vec![
+            number(0, 0, 3, (0, 0)),
+            number(0, 4, 4, (0, 4)),
+            number(0, 5, 8, (0, 5)),
+            number(1, 0, 1, (1, 0)),
+            // The copy's output is its input's value.
+            number(1, 2, 4, (0, 0)),
+            number(1, 5, 8, (1, 5)),
+            // One class at the start, two values after the flush.
+            number(2, 0, 4, (2, 0)),
+            number(2, 5, 8, (2, 5)),
+            number(3, 0, 4, (2, 0)),
+            number(3, 5, 8, (3, 5)),
+        ]);
+    }
+
     /// Traces are planned hottest first, by their hottest block.
     #[test]
     fn the_hottest_trace_is_visited_first() {
@@ -870,7 +984,7 @@ mod tests {
     #[test]
     fn a_cold_edge_back_heads_no_loop() {
         // 0 -> 1 -> 2, and 2 back to 1, which reads slot 3, only cold.
-        let block = |id: usize, events: &[Event], weights: &[(usize, u64)]| Block { events: events.to_vec(), weight: 1, weights: weights.iter().copied().collect(), id, ran: true };
+        let block = |id: usize, events: &[Event], weights: &[(usize, u64)]| Block { events: events.to_vec(), weight: 1, weights: weights.iter().copied().collect(), id, ran: true, ..Block::default() };
         let r = Region::new(vec![block(0, &[E(1)], &[(1, 10)]), block(1, &[R(3), E(2)], &[(2, 10)]), block(2, &[E(1)], &[(1, 0)])]);
         assert_eq!(r.loop_headers().count(), 0);
     }
@@ -920,7 +1034,7 @@ mod tests {
                     for _ in 0..rng.below(3) {
                         events.push(Event::Edge(rng.below(n)));
                     }
-                    Block { events, weight: rng.below(3) as u64 * 20, weights: SmallVec::new(), id: b, ran: rng.below(4) != 0 }
+                    Block { events, weight: rng.below(3) as u64 * 20, weights: SmallVec::new(), id: b, ran: rng.below(4) != 0, ..Block::default() }
                 })
                 .collect();
             // The spanning tree: every block's parent jumps to it somewhere.
@@ -972,7 +1086,7 @@ mod tests {
                         weights.push((target, rng.below(100) as u64));
                     }
                 }
-                Block { events, weight: rng.below(100) as u64, weights, id: b, ran: true }
+                Block { events, weight: rng.below(100) as u64, weights, id: b, ran: true, ..Block::default() }
             })
             .collect()
     }
