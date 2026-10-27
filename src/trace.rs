@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::{BinaryHeap, HashMap};
 use std::rc::Rc;
 
-use ascent::aggregators::max;
+use ascent::aggregators::{max, min};
 use ascent::lattice::ord_lattice::OrdLattice;
 use ascent::lattice::Dual;
 use ascent::Lattice;
@@ -300,9 +300,8 @@ ascent::ascent! {
     // Each trace's blocks, by their position in it.
     relation trace(usize, usize, BlockId);
     relation events(BlockId, usize);
-    relation uses(BlockId, usize, Slots);
-    relation reads(BlockId, usize, Slots);
-    relation writes(BlockId, usize, Slots);
+    relation read(BlockId, usize, usize);
+    relation write(BlockId, usize, usize);
     relation flush(BlockId, usize);
     relation jump(BlockId, usize, BlockId);
     relation exit(BlockId, usize, Slots);
@@ -332,38 +331,68 @@ ascent::ascent! {
     hot(*b, i) <-- end(b, e), for i in 0..*e;
     hot(*b, i) <-- leaves(b), events(b, count), for i in 0..*count;
 
-    // The slots the hot path reads or overwrites from an event on, until a flush.
-    lattice used(BlockId, usize, Slots);
-    used(*b, *i, *slots) <-- hot(b, i), uses(b, i, slots);
-    used(*b, *i, *slots) <-- hot(b, i), !flush(b, i), let after = *i + 1, used(b, after, slots);
-    used(*b, *e, *slots) <-- end(b, e), next(b, n), used(n, 0, slots);
-    used(*b, *i, *slots) <-- leaves(b), exit(b, i, slots);
+    // The flushes on a block's hot path, and its hot events before the first and after the last.
+    relation hot_flush(BlockId, usize);
+    hot_flush(*b, *i) <-- hot(b, i), flush(b, i);
+    relation flushed_on_hot_path(BlockId);
+    flushed_on_hot_path(*b) <-- hot_flush(b, _);
+    relation first_flush(BlockId, usize);
+    first_flush(*b, first) <-- flushed_on_hot_path(b), agg first = min(i) in hot_flush(b, i);
+    relation last_flush(BlockId, usize);
+    last_flush(*b, last) <-- flushed_on_hot_path(b), agg last = max(i) in hot_flush(b, i);
+    relation before_flush(BlockId, usize);
+    before_flush(*b, *i) <-- hot(b, i), !flushed_on_hot_path(b);
+    before_flush(*b, *i) <-- hot(b, i), first_flush(b, first), if i < first;
+    relation after_flush(BlockId, usize);
+    after_flush(*b, *i) <-- hot(b, i), !flushed_on_hot_path(b);
+    after_flush(*b, *i) <-- hot(b, i), last_flush(b, last), if i > last;
 
-    // Those of them it reads before overwriting.
-    lattice read(BlockId, usize, Slots);
-    read(*b, *i, *slots) <-- hot(b, i), reads(b, i, slots);
-    read(*b, *i, slots.without(written)) <-- hot(b, i), !flush(b, i), writes(b, i, written), let after = *i + 1, read(b, after, slots);
-    read(*b, *i, *slots) <-- hot(b, i), !flush(b, i), !writes(b, i, _), let after = *i + 1, read(b, after, slots);
-    read(*b, *e, *slots) <-- end(b, e), next(b, n), read(n, 0, slots);
-    read(*b, *i, *slots) <-- leaves(b), exit(b, i, slots);
+    // What a block's own hot events do with slots.
+    relation hot_write(BlockId, usize, usize);
+    hot_write(*b, *i, *slot) <-- hot(b, i), write(b, i, slot);
+    relation wrote(BlockId, usize);
+    wrote(*b, *slot) <-- hot_write(b, _, slot);
+    relation first_write(BlockId, usize, usize);
+    first_write(*b, *slot, first) <-- wrote(b, slot), agg first = min(i) in hot_write(b, i, slot);
+    lattice uses(BlockId, Slots);
+    uses(*b, Slots::of(*slot)) <-- before_flush(b, i), read(b, i, slot);
+    uses(*b, Slots::of(*slot)) <-- before_flush(b, i), write(b, i, slot);
+    uses(*b, *slots) <-- leaves(b), before_flush(b, i), exit(b, i, slots);
+    relation read_first(BlockId, usize);
+    read_first(*b, *slot) <-- before_flush(b, i), read(b, i, slot), !wrote(b, slot);
+    read_first(*b, *slot) <-- before_flush(b, i), read(b, i, slot), first_write(b, slot, first), if i < first;
+    read_first(*b, slot) <-- leaves(b), before_flush(b, i), exit(b, i, slots), for slot in slots.iter(), !wrote(b, slot);
+    read_first(*b, slot) <-- leaves(b), before_flush(b, i), exit(b, i, slots), for slot in slots.iter(), first_write(b, slot, first), if i < first;
+    lattice reads_first(BlockId, Slots);
+    reads_first(*b, Slots::of(*slot)) <-- read_first(b, slot);
+    lattice kills(BlockId, Slots);
+    kills(*b, Slots::of(*slot)) <-- wrote(b, slot);
+    lattice written_last(BlockId, Slots);
+    written_last(*b, Slots::of(*slot)) <-- after_flush(b, i), write(b, i, slot);
 
-    // The slots whose values the hot path wrote with no flush since, as an event starts.
-    lattice dirty(BlockId, usize, Slots);
-    dirty(*b, *i + 1, *slots) <-- hot(b, i), writes(b, i, slots);
-    dirty(*b, *i + 1, *slots) <-- hot(b, i), !flush(b, i), dirty(b, i, slots);
-    dirty(*n, 0, *slots) <-- next(b, n), end(b, e), dirty(b, e, slots);
+    // A block's future use is what it uses itself, together with its hot successor's when no
+    // flush lies on its hot path. Its future reads are those it reads first, together with those
+    // of its successor's it doesn't write.
+    lattice future_use(BlockId, Slots);
+    future_use(*b, *slots) <-- uses(b, slots);
+    future_use(*b, *slots) <-- next(b, n), !flushed_on_hot_path(b), future_use(n, slots);
+    lattice future_read(BlockId, Slots);
+    future_read(*b, *slots) <-- reads_first(b, slots);
+    future_read(*b, slots.without(killed)) <-- next(b, n), !flushed_on_hot_path(b), future_read(n, slots), kills(b, killed);
+    future_read(*b, *slots) <-- next(b, n), !flushed_on_hot_path(b), future_read(n, slots), !wrote(b, _);
+
+    // The slots whose values the hot path into a block wrote with no flush since.
+    lattice dirty_in(BlockId, Slots);
+    dirty_in(*n, *slots) <-- next(b, n), written_last(b, slots);
+    dirty_in(*n, *slots) <-- next(b, n), !flushed_on_hot_path(b), dirty_in(b, slots);
 
     // A slot of a block's future use holds the same value at the start of the block it goes on
     // into when the block neither writes the slot nor flushes before going on. Each value has one
     // hint, kept by the first of the blocks it is carried through.
     relation member(BlockId, usize);
-    member(*b, slot) <-- used(b, 0, slots), for slot in slots.iter();
-    relation killed(BlockId, usize);
-    killed(*b, slot) <-- hot(b, i), writes(b, i, slots), for slot in slots.iter();
-    relation flushes(BlockId);
-    flushes(*b) <-- hot(b, i), flush(b, i);
+    member(*b, slot) <-- future_use(b, slots), for slot in slots.iter();
     relation carried(BlockId, BlockId, usize);
-    carried(*b, *n, *slot) <-- next(b, n), member(b, slot), member(n, slot), !killed(b, slot), !flushes(b);
+    carried(*b, *n, *slot) <-- next(b, n), member(b, slot), member(n, slot), !wrote(b, slot), !flushed_on_hot_path(b);
     lattice cell(BlockId, usize, Dual<OrdLattice<BlockId>>);
     cell(*b, *slot, Dual(OrdLattice(*b))) <-- member(b, slot);
     cell(*b, *slot, *first) <-- carried(b, n, slot), cell(n, slot, first);
@@ -459,24 +488,13 @@ impl Region {
         let id = |b: usize| BlockId(self.blocks[b].id);
         let index: HashMap<BlockId, usize, FxBuildHasher> = (0..n).map(|b| (id(b), b)).collect();
         let mut program = HotPathProgram::default();
-        let one = |slot: usize| {
-            let mut slots = Slots::default();
-            slots.insert(slot);
-            slots
-        };
         for (b, block) in self.blocks.iter().enumerate() {
             program.edge.extend(self.succs[b].iter().map(|&s| (id(b), id(s), self.edge(b, s))));
             program.events.push((id(b), block.events.len()));
             for (i, event) in block.events.iter().enumerate() {
                 match *event {
-                    Event::Read(slot) => {
-                        program.uses.push((id(b), i, one(slot)));
-                        program.reads.push((id(b), i, one(slot)));
-                    }
-                    Event::Write(slot) => {
-                        program.uses.push((id(b), i, one(slot)));
-                        program.writes.push((id(b), i, one(slot)));
-                    }
+                    Event::Read(slot) => program.read.push((id(b), i, slot)),
+                    Event::Write(slot) => program.write.push((id(b), i, slot)),
                     Event::Flush => program.flush.push((id(b), i)),
                     Event::Edge(target) => program.jump.push((id(b), i, id(target))),
                     Event::Exit(slots) => program.exit.push((id(b), i, slots)),
@@ -488,14 +506,14 @@ impl Region {
             program.trace.extend(trace.iter().enumerate().map(|(at, &b)| (t, at, id(b))));
         }
         program.run();
-        let at_start = |facts: &[(BlockId, usize, Slots)]| {
+        let by_block = |facts: &[(BlockId, Slots)]| {
             let mut sets = vec![Slots::default(); n];
-            for &(b, _, slots) in facts.iter().filter(|&&(_, at, _)| at == 0) {
+            for &(b, slots) in facts {
                 sets[index[&b]] = slots;
             }
             sets
         };
-        let (uses, reads, dirty) = (at_start(&program.used), at_start(&program.read), at_start(&program.dirty));
+        let (uses, reads, dirty) = (by_block(&program.future_use), by_block(&program.future_read), by_block(&program.dirty_in));
         let mut next = vec![None; n];
         for &(b, to) in &program.next {
             next[index[&b]] = Some(index[&to]);

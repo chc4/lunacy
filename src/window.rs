@@ -455,6 +455,13 @@ impl Slots {
         Slots([u64::MAX; 4])
     }
 
+    /// The set of `slot` alone.
+    pub fn of(slot: usize) -> Slots {
+        let mut slots = Slots::default();
+        slots.insert(slot);
+        slots
+    }
+
     pub fn insert(&mut self, slot: usize) {
         assert!(slot < 256, "a frame slot below 256");
         self.0[slot / 64] |= 1 << (slot % 64);
