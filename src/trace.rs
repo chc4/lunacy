@@ -413,6 +413,8 @@ ascent::ascent! {
     relation edge(BlockId, BlockId, u64);
     // Each trace's blocks, by their position in it.
     relation trace(usize, usize, BlockId);
+    // The region's loop headers.
+    relation header(BlockId);
     relation events(BlockId, usize);
     relation read(BlockId, usize, usize);
     relation write(BlockId, usize, usize);
@@ -498,9 +500,14 @@ ascent::ascent! {
     future_read(*b, *slots) <-- next(b, n), !flushed_on_hot_path(b), future_read(n, slots), !wrote(b, _);
 
     // The slots whose values the hot path into a block wrote with no flush since.
+    // A loop's header comes in written only in what its back edges bring: what the loop writes. Its
+    // other edges store what they bring written.
+    relation into(BlockId, BlockId);
+    into(*b, *n) <-- next(b, n), !header(n);
+    into(*b, *n) <-- next(b, n), header(n), if n.0 <= b.0;
     lattice dirty_in(BlockId, Slots);
-    dirty_in(*n, *slots) <-- next(b, n), written_last(b, slots);
-    dirty_in(*n, *slots) <-- next(b, n), !flushed_on_hot_path(b), dirty_in(b, slots);
+    dirty_in(*n, *slots) <-- into(b, n), written_last(b, slots);
+    dirty_in(*n, *slots) <-- into(b, n), !flushed_on_hot_path(b), dirty_in(b, slots);
 
     // A slot of a block's future use holds the same value at the start of the block it goes on
     // into when the block neither writes the slot nor flushes before going on. Each value has one
@@ -523,9 +530,10 @@ ascent::ascent! {
     touched(*b, *slot) <-- write(b, _, slot);
     touched(*b, slot) <-- clobber(b, _, slots), for slot in slots.iter();
     touched(*b, slot) <-- exit(b, _, slots), for slot in slots.iter();
-    // The slots a trace touches.
+    // The slots naming values along a trace: those it touches, and its future use.
     relation traced(usize, usize);
     traced(*t, *slot) <-- trace(t, _, b), touched(b, slot);
+    traced(*t, slot) <-- trace(t, 0, b), future_use(b, slots), for slot in slots.iter();
     // The events after which a slot names a new value: after a flush every slot its trace touches.
     relation renamed(BlockId, usize, usize);
     renamed(*b, *slot, *i) <-- write(b, i, slot);
@@ -705,6 +713,7 @@ impl Region {
         for (t, trace) in traces.iter().enumerate() {
             program.trace.extend(trace.iter().enumerate().map(|(at, &b)| (t, at, id(b))));
         }
+        program.header.extend(self.loop_headers().map(|b| (id(b),)));
         NEXT_VALUE.with(|next| next.set(0));
         program.run();
         assert_eq!(NEXT_VALUE.with(Cell::get) as usize, program.begins.len(), "a value numbered more than once");
