@@ -6,7 +6,7 @@ use smallvec::SmallVec;
 
 use crate::bitset::BitSet;
 use crate::emitted::Emitted;
-use crate::trace::Slots;
+use crate::trace::{At, Number, Slots};
 use crate::window::{Access, Window, WINDOW};
 
 // Note [Window allocation]
@@ -14,14 +14,15 @@ use crate::window::{Access, Window, WINDOW};
 // A register holds at most one value, and any number of slots may name it. A
 // `Move` emits no code: its destination names its source's value. A named slot
 // is dirty while its stack home is stale, and is stored from whichever register
-// holds its value. Every edge into a block must deliver its entry window, so the
-// window names only what every edge agrees on: one slot per register, and the
-// slots the block's context knows hold that slot's value. A version's context
-// knows two slots equal only if every jump it accepts does.
+// holds its value. The values are a block's value numbers (see Note [Value
+// numbering]), and the window's slots name them as the numbering does at each
+// residual. Every edge into a block must deliver its entry window, so its
+// numbering has the slots its context knows equal name one value at its start.
+// A version's context knows two slots equal only if every jump it accepts does.
 //
-// A plan gives each window op a `SKIP` and a `Placement`, which says which
-// slot's current value the code wants in each register before the op, and
-// gives each block its entry window. Code generation does exactly what the plan
+// A plan gives each window op a `SKIP` and a `Placement`, which says which value
+// the code wants in each register before the op, and gives each block its entry
+// window. Code generation does exactly what the plan
 // says. Before each window op, the window is reconciled with its placement
 // ([`WindowAlloc::reconcile`]): the dirty values it overwrites that survive
 // nowhere else and that the op doesn't rewrite are stored, then its wanted
@@ -34,11 +35,11 @@ use crate::window::{Access, Window, WINDOW};
 // slot, and both its edges carry the window on, the failure edge falling
 // through to the residual after it (a thunk, which stores the dirty registers
 // before it exits, or a jump). A gas exit stores them too, without ending the
-// run ([`WindowAlloc::stores`]).
+// run ([`Cache::stores`]).
 //
 // Jumps carry the window across block edges. Each block is entered with a
 // window planned for it, and any jump to it transfers the window to that one
-// ([`WindowAlloc::transfer`]): dirty values the target doesn't carry dirty are
+// ([`Cache::transfer`]): dirty values the target doesn't carry dirty are
 // stored, then its registers are filled as one parallel move. A block's entry window has dirty the slots planned dirty, and
 // those the first jump to it that is compiled brings dirty.
 // The entry stub, for a block entered from the interpreter, loads its window
@@ -133,57 +134,33 @@ impl std::fmt::Display for Emit {
     }
 }
 
-/// For each window register, the slot whose value it should hold, if any. See Note [Window
-/// allocation].
-pub type Placement = [Option<usize>; WINDOW];
+/// For each window register, the value it should hold, if any, by its number in the block's value
+/// numbering. See Note [Window allocation].
+pub type Placement = [Option<u32>; WINDOW];
 
 /// The class of each window slot's value in a block's context, if the context knows one. Slots of
 /// one class hold one value whenever the block is entered. See Note [Window allocation].
 pub type Equal = std::rc::Rc<[Option<u32>]>;
-
-/// Whether `equal` says slots `a` and `b` hold one value.
-fn same(equal: &[Option<u32>], a: usize, b: usize) -> bool {
-    a == b || equal.get(a).copied().flatten().is_some_and(|class| equal.get(b).copied().flatten() == Some(class))
-}
-
-/// A `Placement` in a byte per register, to keep per block: a Lua frame has at
-/// most 250 slots, so a slot fits in a byte, with `u8::MAX` for none.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Packed([u8; WINDOW]);
-
-impl Packed {
-    pub fn pack(placement: &Placement) -> Packed {
-        Packed(placement.map(|slot| match slot {
-            None => u8::MAX,
-            Some(slot) => u8::try_from(slot).ok().filter(|&byte| byte != u8::MAX).expect("a frame slot below 255"),
-        }))
-    }
-
-    pub fn unpack(self) -> Placement {
-        self.0.map(|byte| (byte != u8::MAX).then_some(byte as usize))
-    }
-}
 
 /// What the window registers hold at a point in the code. The allocator keeps it to emit only the
 /// loads, stores and moves that change it, and a block is entered with the one its jumps bring
 /// about. See Note [Window allocation].
 #[derive(Debug, Clone, Default)]
 pub struct Cache {
-    /// The value each register holds, by an id local to this window.
+    /// The value each register holds, by its number in the value numbering of the block the window
+    /// is in.
     regs: [Option<u32>; WINDOW],
     /// The registers holding theirs unboxed, bit `reg` for register `reg`: only
     /// registers holding a value. See Note [Unboxed doubles].
     unboxed: BitSet,
     /// The value each named slot has. Several slots may name one value.
     names: std::collections::BTreeMap<usize, u32>,
-    /// Named slots whose stack home is stale.
-    dirty: SmallVec<[usize; WINDOW]>,
-    /// The id of the next value.
-    next: u32,
+    /// Named slots whose stack home is stale, with the value each names.
+    dirty: SmallVec<[(usize, u32); WINDOW]>,
 }
 
 /// Two windows are equal when each register's value has the same names, form and dirty slots.
-/// Value ids don't matter.
+/// Value numbers don't matter.
 impl PartialEq for Cache {
     fn eq(&self, other: &Cache) -> bool {
         let shape = |cache: &Cache| {
@@ -192,7 +169,7 @@ impl PartialEq for Cache {
                 names.sort_unstable();
                 names
             }).collect();
-            let mut dirty = cache.dirty.to_vec();
+            let mut dirty: Vec<usize> = cache.dirty_slots().collect();
             dirty.sort_unstable();
             (regs, cache.unboxed.clone(), dirty)
         };
@@ -210,7 +187,7 @@ impl std::fmt::Display for Cache {
         write!(f, "{{")?;
         for reg in 0..WINDOW {
             let Some(value) = self.regs[reg] else { continue };
-            let names: Vec<String> = self.named(value).map(|slot| format!("{slot}{}", if self.dirty.contains(&slot) { "*" } else { "" })).collect();
+            let names: Vec<String> = self.named(value).map(|slot| format!("{slot}{}", if self.is_dirty(slot) { "*" } else { "" })).collect();
             write!(f, "{sep}{}=[{}]", self.loc(reg), names.join(","))?;
             sep = " ";
         }
@@ -219,23 +196,41 @@ impl std::fmt::Display for Cache {
 }
 
 impl Cache {
-    /// A block's entry window. Each register of `regs` holds its slot's value, unboxed if
-    /// `unboxed` says so, and also names the slots `equal` says hold that value. `from` is the
-    /// window of the first jump to the block. A slot is dirty if it is dirty in `from` or planned
-    /// dirty in `dirty`. A clean value marked dirty is only stored again, so any slot can be.
-    pub fn entry(regs: Placement, unboxed: &BitSet, from: &Cache, dirty: &Slots, equal: &[Option<u32>]) -> Cache {
+    /// A block's entry window: `regs`, those of `unboxed` unboxed, named as the block's values are
+    /// at its start, `at`. `from` is the window of the first jump to the block. A slot is dirty if
+    /// it is dirty in `from` or planned dirty in `dirty`. A clean value marked dirty is only stored
+    /// again, so any slot can be.
+    pub fn entry(regs: Placement, unboxed: &BitSet, from: &Cache, dirty: &Slots, at: At) -> Cache {
         let mut entry = Cache::default();
         entry.hold(&regs, |reg, _| unboxed.contains(reg));
-        for reg in 0..WINDOW {
-            let (Some(slot), Some(value)) = (regs[reg], entry.regs[reg]) else { continue };
-            for other in 0..equal.len() {
-                if same(equal, slot, other) && entry.value(other).is_none() {
-                    entry.names.insert(other, value);
-                }
-            }
-        }
-        entry.dirty = entry.names.keys().copied().filter(|&slot| from.dirty.contains(&slot) || dirty.contains(slot)).collect();
+        entry.name(at);
+        entry.dirty = entry.names.iter().filter(|&(&slot, _)| from.is_dirty(slot) || dirty.contains(slot)).map(|(&slot, &value)| (slot, value)).collect();
         entry
+    }
+
+    /// Leave the window's contents for a block expecting `to`: store the dirty values `to` doesn't
+    /// carry dirty, then fill its registers (see Note [Window allocation]). The window itself is
+    /// unchanged, for the paths that don't take this edge. The two are matched by slot, since each
+    /// has the value numbers of its own block.
+    pub fn transfer(&self, to: &Cache) -> SmallVec<[Emit; 16]> {
+        let mut emits: SmallVec<[Emit; 16]> = self.dirty_slots().filter(|&slot| !to.is_dirty(slot)).map(|slot| self.store(slot)).collect();
+        let mut wants: SmallVec<[(Loc, Wanted); WINDOW]> = SmallVec::new();
+        for reg in 0..WINDOW {
+            let Some(value) = to.regs[reg] else { continue };
+            // The names of a target register's value hold one value, so any of them is its source.
+            // A slot no register names is current on the stack.
+            let names = || to.named(value);
+            let held = names().find(|&slot| self.has(reg, slot)).or_else(|| names().find(|&slot| self.value(slot).is_some())).map(|slot| self.wanted(slot));
+            wants.push((to.loc(reg), held.unwrap_or_else(|| Wanted::Memory(names().next().expect("a held value has a name")))));
+        }
+        parallel_move(&wants, &self.holding(), &mut emits);
+        emits
+    }
+
+    /// The stores that bring every dirty slot's stack home up to date, for a path leaving the
+    /// window (the cache itself is kept for the other paths).
+    pub fn stores(&self) -> SmallVec<[Emit; WINDOW]> {
+        self.dirty_slots().map(|slot| self.store(slot)).collect()
     }
 
     /// Each register half holding a value, with the value.
@@ -249,7 +244,7 @@ impl Cache {
     }
 
     /// For each register, a slot naming the value it holds.
-    pub fn regs(&self) -> Placement {
+    pub fn regs(&self) -> [Option<usize>; WINDOW] {
         self.regs.map(|value| value.and_then(|value| self.named(value).next()))
     }
 
@@ -278,10 +273,12 @@ impl Cache {
         self.value(slot).is_some_and(|value| self.regs[reg] == Some(value))
     }
 
-    /// A new value's id.
-    fn fresh(&mut self) -> u32 {
-        self.next += 1;
-        self.next - 1
+    fn is_dirty(&self, slot: usize) -> bool {
+        self.dirty.iter().any(|&(s, _)| s == slot)
+    }
+
+    fn dirty_slots(&self) -> impl Iterator<Item = usize> + '_ {
+        self.dirty.iter().map(|&(slot, _)| slot)
     }
 
     fn position(&self, slot: usize) -> Option<usize> {
@@ -289,9 +286,8 @@ impl Cache {
         self.regs.iter().position(|&v| v == Some(value))
     }
 
-    /// A register holding `slot`'s value, preferring one in the form `unboxed` asks for.
-    fn source(&self, slot: usize, unboxed: bool) -> Option<Loc> {
-        let value = self.value(slot)?;
+    /// A register holding `value`, preferring one in the form `unboxed` asks for.
+    fn source(&self, value: u32, unboxed: bool) -> Option<Loc> {
         let regs = || (0..WINDOW).filter(move |&reg| self.regs[reg] == Some(value));
         regs().find(|&reg| self.unboxed.contains(reg) == unboxed).or_else(|| regs().next()).map(|reg| self.loc(reg))
     }
@@ -302,50 +298,33 @@ impl Cache {
         Emit::Store { slot, reg, unboxed: self.unboxed.contains(reg) }
     }
 
-    /// Make `reg` hold `slot`'s value in the form `unboxed` asks for, or nothing if `slot` is
-    /// `None`.
-    fn set(&mut self, reg: usize, slot: Option<usize>, unboxed: bool) {
-        let mut want = [None; WINDOW];
-        want[reg] = slot;
-        if slot.is_none() {
-            self.regs[reg] = None;
-            self.unboxed.remove(reg);
-            self.prune();
-            return;
-        }
-        self.hold(&want, |_, _| unboxed);
-    }
-
-    /// Make each register `want` names a slot for hold that slot's value, all at once, in the form
-    /// `form` gives.
-    fn hold(&mut self, want: &Placement, form: impl Fn(usize, usize) -> bool) {
-        let values: [Option<u32>; WINDOW] = want.map(|slot| slot.map(|slot| match self.value(slot) {
-            Some(value) => value,
-            None => {
-                let value = self.fresh();
-                self.names.insert(slot, value);
-                value
-            },
-        }));
+    /// Make each register `want` gives a value hold it, all at once, in the form `form` gives.
+    fn hold(&mut self, want: &Placement, form: impl Fn(usize, u32) -> bool) {
         for reg in 0..WINDOW {
-            if let (Some(value), Some(slot)) = (values[reg], want[reg]) {
+            if let Some(value) = want[reg] {
                 self.regs[reg] = Some(value);
-                self.unboxed.set(reg, form(reg, slot));
+                self.unboxed.set(reg, form(reg, value));
             }
         }
-        self.prune();
     }
 
-    /// `reg` holds a new value for `slot`, which becomes dirty. The old value keeps its other names.
-    fn write(&mut self, reg: usize, slot: usize, unboxed: bool) {
-        let value = self.fresh();
-        self.names.insert(slot, value);
+    /// `reg` holds `value`, the one an op writes to `slot`, which becomes dirty.
+    fn write(&mut self, reg: usize, slot: usize, value: u32, unboxed: bool) {
         self.regs[reg] = Some(value);
         self.unboxed.set(reg, unboxed);
-        if !self.dirty.contains(&slot) {
-            self.dirty.push(slot);
-        }
+        self.dirty.retain(|&mut (s, _)| s != slot);
+        self.dirty.push((slot, value));
+    }
+
+    /// Name the values the registers hold as the block's value numbering does at `at`, and empty
+    /// the registers whose value no slot names there. Every dirty slot must still name its value.
+    fn name(&mut self, at: At) {
+        let regs = self.regs;
+        self.names = at.values().filter(|(_, value)| regs.contains(&Some(*value))).collect();
         self.prune();
+        for &(slot, value) in &self.dirty {
+            assert_eq!(self.value(slot), Some(value), "dirty slot {slot} renamed without a store");
+        }
     }
 
     /// Drop the names of values no register holds, and empty registers whose value has no name.
@@ -380,17 +359,24 @@ struct Plan {
     after: Cache,
 }
 
-/// Allocates the window registers of a run of window residuals. See Note
-/// [Window allocation].
-#[derive(Debug, Default)]
-pub struct WindowAlloc {
+/// Allocates the window registers of a block's run of window residuals. See Note [Window
+/// allocation].
+#[derive(Debug)]
+pub struct WindowAlloc<'a> {
     cache: Cache,
+    /// The block's value numbers.
+    numbers: &'a [Number],
+    /// The index of each of the block's residuals' first event, then its event count.
+    firsts: &'a [usize],
+    /// The residual the window is at.
+    off: usize,
 }
 
-impl WindowAlloc {
-    /// Start a block entered with its window holding `cache`.
-    pub fn entering(cache: Cache) -> Self {
-        WindowAlloc { cache }
+impl<'a> WindowAlloc<'a> {
+    /// Start a block numbered by `numbers`, its residuals' events starting at `firsts`, entered with
+    /// its window holding `cache`.
+    pub fn entering(cache: Cache, numbers: &'a [Number], firsts: &'a [usize]) -> Self {
+        WindowAlloc { cache, numbers, firsts, off: 0 }
     }
 
     /// What the window holds now.
@@ -398,28 +384,20 @@ impl WindowAlloc {
         &self.cache
     }
 
-    /// Leave the window's current contents for a block expecting `to`: store the dirty values `to`
-    /// doesn't carry dirty, then fill its registers (see Note [Window allocation]). The window itself
-    /// is unchanged, for the paths that don't take this edge.
-    pub fn transfer(&self, to: &Cache) -> SmallVec<[Emit; 16]> {
-        let now = &self.cache;
-        let mut emits: SmallVec<[Emit; 16]> = now
-            .dirty
-            .iter()
-            .filter(|&&slot| !to.dirty.contains(&slot))
-            .map(|&slot| now.store(slot))
-            .collect();
-        let mut wants: SmallVec<[(Loc, Wanted); WINDOW]> = SmallVec::new();
-        for reg in 0..WINDOW {
-            let Some(value) = to.regs[reg] else { continue };
-            // The names of a target register's value hold one value, so any of them is its source.
-            // A slot no register names is current on the stack.
-            let names = || to.named(value);
-            let held = names().find(|&slot| now.has(reg, slot)).or_else(|| names().find(|&slot| now.value(slot).is_some())).map(|slot| now.wanted(slot));
-            wants.push((to.loc(reg), held.unwrap_or_else(|| Wanted::Memory(names().next().expect("a held value has a name")))));
-        }
-        parallel_move(&wants, &now.holding(), &mut emits);
-        emits
+    /// Go on to the residual at `off`, the window named as the block's values are before it.
+    pub fn at(&mut self, off: usize) {
+        self.off = off;
+        self.cache.name(self.before());
+    }
+
+    /// The block's values before the current residual's events.
+    fn before(&self) -> At<'a> {
+        At { numbers: self.numbers, event: self.firsts[self.off] }
+    }
+
+    /// The block's values after the current residual's events.
+    fn after(&self) -> At<'a> {
+        At { numbers: self.numbers, event: self.firsts[self.off + 1] }
     }
 
     /// Whether no register holds a value.
@@ -446,34 +424,53 @@ impl WindowAlloc {
         plan.emits
     }
 
-    /// Before `op` runs with its operands in `regs`, make each register `want` names a slot for hold
-    /// that slot's value. Other registers keep theirs. A dirty value about to be lost is stored
-    /// first, unless `op` rewrites its slot. See Note [Window allocation].
+    /// Before `op` runs with its operands in `regs`, make each register `want` gives a value hold
+    /// it. Other registers keep theirs. A dirty value about to be lost is stored first, unless `op`
+    /// rewrites its slot. See Note [Window allocation].
     pub fn reconcile(&mut self, want: &Placement, framed: &Framed, regs: &[usize]) -> SmallVec<[Emit; 16]> {
         let op = framed.op;
         let rewritten = |slot: usize| framed.slots().iter().zip(op.accesses()).any(|(&s, &a)| s == slot && a.writes());
+        let before = self.before();
         let now = &self.cache;
         // Each wanted value in the form its op reads it in, if in one of its operands' registers,
         // else in the one it has.
-        let form = |reg: usize, slot: usize| match regs.iter().zip(op.accesses()).position(|(&r, a)| r == reg && a.reads()) {
+        let form = |reg: usize, value: u32| match regs.iter().zip(op.accesses()).position(|(&r, a)| r == reg && a.reads()) {
             Some(i) => op.doubles().contains(i),
-            None if now.has(reg, slot) => now.unboxed.contains(reg),
-            None => now.source(slot, false).is_some_and(|src| src.unboxed),
+            None if now.regs[reg] == Some(value) => now.unboxed.contains(reg),
+            None => now.source(value, false).is_some_and(|src| src.unboxed),
         };
         let mut after = now.clone();
         after.hold(want, form);
-        let mut emits: SmallVec<[Emit; 16]> = now
-            .dirty
+        let lost = |value: u32| !after.regs.contains(&Some(value));
+        let mut emits: SmallVec<[Emit; 16]> = now.dirty.iter().filter(|&&(slot, value)| lost(value) && !rewritten(slot)).map(|&(slot, _)| now.store(slot)).collect();
+        // A wanted value no register holds is current in the stack home of every slot naming it.
+        let wants: SmallVec<[(Loc, Wanted); WINDOW]> = want
             .iter()
-            .filter(|&&slot| now.value(slot).is_some_and(|value| !after.regs.contains(&Some(value))) && !rewritten(slot))
-            .map(|&slot| now.store(slot))
+            .enumerate()
+            .filter_map(|(reg, &value)| {
+                let value = value?;
+                let wanted = if now.regs.contains(&Some(value)) { Wanted::Held(value) } else { Wanted::Memory(before.named(value).next().expect("a wanted value a slot names")) };
+                Some((after.loc(reg), wanted))
+            })
             .collect();
-        let wants: SmallVec<[(Loc, Wanted); WINDOW]> = want.iter().enumerate().filter_map(|(reg, &slot)| Some((after.loc(reg), now.wanted(slot?)))).collect();
         parallel_move(&wants, &now.holding(), &mut emits);
-        let named: SmallVec<[usize; WINDOW]> = after.names.keys().copied().collect();
-        after.dirty.retain(|slot| named.contains(slot));
+        // The dirty values leaving the window are stored, or rewritten by the op.
+        after.dirty.retain(|&mut (_, value)| !lost(value));
+        after.name(before);
         self.cache = after;
         emits
+    }
+
+    /// An emitted op's operands' registers, as a plan placed them in `want`, its output in
+    /// `out`.
+    pub fn placed(&self, op: &Framed, want: &Placement, out: usize) -> SmallVec<[usize; WINDOW]> {
+        let before = self.before();
+        op.slots().iter().zip(op.op.accesses())
+            .map(|(&slot, access)| match access {
+                Access::Write => out,
+                _ => want.iter().position(|&value| value.is_some() && value == before.value(slot)).expect("an emitted op's input placed"),
+            })
+            .collect()
     }
 
     /// A register holding `slot`'s current value, if any.
@@ -484,7 +481,7 @@ impl WindowAlloc {
     /// The stores that bring every dirty slot's stack home up to date, for a
     /// path leaving the window (the cache itself is kept for the other paths).
     pub fn stores(&self) -> SmallVec<[Emit; WINDOW]> {
-        self.cache.dirty.iter().map(|&slot| self.cache.store(slot)).collect()
+        self.cache.stores()
     }
 
     /// A `Move` from `src` to `dst` done as a rename: `dst` names the value of `src`'s register and
@@ -492,31 +489,30 @@ impl WindowAlloc {
     pub fn rename(&mut self, src: usize, dst: usize, store: bool) -> SmallVec<[Emit; 16]> {
         let value = self.cache.value(src).expect("a renamed value in a register");
         let mut emits = SmallVec::new();
-        if store && self.cache.dirty.contains(&src) {
+        if store && self.cache.is_dirty(src) {
             emits.push(self.cache.store(src));
-            self.cache.dirty.retain(|slot| *slot != src);
+            self.cache.dirty.retain(|&mut (slot, _)| slot != src);
         }
         if src != dst {
-            self.cache.names.insert(dst, value);
-            if !self.cache.dirty.contains(&dst) {
-                self.cache.dirty.push(dst);
-            }
-            self.cache.prune();
+            assert_eq!(self.after().value(dst), Some(value), "a rename of {src} to {dst} the value numbering doesn't join");
+            self.cache.dirty.retain(|&mut (slot, _)| slot != dst);
+            self.cache.dirty.push((dst, value));
         }
+        self.cache.name(self.after());
         emits
     }
 
     /// Store the dirty values of `slots`, which their registers keep, clean.
     pub fn clean(&mut self, slots: &Slots) -> SmallVec<[Emit; WINDOW]> {
-        let stores = self.cache.dirty.iter().filter(|&&slot| slots.contains(slot)).map(|&slot| self.cache.store(slot)).collect();
-        self.cache.dirty.retain(|slot| !slots.contains(*slot));
+        let stores = self.cache.dirty_slots().filter(|&slot| slots.contains(slot)).map(|slot| self.cache.store(slot)).collect();
+        self.cache.dirty.retain(|&mut (slot, _)| !slots.contains(slot));
         stores
     }
 
     /// Drop `slots` from the window without storing them: their values are dead.
     pub fn forget(&mut self, slots: &Slots) {
         self.cache.names.retain(|&slot, _| !slots.contains(slot));
-        self.cache.dirty.retain(|slot| !slots.contains(*slot));
+        self.cache.dirty.retain(|&mut (slot, _)| !slots.contains(slot));
         self.cache.prune();
     }
 
@@ -531,20 +527,22 @@ impl WindowAlloc {
     /// window op's run at `skip`, or an emitted op's registers with none.
     fn plan(&self, slots: &[usize], accesses: &[Access], doubles: &BitSet, regs: &[usize], skip: Option<usize>) -> Plan {
         let now = &self.cache;
+        let (before, after_op) = (self.before(), self.after());
         let rewritten = |slot: usize| slots.iter().zip(accesses).any(|(&s, a)| s == slot && a.writes());
 
-        // Its inputs stay in their registers, in the forms it reads them. Each output is a new value.
+        // Its inputs stay in their registers, in the forms it reads them. Each output is the value
+        // the block's numbering gives its slot after the op.
         let mut after = now.clone();
         let mut inputs = [None; WINDOW];
         for (i, (&slot, &access)) in slots.iter().zip(accesses).enumerate() {
             if access.reads() {
-                inputs[regs[i]] = Some(slot);
+                inputs[regs[i]] = Some(before.value(slot).expect("an input the value numbering names"));
             }
         }
         after.hold(&inputs, |reg, _| regs.iter().position(|&r| r == reg).is_some_and(|i| doubles.contains(i)));
         for (i, (&slot, &access)) in slots.iter().zip(accesses).enumerate() {
             if access.writes() {
-                after.write(regs[i], slot, doubles.contains(i));
+                after.write(regs[i], slot, after_op.value(slot).expect("an output the value numbering names"), doubles.contains(i));
             }
         }
 
@@ -556,7 +554,7 @@ impl WindowAlloc {
             if after.regs.contains(&Some(value)) || now.regs.iter().position(|&v| v == Some(value)) != Some(reg) {
                 continue;
             }
-            for slot in now.named(value).filter(|slot| now.dirty.contains(slot) && !rewritten(*slot)) {
+            for slot in now.named(value).filter(|&slot| now.is_dirty(slot) && !rewritten(slot)) {
                 if !emits.iter().any(|e| matches!(e, Emit::Store { slot: s, .. } if *s == slot)) {
                     emits.push(Emit::Store { slot, reg, unboxed: now.unboxed.contains(reg) });
                 }
@@ -576,13 +574,10 @@ impl WindowAlloc {
 
         for emit in &emits {
             if let Emit::Store { slot, .. } = emit {
-                after.dirty.retain(|s| s != slot);
+                after.dirty.retain(|&mut (s, _)| s != *slot);
             }
         }
-        let named: SmallVec<[usize; WINDOW]> = after.names.keys().copied().collect();
-        for slot in &after.dirty {
-            assert!(named.contains(slot), "dirty slot {slot} dropped without a store");
-        }
+        after.name(after_op);
         Plan { emits, after }
     }
 }
@@ -656,17 +651,6 @@ impl<'a> Framed<'a> {
     /// Its operands' registers at a run of the window at `skip`.
     pub fn run(&self, skip: usize) -> SmallVec<[usize; WINDOW]> {
         (skip..skip + self.slots.len()).collect()
-    }
-
-    /// An emitted op's operands' registers, as a plan placed them in `want`, its output in
-    /// `out`.
-    pub fn placed(&self, want: &Placement, out: usize) -> SmallVec<[usize; WINDOW]> {
-        self.slots.iter().zip(self.op.accesses())
-            .map(|(&slot, access)| match access {
-                Access::Write => out,
-                _ => want.iter().position(|&s| s == Some(slot)).expect("an emitted op's input placed"),
-            })
-            .collect()
     }
 }
 
@@ -858,6 +842,9 @@ mod tests {
     fn transfer_exhaustive() {
         const REGS: usize = 3;
         const SLOTS: usize = 3;
+        // Each slot names a value of its own, numbered as the slot.
+        let numbers: Vec<Number> = (0..SLOTS).map(|slot| Number { slot, start: 0, last: 0, value: slot as u32 }).collect();
+        let at = At { numbers: &numbers, event: 0 };
         let mut caches = Vec::new();
         for code in 0..(SLOTS + 1).pow(REGS as u32) {
             let mut regs = [None; WINDOW];
@@ -868,11 +855,12 @@ mod tests {
             }
             let cached: Vec<usize> = (0..SLOTS).filter(|slot| regs.contains(&Some(*slot))).collect();
             for mask in 0..1u32 << cached.len() {
-                let dirty: SmallVec<[usize; WINDOW]> = cached.iter().enumerate().filter(|(i, _)| mask & 1 << i != 0).map(|(_, &slot)| slot).collect();
+                let dirty: SmallVec<[(usize, u32); WINDOW]> = cached.iter().enumerate().filter(|(i, _)| mask & 1 << i != 0).map(|(_, &slot)| (slot, slot as u32)).collect();
                 for unboxed in [BitSet::default(), [0, 1, 2].into_iter().collect(), [1].into_iter().collect()] {
                     let mut cache = Cache::default();
-                    cache.hold(&regs, |reg, _| unboxed.contains(reg));
+                    cache.hold(&regs.map(|slot| slot.map(|slot| slot as u32)), |reg, _| unboxed.contains(reg));
                     cache.dirty = dirty.clone();
+                    cache.name(at);
                     caches.push(cache);
                 }
             }
@@ -880,18 +868,18 @@ mod tests {
         for from in &caches {
             for to in &caches {
                 let mut machine = Machine::default();
-                for &slot in &from.dirty {
+                for slot in from.dirty_slots() {
                     let value = machine.fresh();
                     machine.current.insert(slot, value);
                 }
                 machine.holding(from);
-                let emits = WindowAlloc::entering(from.clone()).transfer(to);
+                let emits = from.transfer(to);
                 assert!(from != to || emits.is_empty(), "{from:?} to itself: {emits:?}");
                 for emit in emits {
                     machine.exec(emit, None, &[]);
                 }
                 machine.check(to, &format!("{from} to {to}"));
-                for slot in (0..SLOTS).filter(|slot| !to.dirty.contains(slot)) {
+                for slot in (0..SLOTS).filter(|&slot| !to.is_dirty(slot)) {
                     let current = Machine::version(&machine.current, slot);
                     assert_eq!(Machine::version(&machine.memory, slot), current, "{from:?} to {to:?}: slot {slot}");
                 }
@@ -903,10 +891,17 @@ mod tests {
     /// stores each of them from that register.
     #[test]
     fn renamed_slots_share_a_register() {
-        let mut alloc = WindowAlloc::default();
+        // A `Get` from 0 to 1, its events `r0 w1`, then a `Move` from 1 to 2, `r1 w2`, which joins
+        // 2's new value to 1's.
+        let number = |slot, start, last, value| Number { slot, start, last, value };
+        let numbers = [number(0, 0, 4, 0), number(1, 0, 1, 1), number(1, 2, 4, 2), number(2, 0, 3, 3), number(2, 4, 4, 2)];
+        let firsts = [0, 2, 4];
+        let mut alloc = WindowAlloc::entering(Cache::default(), &numbers, &firsts);
         let get = Get::new(&[0, 1]);
+        alloc.at(0);
         alloc.op(&Framed::new(&get, 0), 0);
         let reg = alloc.register_of(1).unwrap();
+        alloc.at(1);
         assert!(alloc.rename(1, 2, false).is_empty(), "a rename is no code");
         assert_eq!(alloc.register_of(2), Some(reg));
         let mut stores: Vec<(usize, usize)> = alloc.stores().into_iter().map(|emit| match emit {

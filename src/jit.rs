@@ -12,8 +12,8 @@ use crate::stack::ValueStack;
 use crate::specialize::{Block, CallEntry, CType, Context, Residual, Specializer, SubPc};
 use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, StencilError, Window, EXITS, WINDOW};
 use crate::window_alloc::{Framed, RENAME, RENAME_STORE};
-use crate::window_alloc::{Cache, Emit, Equal, Packed, Placement, WindowAlloc, SCRATCH};
-use crate::trace::{Block as TraceBlock, Event, Policy, Region, Slots};
+use crate::window_alloc::{Cache, Emit, Placement, WindowAlloc, SCRATCH};
+use crate::trace::{At, Block as TraceBlock, Event, Number, Policy, Region, Slots};
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
 use smallvec::SmallVec;
@@ -1449,17 +1449,19 @@ pub struct Pending {
 /// Where planning placed a block's window ops. See Note [Window allocation].
 pub struct BlockPlan {
     /// The registers of its entry window.
-    entry: Packed,
+    entry: Placement,
     /// Those holding theirs unboxed.
     unboxed: BitSet,
     /// The slots its entry window has dirty, whichever jump into it is
     /// compiled first.
     dirty: Slots,
-    /// The classes of its slots' values, which its entry window names together.
-    equal: Equal,
     /// Per residual, for a window op with a stencil, its `SKIP` and the placement
     /// planned before it.
-    placed: Vec<Option<(u8, Packed)>>,
+    placed: Vec<Option<(u8, Placement)>>,
+    /// Its value numbers, which its placements' values are. See Note [Value numbering].
+    numbers: Vec<Number>,
+    /// The index of each of its residuals' first event, then its event count.
+    firsts: Vec<usize>,
 }
 
 type Plans = HashMap<BlockId, BlockPlan, FxBuildHasher>;
@@ -1468,7 +1470,7 @@ impl BlockPlan {
     /// Its entry window, when `from` is the window of the first jump into it
     /// compiled.
     fn entry_window(&self, from: &Cache) -> Cache {
-        Cache::entry(self.entry.unpack(), &self.unboxed, from, &self.dirty, &self.equal)
+        Cache::entry(self.entry, &self.unboxed, from, &self.dirty, At { numbers: &self.numbers, event: 0 })
     }
 }
 
@@ -2003,7 +2005,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         if let Some(block) = self.jctx.blocks.get(&id) {
             debug_assert_eq!((block.depth, block.offset), (depth, offset), "a region entered at another depth than its block's code");
             // Load the window the block is entered with.
-            let loads = WindowAlloc::default().transfer(&block.window);
+            let loads = Cache::default().transfer(&block.window);
             jit_note!(self.jctx, ops, "load the window block {} is entered with, and jump to it", id.0);
             let counted = window_count!(self.jctx, &mut ops, loads);
             window_dump!(self.jctx, "block {} compiled already, entered with {}: {}{counted}", id.0, block.window, emits_line(&loads));
@@ -2015,13 +2017,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             ; jmp extern block.ptr.0 as usize
             );
         } else {
-            // Load the window the block is entered with, clean from the stack
-            // (empty, streaming).
-            // A thunk waiting to be linked into the block is the one whose path
-            // got it hot: it's entered with that thunk's window. See Note [Thunk
-            // stitching].
-            let window = self.jctx.waiting.get(&id).and_then(|sites| sites.last()).map(|site| site.window.clone()).unwrap_or_default();
-            let loads = WindowAlloc::default().transfer(&window);
+            // Load the window planned for the block, clean from the stack, with the slots
+            // dirty that the thunk waiting to be linked into it, the one whose path got it
+            // hot, has dirty. See Note [Thunk stitching].
+            let waiting = self.jctx.waiting.get(&id).and_then(|sites| sites.last()).map(|site| site.window.clone()).unwrap_or_default();
+            let window = plans[&id].entry_window(&waiting);
+            let loads = Cache::default().transfer(&window);
             jit_note!(self.jctx, ops, "load the entry window");
             let counted = window_count!(self.jctx, &mut ops, loads);
             window_dump!(self.jctx, "region entry block {} loads {}{counted}", id.0, emits_line(&loads));
@@ -2070,7 +2071,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ops.extend(&NOP5);
                 // An exit to the block as any other, not a thunk's: the interpreter enters it,
                 // counting the edge, so it compiles once hot.
-                let stores = WindowAlloc::entering(pending.window.clone()).stores();
+                let stores = pending.window.stores();
                 let counted = window_count!(self.jctx, &mut ops, stores);
                 window_dump!(self.jctx, "cold edge into block {}: exit after {}{counted}", pending_block.0, emits_line(&stores));
                 for emit in stores {
@@ -2491,7 +2492,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let (ptr, entry, offset) = (block.ptr, block.window.clone(), block.offset);
         let base = self.jctx.end();
         let mut ops = dynasmrt::VecAssembler::<dynasmrt::x64::X64Relocation>::new(base.0 as usize);
-        let emits = WindowAlloc::entering(window.clone()).transfer(&entry);
+        let emits = window.transfer(&entry);
         jit_note!(self.jctx, ops, "from the thunk's window {} to block {}'s {}", window, target.0, entry);
         let counted = window_count!(self.jctx, &mut ops, emits);
         window_dump!(self.jctx, "thunk linked from {} into block {} entered with {}: {}{counted}", window, target.0, entry, emits_line(&emits));
@@ -2557,7 +2558,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             .iter()
             .map(|block| block.iter().map(|w| w.as_ref().map_or_else(SmallVec::new, |w| usable_skips(stencils, &**w))).collect())
             .collect();
-        let slots_of = |placement: &Placement| {
+        let slots_of = |placement: &[Option<usize>; WINDOW]| {
             let mut slots = Slots::default();
             placement.iter().flatten().for_each(|&slot| slots.insert(slot));
             slots
@@ -2588,10 +2589,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     let mut events = Vec::new();
                     let mut copies = Vec::new();
                     let mut clobbers = Vec::new();
+                    let mut firsts = Vec::new();
                     let mut offset = offset;
                     let residuals = &self.blocks[block.0].instructions;
                     let mut dies = None;
                     for (off, res) in residuals[..runs_to(residuals)].iter().enumerate() {
+                        firsts.push(events.len());
                         if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
                             events.extend(slots_from(end, offset).iter().map(Event::Write));
                         }
@@ -2659,6 +2662,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             }
                         }
                     }
+                    firsts.push(events.len());
                     TraceBlock {
                         events,
                         weight: weights[index[block]],
@@ -2670,6 +2674,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         copies,
                         clobbers,
                         classes,
+                        firsts,
                     }
                 })
                 .collect(),
@@ -2773,7 +2778,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let x = self.jctx.memory.get_mut().as_ptr();
         let block = &self.blocks[id.0];
         let insts: Vec<_> = block.instructions.iter().map(|_| ops.new_dynamic_label()).collect();
-        let mut alloc = WindowAlloc::entering(self.jctx.blocks[&id].window.clone());
+        let plan = &plans[&id];
+        let mut alloc = WindowAlloc::entering(self.jctx.blocks[&id].window.clone(), &plan.numbers, &plan.firsts);
         window_dump!(self.jctx, "block {} hotness {} pc {} entered with {}", id.0, block.jit_info.hotness.get(), block.pc, alloc.cache());
         jit_note!(self.jctx, ops, "block {} (pc {}, function {}, hotness {}{}) entered with {}", id.0, block.pc, self.jctx.functions.get(&id).map_or("?", String::as_str), block.jit_info.hotness.get(),
             if block.promoted.is_empty() { String::new() } else {
@@ -2801,7 +2807,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             if let Some(target_block) = self.jctx.blocks.get(target) {
                 debug_assert_eq!((target_block.depth, target_block.offset), (depth.get(), offset.get()), "a jump to a block at another depth");
                 // We already JIT compiled the block, and can jump to it directly.
-                let transfer = alloc.transfer(&target_block.window);
+                let transfer = alloc.cache().transfer(&target_block.window);
                 let (counted, count) = if defer { window_deferred!(self.jctx, transfer) } else { (window_count!(self.jctx, ops, transfer), None) };
                 window_dump!(self.jctx, "      to block {} (compiled, entered with {}): {}{counted}", target.0, target_block.window, emits_line(&transfer));
                 if defer {
@@ -2831,7 +2837,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         None => alloc.cache().clone(),
                     },
                 });
-                let transfer = alloc.transfer(&pending.window);
+                let transfer = alloc.cache().transfer(&pending.window);
                 let (counted, count) = if defer { window_deferred!(self.jctx, transfer) } else { (window_count!(self.jctx, ops, transfer), None) };
                 window_dump!(self.jctx, "      to block {} (entered with {}): {}{counted}", target.0, pending.window, emits_line(&transfer));
                 if defer {
@@ -2972,6 +2978,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let end = runs_to(&block.instructions);
         let mut dies = None;
         for (off, res) in block.instructions[..end].iter().enumerate() {
+            alloc.at(off);
             if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
                 alloc.forget(&slots_from(end, offset.get()));
             }
@@ -3610,7 +3617,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     for emit in moves {
                         emit_window_move(ops, emit, offset.get());
                     }
-                    let snapshot = pool.snapshot(ops, Location(id, off), depth.get(), offset.get(), WindowAlloc::entering(window.clone()).stores());
+                    let snapshot = pool.snapshot(ops, Location(id, off), depth.get(), offset.get(), window.stores());
                     let exit = ops.new_dynamic_label();
                     pool.stubs.push((exit, Stub::Exit { snapshot }));
                     let at = ops.offset().0;
@@ -3922,9 +3929,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 // Its code on the registers planned for its operands. See Note [Emitted ops].
                 Residual::Emit(e) => {
                     let framed = Framed::emitted(&**e, offset.get());
-                    let (out, want) = plans[&id].placed[off].expect("a placed emitted op");
-                    let want = want.unpack();
-                    let regs = framed.placed(&want, out as usize);
+                    let (out, want) = plan.placed[off].expect("a placed emitted op");
+                    let regs = alloc.placed(&framed, &want, out as usize);
                     let mut emits = alloc.reconcile(&want, &framed, &regs);
                     emits.extend(alloc.emitted(&framed, &regs));
                     let counted = window_count!(self.jctx, ops, emits);
@@ -3993,13 +3999,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             emit_window_move(ops, emit, offset.get());
                         }
                     }
-                    let emits = plans[&id].placed[off].map(|(skip, want)| {
+                    let emits = plan.placed[off].map(|(skip, want)| {
                         let framed = Framed::new(&**w, offset.get());
                         // A `Move` planned as a rename. See `WindowAlloc::rename`.
                         if skip as usize >= RENAME {
                             return alloc.rename(framed.slots()[0], framed.slots()[1], skip as usize == RENAME_STORE);
                         }
-                        let mut emits = alloc.reconcile(&want.unpack(), &framed, &framed.run(skip as usize));
+                        let mut emits = alloc.reconcile(&want, &framed, &framed.run(skip as usize));
                         emits.extend(alloc.op(&framed, skip as usize));
                         emits
                     });

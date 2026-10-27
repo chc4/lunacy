@@ -66,6 +66,9 @@ pub struct Block {
     pub clobbers: Vec<(usize, Slots)>,
     /// The class of each slot's value at the block's start, if its context knows one.
     pub classes: Vec<Option<u32>>,
+    /// The index of each residual's first event, then the block's event count: a residual's events
+    /// run up to the next one's first.
+    pub firsts: Vec<usize>,
 }
 
 pub use crate::window::Slots;
@@ -302,6 +305,30 @@ pub struct Number {
     pub last: usize,
     /// The value's number: the lowest of those it is one value with.
     pub value: u32,
+}
+
+/// What a block's slots name at one of its events.
+#[derive(Debug, Clone, Copy)]
+pub struct At<'a> {
+    pub numbers: &'a [Number],
+    pub event: usize,
+}
+
+impl<'a> At<'a> {
+    /// Each slot with a value here, and the value.
+    pub fn values(self) -> impl Iterator<Item = (usize, u32)> + 'a {
+        self.numbers.iter().filter(move |number| number.start <= self.event && self.event <= number.last).map(|number| (number.slot, number.value))
+    }
+
+    /// The value `slot` names here, if the block numbers one.
+    pub fn value(self, slot: usize) -> Option<u32> {
+        self.values().find(|&(s, _)| s == slot).map(|(_, value)| value)
+    }
+
+    /// The slots naming `value` here.
+    pub fn named(self, value: u32) -> impl Iterator<Item = usize> + 'a {
+        self.values().filter(move |&(_, v)| v == value).map(|(slot, _)| slot)
+    }
 }
 
 thread_local! {
