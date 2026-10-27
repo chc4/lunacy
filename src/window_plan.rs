@@ -26,13 +26,18 @@ use crate::window_alloc::{Cache, Framed, Placement, RENAME};
 // value the run displaces moves to a free register. An emitted op's output goes in a register its
 // value is wanted in, else a free one, and its inputs stay where they are wanted, else go into
 // free registers. A `Move` is a rename, which needs its value in some register, as does a guard.
-// A value wanted in a register no other takes goes into a free one, the one its hint gives first.
-// With none free, the value next used last is wanted no longer.
+// A value wanted in a register no other takes goes into a free one: the one its hint gives first,
+// then one not reserved for another value. With none free, the value next used last is wanted no
+// longer.
 //
-// A value's hint is the register its future-use cell keeps it in. A cell no register is given yet
-// gets the first its value is wanted in, wherever the pass wants it, so that going up a loop's
-// trace the values its back edge wants keep the registers the back edge wants them in, as far as
-// the ops let them.
+// A value read before it is overwritten on its hot path has a future-use cell, and its hint is
+// the register its cell keeps it in. A cell no register is given yet gets the first its value is
+// wanted in, wherever the pass wants it. The cell's register is then reserved for its values, as
+// Rogers' future-active sets ("Efficient global register allocation", 2020): another value may
+// only take it while none of them is live, which each value's live range along its trace says.
+// So going up a loop's trace, the values its back edge wants keep the registers the back edge wants
+// them in, and a value live across the loop keeps its own. With every free register reserved, a
+// value takes one anyway, and the value it is reserved for goes elsewhere.
 //
 // What is wanted before each op is its placement, and at a block's start its entry window. A
 // block's code after its jump into the next block of its trace is its cold path, planned the same
@@ -97,7 +102,7 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
     let mut cells: HashMap<u32, SmallVec<[Rc<Hint>; 2]>, FxBuildHasher> = HashMap::default();
     for (b, future) in hot.future.iter().enumerate() {
         let start = At { numbers: &hot.numbers[b], event: 0 };
-        for (slot, hint) in &future.hints {
+        for (slot, hint) in future.hints.iter().filter(|(slot, _)| future.reads.contains(*slot)) {
             let Some(value) = start.value(*slot) else { continue };
             let of = cells.entry(value).or_default();
             if !of.iter().any(|cell| Rc::ptr_eq(cell, hint)) {
@@ -197,7 +202,7 @@ impl<'a, 'op> Planner<'a, 'op> {
                     }
                 }
                 for (slot, value) in unhinted {
-                    if holding(&wants, value).is_none() && let Some(reg) = (0..WINDOW).find(|&reg| wants[reg].is_none()) {
+                    if holding(&wants, value).is_none() && let Some(reg) = self.free(&wants, &[], value) {
                         wants[reg] = Some(Want { value, next: LATER });
                         self.claim(value, reg);
                         if let Some(cell) = cell(future, slot) && cell.register.get().is_none() {
@@ -276,7 +281,7 @@ impl<'a, 'op> Planner<'a, 'op> {
                                 *want = None;
                             }
                         }
-                        let reg = reg.unwrap_or_else(|| room(wants, &[]));
+                        let reg = reg.or_else(|| self.free(wants, &[], value)).unwrap_or_else(|| room(wants, &[]));
                         self.claim(value, reg);
                         reg
                     }
@@ -317,8 +322,8 @@ impl<'a, 'op> Planner<'a, 'op> {
     }
 
     /// Want `want` in a register, unless one has it already, other than those of `taken`: the one
-    /// its hint gives if it is free, else any free one, else the one whose value is next used last,
-    /// unless that is `want`'s.
+    /// its hint gives if it is free, else another free one, else the one whose value is next used
+    /// last, unless that is `want`'s.
     fn place(&self, wants: &mut Wants, want: Want, taken: &[usize]) {
         if holding(wants, want.value).is_some() {
             refresh(wants, want.value, want.next);
@@ -328,7 +333,7 @@ impl<'a, 'op> Planner<'a, 'op> {
         let reg = self
             .hint(want.value)
             .filter(free)
-            .or_else(|| (0..WINDOW).find(free))
+            .or_else(|| self.free(wants, taken, want.value))
             .or_else(|| {
                 let last = (0..WINDOW).filter(|reg| !taken.contains(reg)).max_by_key(|&reg| wants[reg].map(|want| want.next))?;
                 wants[last].is_some_and(|other| other.next > want.next).then_some(last)
@@ -337,6 +342,23 @@ impl<'a, 'op> Planner<'a, 'op> {
             wants[reg] = Some(want);
             self.claim(want.value, reg);
         }
+    }
+
+    /// A free register of `wants` for `value`, other than those of `taken`: the lowest not reserved
+    /// for another value live at the same time, else the lowest.
+    fn free(&self, wants: &Wants, taken: &[usize], value: u32) -> Option<usize> {
+        let open = || (0..WINDOW).filter(|&reg| !taken.contains(&reg) && wants[reg].is_none());
+        open().find(|&reg| !self.reserved(reg, value)).or_else(|| open().next())
+    }
+
+    /// Whether `reg` is the register of a cell of a value other than `value` live at the same time.
+    fn reserved(&self, reg: usize, value: u32) -> bool {
+        let Some(&live) = self.hot.live.get(&value) else { return false };
+        self.cells.iter().any(|(&other, cells)| {
+            other != value
+                && cells.iter().any(|cell| cell.register.get() == Some(reg))
+                && self.hot.live.get(&other).is_some_and(|&theirs| live.overlaps(theirs))
+        })
     }
 
     /// The register `value`'s cells keep it in, if one has one.

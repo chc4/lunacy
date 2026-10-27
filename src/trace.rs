@@ -88,6 +88,7 @@ impl Region {
         let n = blocks.len();
         let mut succs: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); n];
         for (b, block) in blocks.iter().enumerate() {
+            assert_eq!(block.firsts.last(), Some(&block.events.len()), "block {b}'s residuals end with its events");
             for event in &block.events {
                 if let Event::Edge(target) = *event {
                     assert!(target < n, "an edge to a block of the region");
@@ -297,6 +298,24 @@ pub struct HotPath {
     pub ends: Vec<Option<usize>>,
     pub future: Vec<FutureUse>,
     pub numbers: Vec<Vec<Number>>,
+    /// Each value read along its trace, by its number, and where along it it is live.
+    pub live: HashMap<u32, Live, FxBuildHasher>,
+}
+
+/// Where along its trace a value is live: from the residual making it to its last read, as places
+/// in the trace and residuals there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Live {
+    pub trace: usize,
+    pub from: (usize, usize),
+    pub to: (usize, usize),
+}
+
+impl Live {
+    /// Whether two values are live at the same time.
+    pub fn overlaps(self, other: Live) -> bool {
+        self.trace == other.trace && self.from <= other.to && other.from <= self.to
+    }
 }
 
 /// A run of events along which slots name values, one after another. See Note [Value numbering].
@@ -562,6 +581,15 @@ ascent::ascent! {
     joined(*output, *input) <-- copy(b, i, from, to), let after = *i + 1, segment(b, to, after, _, output), segment(b, from, start, last, input), if start <= i && i <= last;
     value(*output, *first) <-- joined(output, input), value(input, first);
     value(*input, *first) <-- joined(output, input), value(output, first);
+    // Where each value starts along its trace, and where it is read there: at a read of a slot
+    // naming it, and at the trace's end if a slot naming it there is read by the block the trace
+    // goes on into.
+    relation born(u32, usize, (usize, usize));
+    born(*value, *t, *from) <-- begins(line, _, from, value), if let Line::Trace(t) = line;
+    relation read_at(u32, usize, (usize, usize));
+    read_at(*value, *t, (*k, *i)) <-- trace(t, k, b), read(b, i, slot), limit(b, l), if i < l, segment(b, slot, first, last, value), if first <= i && i <= last;
+    read_at(*value, *t, (*k, *e)) <-- trace(t, k, b), !step(b, _), next(b, n), end(b, e), future_read(n, reads),
+        segment(b, slot, first, last, value), if first <= e && e <= last && reads.contains(*slot);
 }
 
 
@@ -728,7 +756,25 @@ impl Region {
         for block in &mut numbers {
             block.sort_unstable_by_key(|number| (number.slot, number.start));
         }
-        HotPath { next, ends, future, numbers }
+        // Each place in a trace by the residual its event is of, so that an op's inputs are live at
+        // the same time as its outputs.
+        let residual = |trace: usize, (k, event): (usize, usize)| {
+            let firsts = &self.blocks[traces[trace][k]].firsts;
+            (k, firsts[..firsts.len() - 1].partition_point(|&first| first <= event).saturating_sub(1))
+        };
+        let mut live: HashMap<u32, Live, FxBuildHasher> = HashMap::default();
+        for &(value, trace, at) in &program.read_at {
+            let at = residual(trace, at);
+            let entry = live.entry(first_of[&value]).or_insert(Live { trace, from: at, to: at });
+            entry.to = entry.to.max(at);
+        }
+        // A value starts at the event after the one making it, which is of the residual making it.
+        for &(value, trace, (k, event)) in &program.born {
+            if let Some(entry) = live.get_mut(&first_of[&value]) {
+                entry.from = entry.from.min(residual(trace, (k, event.saturating_sub(1))));
+            }
+        }
+        HotPath { next, ends, future, numbers, live }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest
@@ -770,13 +816,19 @@ mod tests {
                         Event::Edge(target) => Some((target, weight(b) + weight(target))),
                         _ => None,
                     }).collect();
-                    Block { events: events.to_vec(), weight: weight(b), weights, id: b, ran: true, ..Block::default() }
+                    Block { events: events.to_vec(), weight: weight(b), weights, id: b, ran: true, firsts: residuals(events), ..Block::default() }
                 })
                 .collect(),
         )
     }
 
     use Event::{Edge as E, Flush as F, Read as R, Write as W};
+
+    /// The first event of each residual of a block whose `events` are each of a residual of their
+    /// own.
+    fn residuals(events: &[Event]) -> Vec<usize> {
+        (0..=events.len()).collect()
+    }
 
     const POLICIES: [Policy; 3] = [Policy::SingleBlock, Policy::Unidirectional, Policy::Bidirectional];
 
@@ -1026,7 +1078,7 @@ mod tests {
     fn slots_name_values() {
         // 0 reads 0, copies it to 1, reads 1, writes 0, flushes, then reads 1, 2 and 3.
         let events = vec![R(0), W(1), R(1), W(0), F, R(1), R(2), R(3)];
-        let block = Block { events, ran: true, copies: vec![(1, 0, 1)], classes: vec![None, None, Some(9), Some(9)], ..Block::default() };
+        let block = Block { firsts: residuals(&events), events, ran: true, copies: vec![(1, 0, 1)], classes: vec![None, None, Some(9), Some(9)], ..Block::default() };
         let r = Region::new(vec![block]);
         let numbers = &r.hot_path(&r.traces(Policy::Unidirectional)).numbers[0];
         let ranges: Vec<(usize, usize, usize)> = numbers.iter().map(|number| (number.slot, number.start, number.last)).collect();
@@ -1116,7 +1168,7 @@ mod tests {
     #[test]
     fn a_cold_edge_back_heads_no_loop() {
         // 0 -> 1 -> 2, and 2 back to 1, which reads slot 3, only cold.
-        let block = |id: usize, events: &[Event], weights: &[(usize, u64)]| Block { events: events.to_vec(), weight: 1, weights: weights.iter().copied().collect(), id, ran: true, ..Block::default() };
+        let block = |id: usize, events: &[Event], weights: &[(usize, u64)]| Block { events: events.to_vec(), weight: 1, weights: weights.iter().copied().collect(), id, ran: true, firsts: residuals(events), ..Block::default() };
         let r = Region::new(vec![block(0, &[E(1)], &[(1, 10)]), block(1, &[R(3), E(2)], &[(2, 10)]), block(2, &[E(1)], &[(1, 0)])]);
         assert_eq!(r.loop_headers().count(), 0);
     }
@@ -1166,7 +1218,7 @@ mod tests {
                     for _ in 0..rng.below(3) {
                         events.push(Event::Edge(rng.below(n)));
                     }
-                    Block { events, weight: rng.below(3) as u64 * 20, weights: SmallVec::new(), id: b, ran: rng.below(4) != 0, ..Block::default() }
+                    Block { firsts: residuals(&events), events, weight: rng.below(3) as u64 * 20, weights: SmallVec::new(), id: b, ran: rng.below(4) != 0, ..Block::default() }
                 })
                 .collect();
             // The spanning tree: every block's parent jumps to it somewhere.
@@ -1175,6 +1227,7 @@ mod tests {
                 let parent = rng.below(b);
                 let at = rng.below(blocks[parent].events.len() + 1);
                 blocks[parent].events.insert(at, Event::Edge(b));
+                blocks[parent].firsts = residuals(&blocks[parent].events);
             }
             // Each edge's weight, at random.
             for block in &mut blocks {
@@ -1218,7 +1271,7 @@ mod tests {
                         weights.push((target, rng.below(100) as u64));
                     }
                 }
-                Block { events, weight: rng.below(100) as u64, weights, id: b, ran: true, ..Block::default() }
+                Block { firsts: residuals(&events), events, weight: rng.below(100) as u64, weights, id: b, ran: true, ..Block::default() }
             })
             .collect()
     }
