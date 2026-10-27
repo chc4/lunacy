@@ -1,10 +1,14 @@
 //! Planning a region's window: which value each register is wanted to hold before each window op,
 //! trace by trace. See Note [Window planning].
 
+use std::collections::HashMap;
+use std::rc::Rc;
+
+use rustc_hash::FxBuildHasher;
 use smallvec::SmallVec;
 
 use crate::bitset::BitSet;
-use crate::trace::{At, Event, HotPath, Number, Region, Slots};
+use crate::trace::{At, Event, FutureUse, Hint, HotPath, Number, Region, Slots};
 use crate::window::WINDOW;
 use crate::window_alloc::{Cache, Framed, Placement, RENAME};
 
@@ -22,15 +26,18 @@ use crate::window_alloc::{Cache, Framed, Placement, RENAME};
 // value the run displaces moves to a free register. An emitted op's output goes in a register its
 // value is wanted in, else a free one, and its inputs stay where they are wanted, else go into
 // free registers. A `Move` is a rename, which needs its value in some register, as does a guard.
-// A value wanted in a register no other takes goes into a free one, the one a hint of a slot
-// naming it gives first. With none free, the value next used last is wanted no longer.
+// A value wanted in a register no other takes goes into a free one, the one its hint gives first.
+// With none free, the value next used last is wanted no longer.
+//
+// A value's hint is the register its future-use cell keeps it in. A cell no register is given yet
+// gets the first its value is wanted in, wherever the pass wants it, so that going up a loop's
+// trace the values its back edge wants keep the registers the back edge wants them in, as far as
+// the ops let them.
 //
 // What is wanted before each op is its placement, and at a block's start its entry window. A
 // block's code after its jump into the next block of its trace is its cold path, planned the same
-// way from nothing wanted. At a trace's head, the hints of its future use that no trace has set yet
-// get the registers their values are wanted in. A loop's header has dirty the values its back
-// edges bring written, and wants each of them it doesn't already, in its hint's register if that
-// is free.
+// way from nothing wanted. A loop's header has dirty the values its back edges bring written, and
+// wants each of them it doesn't already, in its hint's register if that is free.
 
 /// A residual as planning sees it.
 pub enum Step<'a> {
@@ -86,7 +93,19 @@ const LATER: usize = usize::MAX;
 pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Step>]) -> Vec<BlockPlan> {
     let headers: Vec<usize> = region.loop_headers().collect();
     let mut plans: Vec<Option<BlockPlan>> = (0..region.blocks.len()).map(|_| None).collect();
-    let mut planner = Planner { region, hot, steps, clock: LATER };
+    // Each value's future-use cells, by the slots naming it at the start of a block it is in.
+    let mut cells: HashMap<u32, SmallVec<[Rc<Hint>; 2]>, FxBuildHasher> = HashMap::default();
+    for (b, future) in hot.future.iter().enumerate() {
+        let start = At { numbers: &hot.numbers[b], event: 0 };
+        for (slot, hint) in &future.hints {
+            let Some(value) = start.value(*slot) else { continue };
+            let of = cells.entry(value).or_default();
+            if !of.iter().any(|cell| Rc::ptr_eq(cell, hint)) {
+                of.push(hint.clone());
+            }
+        }
+    }
+    let mut planner = Planner { region, hot, steps, cells, clock: LATER };
     for t in region.visiting_order(traces) {
         planner.trace(&traces[t], &headers, &mut plans);
     }
@@ -97,6 +116,7 @@ struct Planner<'a, 'op> {
     region: &'a Region,
     hot: &'a HotPath,
     steps: &'a [Vec<Step<'op>>],
+    cells: HashMap<u32, SmallVec<[Rc<Hint>; 2]>, FxBuildHasher>,
     /// The step being planned, counted down from the region's last.
     clock: usize,
 }
@@ -110,7 +130,7 @@ impl<'a, 'op> Planner<'a, 'op> {
     fn trace(&mut self, trace: &[usize], headers: &[usize], plans: &mut [Option<BlockPlan>]) {
         let last = *trace.last().expect("a trace has a block");
         let mut wants = self.start(last, plans);
-        for (i, &b) in trace.iter().enumerate().rev() {
+        for &b in trace.iter().rev() {
             let firsts = &self.region.blocks[b].firsts;
             let count = firsts.len() - 1;
             let mut placed = vec![None; count];
@@ -125,13 +145,6 @@ impl<'a, 'op> Planner<'a, 'op> {
             }
             let start = self.at(b, 0);
             let future = &self.hot.future[b];
-            if i == 0 {
-                for (slot, hint) in &future.hints {
-                    if hint.register.get().is_none() && let Some(value) = start.value(*slot) {
-                        hint.register.set(holding(&wants, value));
-                    }
-                }
-            }
             let mut dirty = Slots::default();
             if headers.contains(&b) {
                 for (slot, hint) in future.hints.iter().filter(|(_, hint)| hint.written.get()) {
@@ -164,21 +177,32 @@ impl<'a, 'op> Planner<'a, 'op> {
                 for reg in 0..WINDOW {
                     let Some(value) = plan.entry[reg] else { continue };
                     wants[reg] = there.named(value).find_map(|slot| here.value(slot)).map(|value| Want { value, next: LATER });
+                    if let Some(want) = wants[reg] {
+                        self.claim(want.value, reg);
+                    }
                 }
             }
             None => {
+                // Its cells are its slots', as it may be numbered apart from the trace.
                 let future = &self.hot.future[next];
-                let mut unhinted: SmallVec<[u32; WINDOW]> = SmallVec::new();
+                let mut unhinted: SmallVec<[(usize, u32); WINDOW]> = SmallVec::new();
                 for slot in future.reads.iter() {
                     let Some(value) = here.value(slot) else { continue };
-                    match hint(future, slot) {
-                        Some(reg) if wants[reg].is_none() => wants[reg] = Some(Want { value, next: LATER }),
-                        _ => unhinted.push(value),
+                    match cell(future, slot).and_then(|cell| cell.register.get()) {
+                        Some(reg) if wants[reg].is_none() => {
+                            wants[reg] = Some(Want { value, next: LATER });
+                            self.claim(value, reg);
+                        }
+                        _ => unhinted.push((slot, value)),
                     }
                 }
-                for value in unhinted {
+                for (slot, value) in unhinted {
                     if holding(&wants, value).is_none() && let Some(reg) = (0..WINDOW).find(|&reg| wants[reg].is_none()) {
                         wants[reg] = Some(Want { value, next: LATER });
+                        self.claim(value, reg);
+                        if let Some(cell) = cell(future, slot) && cell.register.get().is_none() {
+                            cell.register.set(Some(reg));
+                        }
                     }
                 }
             }
@@ -226,16 +250,17 @@ impl<'a, 'op> Planner<'a, 'op> {
                 for i in (0..slots.len()).filter(|&i| accesses[i].reads()) {
                     wants[skip + i] = Some(Want { value: input(i), next: now });
                     refresh(wants, input(i), now);
+                    self.claim(input(i), skip + i);
                 }
                 for want in moved {
-                    self.place(b, before, wants, want, &run);
+                    self.place(wants, want, &run);
                 }
                 Some(skip as u8)
             }
             Step::Move(op) => {
                 let value = before.value(op.slots()[0]).expect("an input the value numbering names");
                 assert_eq!(after.value(op.slots()[1]), Some(value), "a move whose output the value numbering doesn't join to its input");
-                self.place(b, before, wants, Want { value, next: now }, &[]);
+                self.place(wants, Want { value, next: now }, &[]);
                 Some(RENAME as u8)
             }
             Step::Emitted(op) => {
@@ -251,7 +276,9 @@ impl<'a, 'op> Planner<'a, 'op> {
                                 *want = None;
                             }
                         }
-                        reg.unwrap_or_else(|| room(wants, &[]))
+                        let reg = reg.unwrap_or_else(|| room(wants, &[]));
+                        self.claim(value, reg);
+                        reg
                     }
                     None => 0,
                 };
@@ -261,9 +288,10 @@ impl<'a, 'op> Planner<'a, 'op> {
                     let shares = writes.first().is_some_and(|&w| slots[w] == slots[i]) && wants[out].is_none();
                     if shares && holding(wants, value).is_none() {
                         wants[out] = Some(Want { value, next: now });
+                        self.claim(value, out);
                     } else {
                         let taken: &[usize] = if writes.is_empty() { &[] } else { &[out] };
-                        self.place(b, before, wants, Want { value, next: now }, taken);
+                        self.place(wants, Want { value, next: now }, taken);
                     }
                     assert!(holding(wants, value).is_some(), "an emitted op's input with no register");
                 }
@@ -272,7 +300,7 @@ impl<'a, 'op> Planner<'a, 'op> {
             Step::Other => {
                 for event in &self.region.blocks[b].events[firsts[off]..firsts[off + 1]] {
                     if let &Event::Read(slot) = event && let Some(value) = before.value(slot) {
-                        self.place(b, before, wants, Want { value, next: now }, &[]);
+                        self.place(wants, Want { value, next: now }, &[]);
                     }
                 }
                 None
@@ -289,19 +317,17 @@ impl<'a, 'op> Planner<'a, 'op> {
     }
 
     /// Want `want` in a register, unless one has it already, other than those of `taken`: the one
-    /// a hint of a slot naming it at `before` gives if it is free, else any free one, else the one
-    /// whose value is next used last, unless that is `want`'s.
-    fn place(&self, b: usize, before: At, wants: &mut Wants, want: Want, taken: &[usize]) {
+    /// its hint gives if it is free, else any free one, else the one whose value is next used last,
+    /// unless that is `want`'s.
+    fn place(&self, wants: &mut Wants, want: Want, taken: &[usize]) {
         if holding(wants, want.value).is_some() {
             refresh(wants, want.value, want.next);
             return;
         }
         let free = |reg: &usize| !taken.contains(reg) && wants[*reg].is_none();
-        let future = &self.hot.future[b];
-        let reg = before
-            .named(want.value)
-            .filter_map(|slot| hint(future, slot))
-            .find(free)
+        let reg = self
+            .hint(want.value)
+            .filter(free)
             .or_else(|| (0..WINDOW).find(free))
             .or_else(|| {
                 let last = (0..WINDOW).filter(|reg| !taken.contains(reg)).max_by_key(|&reg| wants[reg].map(|want| want.next))?;
@@ -309,13 +335,26 @@ impl<'a, 'op> Planner<'a, 'op> {
             });
         if let Some(reg) = reg {
             wants[reg] = Some(want);
+            self.claim(want.value, reg);
+        }
+    }
+
+    /// The register `value`'s cells keep it in, if one has one.
+    fn hint(&self, value: u32) -> Option<usize> {
+        self.cells.get(&value)?.iter().find_map(|cell| cell.register.get())
+    }
+
+    /// `value` is wanted in `reg`: each of its cells no register is given yet gets it.
+    fn claim(&self, value: u32, reg: usize) {
+        for cell in self.cells.get(&value).into_iter().flatten().filter(|cell| cell.register.get().is_none()) {
+            cell.register.set(Some(reg));
         }
     }
 }
 
-/// The register a hint of `future`'s gives `slot`, if it has one.
-fn hint(future: &crate::trace::FutureUse, slot: usize) -> Option<usize> {
-    future.hints.iter().find(|(s, _)| *s == slot).and_then(|(_, hint)| hint.register.get())
+/// `future`'s cell of `slot`, if it has one.
+fn cell(future: &FutureUse, slot: usize) -> Option<&Rc<Hint>> {
+    future.hints.iter().find(|(s, _)| *s == slot).map(|(_, hint)| hint)
 }
 
 /// A register `wants` has `value` in.
