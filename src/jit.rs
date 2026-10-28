@@ -2672,8 +2672,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // for `just trace-sql`.
         #[cfg(feature = "tracing")]
         {
-            // How often its window and emitted ops make a value only the next residual along its
-            // line reads.
+            // How often its window and emitted ops make a value the next residual along its line
+            // reads, and one only that residual reads.
             let mut probe = crate::trace::AccumulatorProbe::default();
             for (b, block) in region.blocks.iter().enumerate() {
                 let count = block.firsts.len() - 1;
@@ -2701,6 +2701,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             crate::tracing::instant("jit", "accumulator", &[
                 ("region", entry.0.into()),
                 ("made", weighed(&mut probe.made.iter().map(|&(_, b, _)| b)).into()),
+                ("chained", weighed(&mut probe.read_next.iter().map(|&(_, b)| b)).into()),
                 ("accumulated", weighed(&mut probe.accumulated.iter().map(|&(_, b)| b)).into()),
             ]);
         }

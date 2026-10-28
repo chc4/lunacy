@@ -716,9 +716,9 @@ ascent::ascent! {
         segment(b, slot, first, last, from), if first <= i && i <= last, segment(t, slot, 0, _, to);
 }
 
-// The values a window or emitted op makes that only the residual after it along its line reads,
-// which an accumulator, a register the op writes and the next reads, could hold without a window
-// register, for `just trace-sql`. Blocks and residuals are by index, and values by their numbers.
+// The values a window or emitted op makes that the residual after it along its line reads, which
+// it could pass in an accumulator, a register the op writes and the next reads, and those only that
+// residual reads, which an accumulator could hold without a window register, for `just trace-sql`. Blocks and residuals are by index, and values by their numbers.
 // `follows(b, r, c, s)` is that residual `s` of block `c` comes after residual `r` of block `b`.
 #[cfg(feature = "tracing")]
 ascent::ascent! {
@@ -729,12 +729,12 @@ ascent::ascent! {
     relation follows(usize, usize, usize, usize);
     relation made(u32, usize, usize);
     made(*value, *b, *r) <-- op(b, r), writes(b, r, value);
-    relation read_next(u32);
-    read_next(*value) <-- made(value, b, r), follows(b, r, c, s), reads(c, s, value);
+    relation read_next(u32, usize);
+    read_next(*value, *b) <-- made(value, b, r), follows(b, r, c, s), reads(c, s, value);
     relation read_elsewhere(u32);
     read_elsewhere(*value) <-- made(value, b, r), reads(c, s, value), !follows(b, r, c, s);
     relation accumulated(u32, usize);
-    accumulated(*value, *b) <-- made(value, b, _), read_next(value), !read_elsewhere(value);
+    accumulated(*value, *b) <-- read_next(value, b), !read_elsewhere(value);
 }
 
 
