@@ -51,7 +51,10 @@ use crate::window_alloc::{Cache, Framed, Placement, RENAME};
 // the hot path. What a block's entry holds is its future reads, and at a loop's header the values
 // its back edges bring written too, each in its cell's register: a loop's header assigns those it
 // hasn't, and a trace going on into a block not planned yet starts from them, so that both ends of
-// a loop agree whichever is planned first.
+// a loop agree on what they hold whichever is planned first. A trace's start gives no cell a
+// register: a loop's cells get theirs where the pass first places its values going up the loop, as
+// its ops' runs allow, and a back edge whose start's registers differ is resolved by a parallel
+// move.
 
 /// A residual as planning sees it.
 pub enum Step<'a> {
@@ -188,7 +191,7 @@ impl<'a, 'op> Planner<'a, 'op> {
                 self.step(b, off, &mut state, &mut placed);
             }
             if self.headers.contains(&b) {
-                self.enter(&mut state, b, self.at(b, 0));
+                self.enter(&mut state, b, self.at(b, 0), true);
             }
             plans[b] = Some(BlockPlan {
                 entry: state.placement(),
@@ -216,7 +219,7 @@ impl<'a, 'op> Planner<'a, 'op> {
                     }
                 }
             }
-            None => self.enter(&mut state, next, here),
+            None => self.enter(&mut state, next, here, false),
         }
         state
     }
@@ -224,8 +227,9 @@ impl<'a, 'op> Planner<'a, 'op> {
     /// Assign what block `b`'s entry holds that `state` doesn't, its values as `at` names them: its
     /// future reads, and at a loop's header the values its back edges bring written, each in its
     /// cell's register if that is free, else in another free one, which a cell no register is given
-    /// yet gets. Its cells are its slots', as `at` may be of another block, numbered apart from it.
-    fn enter(&self, state: &mut Assignment, b: usize, at: At) {
+    /// yet gets if `fills`. Its cells are its slots', as `at` may be of another block, numbered apart
+    /// from it.
+    fn enter(&self, state: &mut Assignment, b: usize, at: At, fills: bool) {
         let future = &self.hot.future[b];
         let header = self.headers.contains(&b);
         let mut unhinted: SmallVec<[(&Rc<Hint>, u32); WINDOW]> = SmallVec::new();
@@ -235,14 +239,14 @@ impl<'a, 'op> Planner<'a, 'op> {
                 continue;
             }
             match cell.register.get() {
-                Some(reg) if state.free(reg) => self.assign(state, reg, value, LATER),
+                Some(reg) if state.free(reg) => self.give(state, reg, value, LATER, fills),
                 _ => unhinted.push((cell, value)),
             }
         }
         for (cell, value) in unhinted {
             if state.register(value).is_none() && let Some(reg) = self.free(state, &[], value) {
-                self.assign(state, reg, value, LATER);
-                if cell.register.get().is_none() {
+                self.give(state, reg, value, LATER, fills);
+                if fills && cell.register.get().is_none() {
                     cell.register.set(Some(reg));
                 }
             }
@@ -404,9 +408,15 @@ impl<'a, 'op> Planner<'a, 'op> {
     /// `value` is assigned `reg`, next used at `next`. Each of its cells no register is given yet
     /// gets it.
     fn assign(&self, state: &mut Assignment, reg: usize, value: u32, next: usize) {
+        self.give(state, reg, value, next, true);
+    }
+
+    /// `value` is assigned `reg`, next used at `next`, its cells no register is given yet getting
+    /// it if `fills`.
+    fn give(&self, state: &mut Assignment, reg: usize, value: u32, next: usize, fills: bool) {
         assert!(state.free(reg) && state.register(value).is_none(), "one value to a register");
         state.0[reg] = Some((value, next));
-        for cell in self.cells.get(&value).into_iter().flatten().filter(|cell| cell.register.get().is_none()) {
+        for cell in self.cells.get(&value).into_iter().flatten().filter(|cell| fills && cell.register.get().is_none()) {
             cell.register.set(Some(reg));
         }
     }
