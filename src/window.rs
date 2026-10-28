@@ -52,10 +52,10 @@
 // A window op's operands are whole `LBoxed` values held in the register window:
 // `WINDOW` registers, passed between stencils as the scalar params `w0..w7`. An
 // op always runs on a contiguous run of the window: operand `i`, in the order
-// the op declares its operands, is register `SKIP + i`, and
-// `Window::stencil(skip)` is the instance for that `SKIP`. The order is the op's
-// choice (e.g. its output last, where the next op can start); the allocator
-// handles any.
+// the op declares its operands, is register `SKIP + i`, unless it is in the
+// accumulator (Note [Accumulator]), and `Window::stencil(skip)` is the instance
+// for that `SKIP`. The order is the op's choice (e.g. its output last, where the
+// next op can start); the allocator handles any.
 // An op's inputs are read-only and only its outputs are written, so the
 // registers outside its run, and its inputs, keep their values. An op's body
 // must reach this frame's stack slots only through its operands: any of them
@@ -79,6 +79,18 @@
 // outputs written to them, no window), so resuming a block at any residual is
 // sound.
 
+// Note [Accumulator]
+// ~~~~~~~~~~~~~~~~~~
+// An op may take some of its operands in the accumulator, the window's last
+// register, rather than in its run: its other operands are a run from `SKIP`
+// below the accumulator. An op whose run is a single operand can then run
+// wherever that operand is, and a value one op leaves in the accumulator for
+// the next needs no register of its own. An input and an output may both be in
+// the accumulator, which the output overwrites; an input in the accumulator
+// keeps its value only if no output is there too. The stencils are the op's
+// own body, as for any `SKIP`, so the accumulator is only where the operands
+// are.
+
 use std::collections::HashMap;
 use std::rc::Rc;
 
@@ -95,6 +107,31 @@ use crate::Owner;
 /// `become` may be an indirect jump through the GOT, whose target LLVM loads
 /// into rax even when rax carries an argument, and that load stays in the copy.
 pub const WINDOW: usize = 8;
+/// The window register an op's operands in the accumulator are. See Note [Accumulator].
+pub const ACCUMULATOR: usize = WINDOW - 1;
+
+/// The window register operand `i` of an op whose operands `accumulated` are in the accumulator is
+/// at `skip`. See Note [Accumulator].
+pub const fn register(accumulated: &[usize], skip: usize, i: usize) -> usize {
+    let mut below = 0;
+    let mut j = 0;
+    while j < accumulated.len() {
+        if accumulated[j] == i {
+            return ACCUMULATOR;
+        }
+        if accumulated[j] < i {
+            below += 1;
+        }
+        j += 1;
+    }
+    skip + i - below
+}
+
+/// Whether an op with `arity` operands, those in `accumulated` in the accumulator, can run at
+/// `skip`: its run ends below the accumulator if it has any there, else in the window.
+pub const fn fits(accumulated: &[usize], arity: usize, skip: usize) -> bool {
+    skip + arity - accumulated.len() <= if accumulated.is_empty() { WINDOW } else { ACCUMULATOR }
+}
 /// Number of hole statics available to captures.
 pub const MAX_HOLES: usize = 5;
 /// The hole past the captures' holes, whose value is the address of the site's
@@ -285,6 +322,8 @@ pub trait Window: std::fmt::Debug {
     fn operands(&self) -> &[usize];
     /// Whether each operand is read (an input) or written (an output).
     fn accesses(&self) -> &'static [Access];
+    /// The operands in the accumulator, by index. See Note [Accumulator].
+    fn accumulated(&self) -> &'static [usize];
     /// Hole values, in `__lunacy_holeN` order.
     fn captures(&self) -> Captures;
     /// Number of operands: the op runs on `w[skip..skip + arity()]`.
@@ -382,7 +421,7 @@ impl dyn Window {
         let operands = self.operands().iter().zip(self.accesses()).enumerate();
         let mut w = [LBoxed::NIL; WINDOW];
         for (i, (slot, _)) in operands.clone().filter(|(_, (_, a))| a.reads()) {
-            w[i] = state.vals[state.base.wrapping_add(*slot)];
+            w[register(self.accumulated(), 0, i)] = state.vals[state.base.wrapping_add(*slot)];
         }
         let base = unsafe { state.vals.stack_ptr.as_non_null_ptr().add(state.base).as_ptr() };
         let before = w;
@@ -392,7 +431,7 @@ impl dyn Window {
             check::check(&*twin, owner, state, base, before, &w);
         }
         for (i, (slot, _)) in operands.filter(|(_, (_, a))| a.writes()) {
-            state.vals[state.base.wrapping_add(*slot)] = w[i];
+            state.vals[state.base.wrapping_add(*slot)] = w[register(self.accumulated(), 0, i)];
         }
     }
 }
@@ -537,7 +576,8 @@ pub struct Cells<'a> {
 ///   `SKIP + i`. An input is bound in the body as an `LBoxed` value, an output
 ///   (marked `out`) as `&mut LBoxed` to write the result to. The body must not
 ///   otherwise read or write this frame's stack slots (see Note [Register
-///   window]).
+///   window]). An operand marked `acc` is in the accumulator, and the others are
+///   the run (see Note [Accumulator]).
 ///
 /// `new(captures.., operands)` takes the operands' stack slots in the same
 /// order. See Note [Register window].
@@ -600,7 +640,7 @@ macro_rules! windowed {
     ) => {
         $crate::window::windowed!(@sort
             [frame $mem $(#[$meta])* $name, [$($cap : $cty),*], [$($cp : $cpt),*], |$owner, $state, $base| $body [] [] __tag []]
-            [] [] [] (0usize)
+            [] [] [] [] (0usize)
         );
     };
     (
@@ -615,7 +655,7 @@ macro_rules! windowed {
     ) => {
         $crate::window::windowed!(@sort
             [frame $mem $(#[$meta])* $name, [$($cap : $cty),*], [$($cp : $cpt),*], |$owner, $state, $base| $body [{ let () = $rejoin; 0 }] [rejoin] __tag []]
-            [] [] [] (0usize)
+            [] [] [] [] (0usize)
         );
     };
     (
@@ -629,7 +669,7 @@ macro_rules! windowed {
     ) => {
         $crate::window::windowed!(@sort
             [window $mem $(#[$meta])* $name, [$($cap : $cty),*], [$($cp : $cpt),*], |$owner, $state, $base| $body [] [guard] __tag [$($tag)?]]
-            [] [] [] (0usize) $($operands)*
+            [] [] [] [] (0usize) $($operands)*
         );
     };
     (
@@ -643,7 +683,7 @@ macro_rules! windowed {
     ) => {
         $crate::window::windowed!(@sort
             [window $mem $(#[$meta])* $name, [$($cap : $cty),*], [$($cp : $cpt),*], |$owner, $state, $base| $body [] [select] __tag [$($tag)?]]
-            [] [] [] (0usize) $($operands)*
+            [] [] [] [] (0usize) $($operands)*
         );
     };
     (
@@ -658,7 +698,7 @@ macro_rules! windowed {
     ) => {
         $crate::window::windowed!(@sort
             [window $mem $(#[$meta])* $name, [$($cap : $cty),*], [$($cp : $cpt),*], |$owner, $state, $base| $body [{ let () = $rejoin; 0 }] [rejoin] __tag [$($tag)?]]
-            [] [] [] (0usize) $($operands)*
+            [] [] [] [] (0usize) $($operands)*
         );
     };
     (
@@ -673,7 +713,7 @@ macro_rules! windowed {
     ) => {
         $crate::window::windowed!(@sort
             [window $mem $(#[$meta])* $name, [$($cap : $cty),*], [$($cp : $cpt),*], |$owner, $state, $base| $body [$($cold)?] [] __tag [$($tag)?]]
-            [] [] [] (0usize) $($operands)*
+            [] [] [] [] (0usize) $($operands)*
         );
     };
     // `code`, if the op has a second exit: a guard's or a select's. See Note
@@ -757,20 +797,23 @@ macro_rules! windowed {
     // Sort the operands into inputs and outputs, each with its window offset
     // and form (`f64` unboxed, see Note [Unboxed doubles]),
     // and their accesses in window order.
-    (@sort $decl:tt [$($in:tt)*] [$($out:tt)*] [$($acc:tt)*] ($i:expr) out f64 $op:ident $(, $($rest:tt)*)?) => {
-        $crate::window::windowed!(@sort $decl [$($in)*] [$($out)* ($op, $i, double)] [$($acc)* Write] ($i + 1) $($($rest)*)?);
+    (@sort $decl:tt [$($in:tt)*] [$($out:tt)*] [$($acc:tt)*] [$($accum:tt)*] ($i:expr) acc $($rest:tt)*) => {
+        $crate::window::windowed!(@sort $decl [$($in)*] [$($out)*] [$($acc)*] [$($accum)* ($i)] ($i) $($rest)*);
     };
-    (@sort $decl:tt [$($in:tt)*] [$($out:tt)*] [$($acc:tt)*] ($i:expr) f64 $op:ident $(, $($rest:tt)*)?) => {
-        $crate::window::windowed!(@sort $decl [$($in)* ($op, $i, double)] [$($out)*] [$($acc)* Read] ($i + 1) $($($rest)*)?);
+    (@sort $decl:tt [$($in:tt)*] [$($out:tt)*] [$($acc:tt)*] [$($accum:tt)*] ($i:expr) out f64 $op:ident $(, $($rest:tt)*)?) => {
+        $crate::window::windowed!(@sort $decl [$($in)*] [$($out)* ($op, $i, double)] [$($acc)* Write] [$($accum)*] ($i + 1) $($($rest)*)?);
     };
-    (@sort $decl:tt [$($in:tt)*] [$($out:tt)*] [$($acc:tt)*] ($i:expr) inout $op:ident $(, $($rest:tt)*)?) => {
-        $crate::window::windowed!(@sort $decl [$($in)*] [$($out)* ($op, $i, boxed)] [$($acc)* Update] ($i + 1) $($($rest)*)?);
+    (@sort $decl:tt [$($in:tt)*] [$($out:tt)*] [$($acc:tt)*] [$($accum:tt)*] ($i:expr) f64 $op:ident $(, $($rest:tt)*)?) => {
+        $crate::window::windowed!(@sort $decl [$($in)* ($op, $i, double)] [$($out)*] [$($acc)* Read] [$($accum)*] ($i + 1) $($($rest)*)?);
     };
-    (@sort $decl:tt [$($in:tt)*] [$($out:tt)*] [$($acc:tt)*] ($i:expr) out $op:ident $(, $($rest:tt)*)?) => {
-        $crate::window::windowed!(@sort $decl [$($in)*] [$($out)* ($op, $i, boxed)] [$($acc)* Write] ($i + 1) $($($rest)*)?);
+    (@sort $decl:tt [$($in:tt)*] [$($out:tt)*] [$($acc:tt)*] [$($accum:tt)*] ($i:expr) inout $op:ident $(, $($rest:tt)*)?) => {
+        $crate::window::windowed!(@sort $decl [$($in)*] [$($out)* ($op, $i, boxed)] [$($acc)* Update] [$($accum)*] ($i + 1) $($($rest)*)?);
     };
-    (@sort $decl:tt [$($in:tt)*] [$($out:tt)*] [$($acc:tt)*] ($i:expr) $op:ident $(, $($rest:tt)*)?) => {
-        $crate::window::windowed!(@sort $decl [$($in)* ($op, $i, boxed)] [$($out)*] [$($acc)* Read] ($i + 1) $($($rest)*)?);
+    (@sort $decl:tt [$($in:tt)*] [$($out:tt)*] [$($acc:tt)*] [$($accum:tt)*] ($i:expr) out $op:ident $(, $($rest:tt)*)?) => {
+        $crate::window::windowed!(@sort $decl [$($in)*] [$($out)* ($op, $i, boxed)] [$($acc)* Write] [$($accum)*] ($i + 1) $($($rest)*)?);
+    };
+    (@sort $decl:tt [$($in:tt)*] [$($out:tt)*] [$($acc:tt)*] [$($accum:tt)*] ($i:expr) $op:ident $(, $($rest:tt)*)?) => {
+        $crate::window::windowed!(@sort $decl [$($in)* ($op, $i, boxed)] [$($out)*] [$($acc)* Read] [$($accum)*] ($i + 1) $($($rest)*)?);
     };
     // An operand of form `boxed` or `double`: its type, reading it from the
     // window `w` or its paired XMM registers `x` at `at`, writing it there, the
@@ -794,7 +837,7 @@ macro_rules! windowed {
     (@double double) => { true };
     (@sort
         [$kind:ident $mem:ident $(#[$meta:meta])* $name:ident, [$($cap:ident : $cty:ty),*], [$($cp:ident : $cpt:ty),*], |$owner:ident, $state:ident, $base:ident| $body:block [$($cold:block)?] [$($guard:ident)?] $tagp:ident $tagl:tt]
-        [$(($in:ident, $ii:expr, $if:ident))*] [$(($out:ident, $oi:expr, $of:ident))*] [$($acc:ident)*] ($arity:expr)
+        [$(($in:ident, $ii:expr, $if:ident))*] [$(($out:ident, $oi:expr, $of:ident))*] [$($acc:ident)*] [$($accum:tt)*] ($arity:expr)
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone)]
@@ -808,6 +851,7 @@ macro_rules! windowed {
         impl<$(const $cp: $cpt),*> $name<$($cp),*> {
             pub const ARITY: usize = $arity;
             const ACCESSES: &'static [$crate::window::Access] = &[$($crate::window::Access::$acc),*];
+            const ACCUMULATED: &'static [usize] = &[$($accum),*];
             const FITS: () = assert!(Self::ARITY <= $crate::window::WINDOW, "more operands than window registers");
 
             /// `operands`: the operands' stack slots, in window order.
@@ -884,10 +928,10 @@ macro_rules! windowed {
                     x: &mut [f64; $crate::window::WINDOW],
                     skip: usize,
                 ) -> bool {
-                    $( let $in = $crate::window::windowed!(@get $if, w, x, skip + $ii); )*
-                    $( let mut $out = $crate::window::windowed!(@get $of, w, x, skip + $oi); )*
+                    $( let $in = $crate::window::windowed!(@get $if, w, x, $crate::window::register(Self::ACCUMULATED, skip, $ii)); )*
+                    $( let mut $out = $crate::window::windowed!(@get $of, w, x, $crate::window::register(Self::ACCUMULATED, skip, $oi)); )*
                     let taken = unsafe { Self::__run_taken($($cap,)* owner, state, base, tag, $($in,)* $(&mut $out,)*) };
-                    $( $crate::window::windowed!(@put $of, w, x, skip + $oi, $out); )*
+                    $( $crate::window::windowed!(@put $of, w, x, $crate::window::register(Self::ACCUMULATED, skip, $oi), $out); )*
                     taken
                 }
             );
@@ -905,10 +949,10 @@ macro_rules! windowed {
                 x: &mut [f64; $crate::window::WINDOW],
                 skip: usize,
             ) -> usize {
-                $( let $in = $crate::window::windowed!(@get $if, w, x, skip + $ii); )*
-                $( let mut $out = $crate::window::windowed!(@get $of, w, x, skip + $oi); )*
+                $( let $in = $crate::window::windowed!(@get $if, w, x, $crate::window::register(Self::ACCUMULATED, skip, $ii)); )*
+                $( let mut $out = $crate::window::windowed!(@get $of, w, x, $crate::window::register(Self::ACCUMULATED, skip, $oi)); )*
                 let exit = unsafe { Self::__run_cold($($cap,)* owner, state, base, tag, $($in,)* $(&mut $out,)*) };
-                $( $crate::window::windowed!(@put $of, w, x, skip + $oi, $out); )*
+                $( $crate::window::windowed!(@put $of, w, x, $crate::window::register(Self::ACCUMULATED, skip, $oi), $out); )*
                 exit
             }
 
@@ -925,10 +969,10 @@ macro_rules! windowed {
                 x: &mut [f64; $crate::window::WINDOW],
                 skip: usize,
             ) -> usize {
-                $( let $in = $crate::window::windowed!(@get $if, w, x, skip + $ii); )*
-                $( let mut $out = $crate::window::windowed!(@get $of, w, x, skip + $oi); )*
+                $( let $in = $crate::window::windowed!(@get $if, w, x, $crate::window::register(Self::ACCUMULATED, skip, $ii)); )*
+                $( let mut $out = $crate::window::windowed!(@get $of, w, x, $crate::window::register(Self::ACCUMULATED, skip, $oi)); )*
                 let exit = unsafe { Self::__run($($cap,)* owner, state, base, tag, $($in,)* $(&mut $out,)*) };
-                $( $crate::window::windowed!(@put $of, w, x, skip + $oi, $out); )*
+                $( $crate::window::windowed!(@put $of, w, x, $crate::window::register(Self::ACCUMULATED, skip, $oi), $out); )*
                 exit
             }
 
@@ -939,6 +983,7 @@ macro_rules! windowed {
             fn name(&self) -> &'static str { stringify!($name) }
             fn operands(&self) -> &[usize] { &self.operands }
             fn accesses(&self) -> &'static [$crate::window::Access] { Self::ACCESSES }
+            fn accumulated(&self) -> &'static [usize] { Self::ACCUMULATED }
             fn copies(&self) -> bool { $crate::window::windowed!(@copies $mem) }
             fn closure(&self) -> bool { $crate::window::windowed!(@closure $mem) }
             fn cells(&self) -> Option<$crate::window::Cells<'_>> { $crate::window::windowed!(@cells $mem, self) }
@@ -962,7 +1007,7 @@ macro_rules! windowed {
             }
             fn twin(&self) -> Option<std::rc::Rc<dyn $crate::window::Window>> { <Self as $crate::window::Twin>::twin(self) }
             fn stencil(&self, skip: usize) -> usize {
-                assert!(skip + Self::ARITY <= $crate::window::WINDOW, "{} at {skip} overruns the window", stringify!($name));
+                assert!($crate::window::fits(Self::ACCUMULATED, Self::ARITY, skip), "{} at {skip} overruns the window", stringify!($name));
                 Self::__stencil_at(skip)
             }
             fn next(&self) -> usize { Self::__next as *const () as usize }
@@ -974,7 +1019,7 @@ macro_rules! windowed {
             );
             $crate::window::windowed!(@if_cold [$($cold)?]
                 fn cold(&self, skip: usize) -> Option<usize> {
-                    assert!(skip + Self::ARITY <= $crate::window::WINDOW, "{} at {skip} overruns the window", stringify!($name));
+                    assert!($crate::window::fits(Self::ACCUMULATED, Self::ARITY, skip), "{} at {skip} overruns the window", stringify!($name));
                     Some(Self::__cold_at(skip))
                 }
                 fn to_cold(&self) -> Option<usize> { Some(Self::__to_cold as *const () as usize) }
@@ -987,10 +1032,10 @@ macro_rules! windowed {
                 w: &mut $crate::window::Regs<'src, 'intern>,
                 skip: usize,
             ) {
-                assert!(skip + Self::ARITY <= $crate::window::WINDOW, "{} at {skip} overruns the window", stringify!($name));
+                assert!($crate::window::fits(Self::ACCUMULATED, Self::ARITY, skip), "{} at {skip} overruns the window", stringify!($name));
                 // The window is boxed: unboxed inputs from it, and outputs back.
                 let mut x = [0.0f64; $crate::window::WINDOW];
-                $( $crate::window::windowed!(@unbox $if, w, x, skip + $ii); )*
+                $( $crate::window::windowed!(@unbox $if, w, x, $crate::window::register(Self::ACCUMULATED, skip, $ii)); )*
                 let exit = unsafe { Self::__window($(self.$cap,)* owner, state, base, $crate::lboxed::LBoxed::NUMBER_TAG, w, &mut x, skip) };
                 // The cold path's exit, if it takes it.
                 let exit = if exit == $crate::window::TO_COLD {
@@ -998,7 +1043,7 @@ macro_rules! windowed {
                 } else {
                     exit
                 };
-                $( w[skip + $oi] = $crate::window::windowed!(@to_stack $of, $crate::window::windowed!(@get $of, w, x, skip + $oi)); )*
+                $( w[$crate::window::register(Self::ACCUMULATED, skip, $oi)] = $crate::window::windowed!(@to_stack $of, $crate::window::windowed!(@get $of, w, x, $crate::window::register(Self::ACCUMULATED, skip, $oi))); )*
                 // An op that selects selects its exit; any other has only exit 0. See
                 // Note [Window exits].
                 let _ = exit;
@@ -1070,7 +1115,7 @@ macro_rules! windowed {
                 x6: f64,
                 x7: f64,
             ) {
-                if SKIP + Self::ARITY > $crate::window::WINDOW {
+                if !$crate::window::fits(Self::ACCUMULATED, Self::ARITY, SKIP) {
                     // Never used: `stencil(skip)` rejects such `skip`.
                     unsafe { core::hint::unreachable_unchecked() }
                 }
@@ -1208,7 +1253,7 @@ macro_rules! windowed {
                 x6: f64,
                 x7: f64,
                 ) {
-                    if SKIP + Self::ARITY > $crate::window::WINDOW {
+                    if !$crate::window::fits(Self::ACCUMULATED, Self::ARITY, SKIP) {
                         unsafe { core::hint::unreachable_unchecked() }
                     }
                     let mut w = [w0, w1, w2, w3, w4, w5, w6, w7];
@@ -2280,7 +2325,7 @@ mod check {
             unsafe { enter(exec, state, base, before, x) };
             // An unboxed output, boxed as the JIT boxes it.
             let (boxed, unboxed) = unsafe { (*c.out, *c.xout) };
-            let outputs = (0..op.arity()).filter(|&i| op.accesses()[i].writes() && op.doubles() & 1 << i != 0).fold(0u8, |m, i| m | 1 << i);
+            let outputs = (0..op.arity()).filter(|&i| op.accesses()[i].writes() && op.doubles().contains(i)).fold(0u8, |m, i| m | 1 << super::register(op.accumulated(), 0, i));
             let native: [u64; WINDOW] = core::array::from_fn(|i| if outputs & 1 << i != 0 { unboxed[i].wrapping_sub(LBoxed::NUMBER_TAG) } else { boxed[i] });
             let interp: [u64; WINDOW] = core::array::from_fn(|i| after[i].bits());
             assert_eq!(native, interp, "{}: copy&patched stencil disagrees with the interpreter", op.name());

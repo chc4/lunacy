@@ -10,7 +10,7 @@ use crate::bitset::BitSet;
 use crate::irc::Graph;
 use crate::trace::{At, HotPath, Number, Range, Region, Slots};
 use crate::window::WINDOW;
-use crate::window_alloc::{Cache, Framed, Placement, RENAME};
+use crate::window_alloc::{Cache, Framed, Op, Placement, RENAME};
 
 // Note [Window planning]
 // ~~~~~~~~~~~~~~~~~~~~~~
@@ -20,12 +20,14 @@ use crate::window_alloc::{Cache, Framed, Placement, RENAME};
 // same registers whichever edge it is entered by, and code generation moves a value only into an
 // op's run, or across an edge whose copy the coloring couldn't coalesce.
 //
-// A window op's operands are a run at its `SKIP`, chosen before the coloring, along each line in
-// order: the one with the most of its inputs where an earlier window op left them, then the one
-// whose run has the most registers earlier runs used, which long-lived values lose fewest
-// registers to, then the highest. The op overwrites its run's registers, so a value live across it
-// interferes with each
-// of them but its own operand's, if it is an input it only reads. Each input and output of the op
+// A window op's operands are a run at its `SKIP`, and those in the accumulator (Note
+// [Accumulator]). A run of one operand the op does not both read and write is wherever the
+// coloring puts its value, at any `SKIP` the op has a stencil at. Any other `SKIP` is chosen
+// before the coloring, along each line in order: the one with the most of its inputs where an
+// earlier window op left them, then the one whose run has the most registers earlier runs used,
+// which long-lived values lose fewest registers to, then the highest. The op overwrites its
+// operands' registers, so a value live across it interferes with each of them but its own
+// operand's, if it is an input and no output shares its register. Each input and output of the op
 // is a move to its operand's register, which coalescing removes when the value can have it. Each
 // copy an edge leaving its line makes is a move too, the most often run tried first.
 //
@@ -83,10 +85,21 @@ enum Node {
     At(usize, usize, u32),
 }
 
+/// The operand of a window op that is its run alone, if the op does not both read and write it:
+/// the op can run wherever that operand's value is. See Note [Window planning].
+fn alone(op: &Framed) -> Option<usize> {
+    let Op::Window(w) = op.op else { return None };
+    let mut run = (0..op.slots().len()).filter(|i| !w.accumulated().contains(i));
+    let i = run.next()?;
+    let access = op.op.accesses()[i];
+    (run.next().is_none() && !(access.reads() && access.writes())).then_some(i)
+}
+
 /// The `SKIP` each window op of `region` runs at, by its block and residual: the one with the most
 /// of its inputs where an earlier window op along its line left them, then with the most registers
-/// earlier runs along its line used, then the highest. `hots` is how many of each block's residuals
-/// are on its trace's line. See Note [Window planning].
+/// earlier runs along its line used, then the highest. An op whose run is one operand alone has
+/// the highest, for if its value has no register. `hots` is how many of each block's residuals are
+/// on its trace's line. See Note [Window planning].
 fn runs(region: &Region, traces: &[Vec<usize>], hots: &[usize], hot: &HotPath, steps: &[Vec<Step>]) -> HashMap<(usize, usize), usize, FxBuildHasher> {
     #[derive(Clone, Default)]
     struct Runs {
@@ -101,25 +114,27 @@ fn runs(region: &Region, traces: &[Vec<usize>], hots: &[usize], hot: &HotPath, s
             Step::Window(op, skips) | Step::Move(op, skips) => (op, skips),
             _ => return,
         };
+        if matches!(steps[b][off], Step::Window(..)) && alone(op).is_some() {
+            chosen.insert((b, off), *skips.iter().max().expect("a window op with a usable SKIP"));
+            return;
+        }
         let firsts = &region.blocks[b].firsts;
         let (before, after) = (At { numbers: &hot.numbers[b], event: firsts[off] }, At { numbers: &hot.numbers[b], event: firsts[off + 1] });
         let (slots, accesses) = (op.slots(), op.op.accesses());
         let inputs: SmallVec<[(usize, u32); WINDOW]> = (0..slots.len()).filter(|&i| accesses[i].reads()).filter_map(|i| Some((i, before.value(slots[i])?))).collect();
         let outputs: SmallVec<[(usize, u32); WINDOW]> = (0..slots.len()).filter(|&i| accesses[i].writes()).filter_map(|i| Some((i, after.value(slots[i])?))).collect();
-        let left = |skip: usize| inputs.iter().filter(|&&(i, value)| runs.left.get(&value) == Some(&(skip + i))).count();
-        let reused = |skip: usize| (skip..skip + slots.len()).filter(|&reg| runs.used[reg]).count();
-        let skip = skips
-            .iter()
-            .copied()
-            .filter(|&skip| skip + slots.len() <= WINDOW)
-            .max_by_key(|&skip| (left(skip), reused(skip), skip))
-            .expect("a window op with a usable SKIP");
-        let run = skip..skip + slots.len();
+        let left = |skip: usize| {
+            let run = op.run(skip);
+            inputs.iter().filter(|&&(i, value)| runs.left.get(&value) == Some(&run[i])).count()
+        };
+        let reused = |skip: usize| op.run(skip).iter().filter(|&&reg| runs.used[reg]).count();
+        let skip = skips.iter().copied().max_by_key(|&skip| (left(skip), reused(skip), skip)).expect("a window op with a usable SKIP");
+        let run = op.run(skip);
         runs.left.retain(|_, reg| !run.contains(reg));
         for &(i, value) in inputs.iter().chain(&outputs) {
-            runs.left.insert(value, skip + i);
+            runs.left.insert(value, run[i]);
         }
-        for reg in run {
+        for &reg in &run {
             runs.used[reg] = true;
         }
         chosen.insert((b, off), skip);
@@ -162,6 +177,15 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
     let skips = runs(region, traces, &hots, hot, steps);
     let skip = |b: usize, off: usize| skips[&(b, off)];
     let contains = |range: &Range, line: usize, place: (usize, usize)| range.line == line && range.from <= place && place <= range.to;
+    // The operand of a window op that is its run alone, and its value, if that has a register.
+    let alone_value = |b: usize, off: usize, spilled: &HashSet<u32, FxBuildHasher>| {
+        let Step::Window(op, _) = &steps[b][off] else { return None };
+        let i = alone(op)?;
+        let firsts = &region.blocks[b].firsts;
+        let event = if op.op.accesses()[i].writes() { firsts[off + 1] } else { firsts[off] };
+        let value = at(b, event).value(op.slots()[i])?;
+        (hot.ranges.contains_key(&value) && !spilled.contains(&value)).then_some((i, value))
+    };
 
     let mut spilled: HashSet<u32, FxBuildHasher> = HashSet::default();
     loop {
@@ -215,12 +239,19 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
             let firsts = &region.blocks[b].firsts;
             let weight = region.blocks[b].weight;
             for (off, step) in steps[b].iter().enumerate() {
-                let op = match step {
-                    Step::Window(op, _) => op,
-                    Step::Move(op, _) if at(b, firsts[off]).value(op.slots()[0]).is_some_and(|value| spilled.contains(&value)) => op,
+                let (op, skips) = match step {
+                    Step::Window(op, skips) => (op, skips),
+                    Step::Move(op, skips) if at(b, firsts[off]).value(op.slots()[0]).is_some_and(|value| spilled.contains(&value)) => (op, skips),
                     _ => continue,
                 };
-                let skip = skip(b, off);
+                let free = alone_value(b, off, &spilled);
+                if let Some((_, value)) = free {
+                    for reg in (0..WINDOW).filter(|reg| !skips.contains(reg)) {
+                        graph.add_edge(id[&Node::Value(value)], reg);
+                    }
+                }
+                let fixed = |i: usize| free.is_none_or(|(alone, _)| alone != i);
+                let regs = op.run(skip(b, off));
                 let (slots, accesses) = (op.slots(), op.op.accesses());
                 let input = |i: usize| at(b, firsts[off]).value(slots[i]);
                 let (here, place) = (line(b, off), places[b].1);
@@ -228,17 +259,18 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
                     if !range.across(here, place, off) {
                         continue;
                     }
-                    for i in 0..slots.len() {
-                        let kept = !accesses[i].writes() && nodes[node] == Node::Value(input(i).unwrap_or(u32::MAX));
+                    for i in (0..slots.len()).filter(|&i| fixed(i)) {
+                        let written = (0..slots.len()).any(|j| fixed(j) && regs[j] == regs[i] && accesses[j].writes());
+                        let kept = !written && nodes[node] == Node::Value(input(i).unwrap_or(u32::MAX));
                         if !kept {
-                            graph.add_edge(node, skip + i);
+                            graph.add_edge(node, regs[i]);
                         }
                     }
                 }
-                for (i, (&slot, access)) in slots.iter().zip(accesses).enumerate() {
+                for (i, (&slot, access)) in slots.iter().zip(accesses).enumerate().filter(|&(i, _)| fixed(i)) {
                     let value = if access.writes() { at(b, firsts[off + 1]).value(slot) } else { input(i) };
                     if let Some(&node) = value.and_then(|value| id.get(&Node::Value(value))) {
-                        moves.push((weight, node, skip + i));
+                        moves.push((weight, node, regs[i]));
                     }
                 }
             }
@@ -292,7 +324,10 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
                     .map(|(off, step)| {
                         let before = window(line(b, off), (k, 2 * off), Some((b, off)));
                         match step {
-                            Step::Window(..) => Some((skip(b, off) as u8, before)),
+                            Step::Window(..) => {
+                                let skip = alone_value(b, off, &spilled).map_or(skip(b, off), |(_, value)| coloring.colors[id[&Node::Value(value)]].expect("a value with a register"));
+                                Some((skip as u8, before))
+                            }
                             Step::Move(op, _) => match at(b, firsts[off]).value(op.slots()[0]) {
                                 Some(value) if spilled.contains(&value) => Some((skip(b, off) as u8, before)),
                                 _ => Some((RENAME as u8, before)),
@@ -349,6 +384,12 @@ mod tests {
     windowed!(copy Move, [], [], |owner, state, base| (a, out d) {
         *d = a;
     });
+    windowed!(Index, [], [], |owner, state, base| (t, acc k, acc out d) {
+        *d = LBoxed::from_number(crate::unchecked_unwrap(t.as_number()) + crate::unchecked_unwrap(k.as_number()));
+    });
+    windowed!(Store, [], [], |owner, state, base| (t, k, acc v) {
+        core::hint::black_box((t, k, v));
+    });
 
     /// A test emitted op, of a window op's operands and accesses.
     #[derive(Debug)]
@@ -383,6 +424,12 @@ mod tests {
     fn out(d: usize) -> Residual { Residual::Op(Box::new(Out::new(&[d]))) }
     fn test(a: usize) -> Residual { Residual::Op(Box::new(Test::new(&[a]))) }
     fn copy(a: usize, d: usize) -> Residual { Residual::Op(Box::new(Move::new(&[a, d]))) }
+    /// The `SKIP`s `w` can run at, as there are stencils at every one.
+    fn skips(w: &dyn Window) -> SmallVec<[usize; WINDOW]> {
+        (0..WINDOW).filter(|&skip| crate::window::fits(w.accumulated(), w.arity(), skip)).collect()
+    }
+    fn index(t: usize, k: usize, d: usize) -> Residual { Residual::Op(Box::new(Index::new(&[t, k, d]))) }
+    fn store(t: usize, k: usize, v: usize) -> Residual { Residual::Op(Box::new(Store::new(&[t, k, v]))) }
     fn emitted(a: usize, b: usize, d: usize) -> Residual { Residual::Emitted(Box::new(TestEmitted(Box::new(Bin::new(&[a, b, d]))))) }
 
     /// The region of `blocks`, entered at the first, each edge weighing as `weights` says and else
@@ -436,8 +483,8 @@ mod tests {
                 residuals
                     .iter()
                     .map(|res| match res {
-                        Residual::Op(w) if w.copies() => Step::Move(Framed::new(&**w, 0), (0..=WINDOW - w.operands().len()).collect()),
-                        Residual::Op(w) => Step::Window(Framed::new(&**w, 0), (0..=WINDOW - w.operands().len()).collect()),
+                        Residual::Op(w) if w.copies() => Step::Move(Framed::new(&**w, 0), skips(&**w)),
+                        Residual::Op(w) => Step::Window(Framed::new(&**w, 0), skips(&**w)),
                         Residual::Emitted(e) => Step::Emitted(Framed::emitted(&**e, 0)),
                         _ => Step::Other,
                     })
@@ -449,8 +496,8 @@ mod tests {
 
     /// Plan `blocks`, as `region` builds them, and generate their code's window moves as code
     /// generation does, which checks each op's plan and that no dirty value is dropped without a
-    /// store, that each plan has one register to a value, and that edges between consecutive
-    /// blocks of a trace keep the window. By edge, what its jump's transfer to its target's entry
+    /// store, that each plan has one register to a value, that each window op runs at a `SKIP` it
+    /// has a stencil at, and that edges between consecutive blocks of a trace keep the window. By edge, what its jump's transfer to its target's entry
     /// window emits.
     fn planned(blocks: &[Vec<Residual>], weights: &[((usize, usize), u64)], classes: &[Vec<Option<u32>>]) -> Vec<((usize, usize), SmallVec<[Emit; 16]>)> {
         let (region, steps) = region(blocks, weights, classes);
@@ -471,8 +518,9 @@ mod tests {
                     assert!(one_each(&want), "block {b}'s placement {off} has a value in two registers");
                 }
                 match (&steps[b][off], res) {
-                    (Step::Window(op, _) | Step::Move(op, _), _) => {
+                    (Step::Window(op, skips) | Step::Move(op, skips), _) => {
                         let (skip, want) = plan.placed[off].expect("a placed window op");
+                        assert!(skip as usize >= RENAME || skips.contains(&(skip as usize)), "block {b}'s op {off} at {skip}, which it has no stencil at");
                         alloc.planned(op, skip, &want);
                     }
                     (Step::Emitted(op), _) => {
@@ -576,14 +624,16 @@ mod tests {
                     let mut residuals: Vec<Residual> = Vec::new();
                     for _ in 0..rng.below(6) {
                         let (x, y, z) = (rng.below(6), rng.below(6), rng.below(6));
-                        residuals.push(match rng.below(8) {
+                        residuals.push(match rng.below(10) {
                             0 => bin(x, y, z),
                             1 => get(x, y),
                             2 => out(x),
                             3 => test(x),
                             4 => copy(x, y),
                             5 => emitted(x, y, z),
-                            6 if rng.below(3) == 0 => Residual::Flush,
+                            6 => index(x, y, z),
+                            7 => store(x, y, z),
+                            8 if rng.below(3) == 0 => Residual::Flush,
                             _ => Residual::Guard(x),
                         });
                     }

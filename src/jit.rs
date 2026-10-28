@@ -1559,7 +1559,7 @@ fn guarded_slot(res: &Residual) -> usize {
 /// skip is below `WINDOW`, the stencils there are, even for an op with no
 /// operands.
 fn usable_skips(stencils: &mut Stencils, w: &dyn Window) -> SmallVec<[usize; WINDOW]> {
-    (0..=(WINDOW - w.arity()).min(WINDOW - 1)).filter(|&skip| stencils.body(w, skip, 0).is_ok()).collect()
+    (0..WINDOW).filter(|&skip| crate::window::fits(w.accumulated(), w.arity(), skip) && stencils.body(w, skip, 0).is_ok()).collect()
 }
 
 /// The alignment of a loop header's code, which a loop's back edge enters on

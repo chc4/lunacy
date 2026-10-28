@@ -381,7 +381,7 @@ pub fn emit_setglobal(src: usize, k: usize) -> impl Coroutine<ResumeArg, Yield =
 
 // `GuardDynamic` tests: whether a `CType::Type(LType::Integer)` key, in a register or the
 // constant `k`, is in a table's array part. See Note [Dynamic guards].
-crate::window::windowed!(reads guard InArray, [], [], |owner, state, base| (table, key) {
+crate::window::windowed!(reads guard InArray, [], [], |owner, state, base| (table, acc key) {
     let LValue::Table(tab) = table.unbox() else { unreachable!() };
     integer_slot(key.as_int()) < tab.ro(owner).array.len()
 });
@@ -602,24 +602,24 @@ pub fn emit_gettable(a: usize, b: usize, c: usize) -> impl Coroutine<ResumeArg, 
                 None => yield YieldOp::Decided(false),
             };
             let chains = !(in_array == ResumeArg::Matched && (holds || held));
-            windowed!(reads GetTableArray, [k: i32], [], |owner, state, base| (table, out dest) {
+            windowed!(reads GetTableArray, [k: i32], [], |owner, state, base| (table, acc out dest) {
                 let LValue::Table(tab) = table.unbox() else { unreachable!() };
                 *dest = tab.ro(owner).array[integer_slot(k)];
             });
-            windowed!(reads GetTableInteger, [], [], |owner, state, base| (table, key, out dest) {
+            windowed!(reads GetTableInteger, [], [], |owner, state, base| (table, acc key, acc out dest) {
                 let LValue::Table(tab) = table.unbox() else { unreachable!() };
                 *dest = tab.ro(owner).array[integer_slot(key.as_int())];
             });
             // A load that may find nil takes its cold path on nil, the way on from
             // which looks the key up down the chain. See Note [Optimistic ops].
-            windowed!(reads GetTableArrayChain, [k: i32], [], |owner, state, base| (table, out dest) {
+            windowed!(reads GetTableArrayChain, [k: i32], [], |owner, state, base| (table, acc out dest) {
                 let LValue::Table(tab) = table.unbox() else { unreachable!() };
                 *dest = tab.ro(owner).array[integer_slot(k)];
                 dest.is_nil()
             } cold {
                 1
             });
-            windowed!(reads GetTableIntegerChain, [], [], |owner, state, base| (table, key, out dest) {
+            windowed!(reads GetTableIntegerChain, [], [], |owner, state, base| (table, acc key, acc out dest) {
                 let LValue::Table(tab) = table.unbox() else { unreachable!() };
                 *dest = tab.ro(owner).array[integer_slot(key.as_int())];
                 dest.is_nil()
@@ -911,7 +911,7 @@ pub fn emit_settable(a: usize, b: usize, c: usize) -> impl Coroutine<ResumeArg, 
             (true, Some(stored)) => Widen::Bit(stored),
         };
         if let (Some(Some(k)), ResumeArg::Matched) = (integer, &in_array) {
-            windowed!(writes SetTableArray, [k: i32], [W: Widen, N: bool], |owner, state, base| (table, value) {
+            windowed!(writes SetTableArray, [k: i32], [W: Widen, N: bool], |owner, state, base| (table, acc value) {
                 let LValue::Table(tab) = table.unbox() else { unreachable!() };
                 store_array::<W, N>(owner, &tab, integer_slot(k), value);
                 // Last. See Note [Write barriers].
@@ -947,7 +947,7 @@ pub fn emit_settable(a: usize, b: usize, c: usize) -> impl Coroutine<ResumeArg, 
                 yield YieldOp::Effect(Effect::ArrayStore(stored));
             }
         } else if let (Some(None), ResumeArg::Matched) = (integer, &in_array) {
-            windowed!(writes SetTableInteger, [], [W: Widen, N: bool], |owner, state, base| (table, key, value) {
+            windowed!(writes SetTableInteger, [], [W: Widen, N: bool], |owner, state, base| (table, key, acc value) {
                 let LValue::Table(tab) = table.unbox() else { unreachable!() };
                 store_array::<W, N>(owner, &tab, integer_slot(key.as_int()), value);
                 // Last. See Note [Write barriers].

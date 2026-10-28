@@ -669,9 +669,13 @@ impl<'a> Framed<'a> {
         &self.slots
     }
 
-    /// Its operands' registers at a run of the window at `skip`.
+    /// Its operands' registers at a run of the window at `skip`. See Note [Accumulator].
     pub fn run(&self, skip: usize) -> SmallVec<[usize; WINDOW]> {
-        (skip..skip + self.slots.len()).collect()
+        let accumulated = match self.op {
+            Op::Window(w) => w.accumulated(),
+            Op::Emitted(_) => &[],
+        };
+        (0..self.slots.len()).map(|i| crate::window::register(accumulated, skip, i)).collect()
     }
 }
 
@@ -833,10 +837,7 @@ mod tests {
                 }
                 Emit::Op { .. } | Emit::Emitted => {
                     let op = op.expect("an op");
-                    let reg = |i: usize| match emit {
-                        Emit::Op { skip } => skip + i,
-                        _ => regs[i],
-                    };
+                    let reg = |i: usize| regs[i];
                     let operands = op.operands().iter().zip(op.accesses()).enumerate();
                     for (i, (&slot, _)) in operands.clone().filter(|(_, (_, a))| a.reads()) {
                         let current = Self::version(&self.current, slot);
