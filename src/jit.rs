@@ -2660,7 +2660,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             .map(|(b, block)| {
                 let residuals = &self.blocks[block.0].instructions;
                 ats[b].iter().enumerate().map(|(off, &at)| match (&windows[b][off], &residuals[off]) {
-                    (Some(w), Residual::ExecWindow(op) | Residual::GuardDynamic(op)) if !skips[b][off].is_empty() && op.copies() => Step::Move(Framed::new(&**w, at)),
+                    (Some(w), Residual::ExecWindow(op) | Residual::GuardDynamic(op)) if !skips[b][off].is_empty() && op.copies() => Step::Move(Framed::new(&**w, at), skips[b][off].clone()),
                     (Some(w), _) if !skips[b][off].is_empty() => Step::Window(Framed::new(&**w, at), skips[b][off].clone()),
                     (_, Residual::Emit(e)) => Step::Emitted(Framed::emitted(&**e, at)),
                     _ => Step::Other,
