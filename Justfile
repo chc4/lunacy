@@ -26,8 +26,9 @@ TIMED := "flock " + BENCH_LOCK + " taskset -c " + CPU + " " + CAP
 SAMPLED := "flock " + BENCH_LOCK + " " + CAP
 # The prefix of a build, test or other run that loads the machine without
 # measuring: the lock shared, so that any number run together, but none while a
-# timed or sampled run holds it, nor one while they do. It is under the memory cap too.
-SHARED := "flock -s " + BENCH_LOCK + " " + CAP
+# timed or sampled run holds it, nor one while they do. It is under the memory cap too, and
+# builds two crates at once: a release build's fat LTO links take about 3GB each.
+SHARED := "env CARGO_BUILD_JOBS=2 flock -s " + BENCH_LOCK + " " + CAP
 
 # Every test: `test`, then `test-stencils`.
 tests: test test-stencils
