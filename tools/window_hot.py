@@ -4,9 +4,10 @@ window-dump`): how many loads, stores and moves ran in all, and the counted
 pieces of allocator code that moved values, hottest first, each with its block,
 the block's pc and entry window, and the residual (or jump, exit, entry) it
 belongs to. With `--blocks`, the loads, stores and moves each block ran
-instead (its own code and its jumps out), hottest first.
+instead (its own code and its jumps out), hottest first. With `--by load`, `store` or
+`move`, pieces and blocks are ranked by how many of those they ran instead.
 
-    window_hot.py [working/window_dump.txt] [--top N] [--blocks]
+    window_hot.py [working/window_dump.txt] [--top N] [--blocks] [--by load|store|move]
 """
 import argparse
 import re
@@ -30,6 +31,7 @@ def main():
     ap.add_argument('dump', nargs='?', default='working/window_dump.txt')
     ap.add_argument('--top', type=int, default=30)
     ap.add_argument('--blocks', action='store_true', help="each block's executed loads, stores and moves instead")
+    ap.add_argument('--by', choices=['load', 'store', 'move'], help='rank by how many of these ran')
     args = ap.parse_args()
 
     pieces, counts = {}, {}
@@ -69,14 +71,18 @@ def main():
             for dst, src in emits:
                 ran[kind(dst, src)] += counts.get(id, 0)
         print(f"{'loads':>10} {'stores':>10} {'moves':>10}  block")
-        for block, ran in sorted(by_block.items(), key=lambda b: -sum(b[1].values()))[:args.top]:
+        rank = (lambda ran: ran[args.by]) if args.by else (lambda ran: sum(ran.values()))
+        for block, ran in sorted(by_block.items(), key=lambda b: -rank(b[1]))[:args.top]:
             print(f"{ran['load']:>10} {ran['store']:>10} {ran['move']:>10}  block {block[0]} pc {block[1]} {block[2]}")
         return
-    hottest = sorted(pieces, key=lambda id: -counts.get(id, 0))[:args.top]
+    def ran(id):
+        emits = pieces[id][3]
+        return counts.get(id, 0) * (sum(kind(dst, src) == args.by for dst, src in emits) if args.by else 1)
+    hottest = sorted(pieces, key=lambda id: -ran(id))[:args.top]
     for id in hottest:
         block, residual, text, _ = pieces[id]
         where = f'block {block[0]} pc {block[1]} {block[2]}' if block else 'outside a block'
-        print(f'{counts.get(id, 0):>10}  {where}')
+        print(f'{ran(id):>10}  {where}')
         if residual:
             print(f'{"":>10}    at {residual[:110]}')
         print(f'{"":>10}    {text[:160]}')
