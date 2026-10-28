@@ -2673,7 +2673,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         #[cfg(feature = "tracing")]
         {
             // How often its window and emitted ops make a value the next residual along its line
-            // reads, and one only that residual reads.
+            // reads, and one only that residual reads. A window op's accumulator input is its last
+            // read operand and its output its first written one, and an emitted op takes any input
+            // and leaves its output there.
             let mut probe = crate::trace::AccumulatorProbe::default();
             for (b, block) in region.blocks.iter().enumerate() {
                 let count = block.firsts.len() - 1;
@@ -2686,13 +2688,38 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     if matches!(step, Step::Window(..) | Step::Emitted(_)) {
                         probe.op.push((b, r));
                     }
+                    let at = |event: usize| crate::trace::At { numbers: &hot.numbers[b], event };
                     for i in block.firsts[r]..block.firsts[r + 1] {
-                        let at = |event: usize| crate::trace::At { numbers: &hot.numbers[b], event };
                         match block.events[i] {
                             Event::Read(slot) => probe.reads.extend(at(i).value(slot).map(|value| (b, r, value))),
                             Event::Write(slot) => probe.writes.extend(at(i + 1).value(slot).map(|value| (b, r, value))),
                             _ => {}
                         }
+                    }
+                    match step {
+                        Step::Window(op, _) => {
+                            probe.window.push((b, r));
+                            let (slots, accesses) = (op.slots(), op.op.accesses());
+                            let (before, after) = (at(block.firsts[r]), at(block.firsts[r + 1]));
+                            let input = (0..slots.len()).rev().find(|&i| accesses[i].reads());
+                            for i in (0..slots.len()).filter(|&i| accesses[i].reads()) {
+                                let Some(value) = before.value(slots[i]) else { continue };
+                                if Some(i) == input {
+                                    probe.acc_in.push((b, r, value));
+                                } else {
+                                    probe.register_read.push((b, r, value));
+                                }
+                            }
+                            let output = (0..slots.len()).find(|&i| accesses[i].writes());
+                            probe.acc_out.extend(output.and_then(|i| after.value(slots[i])).map(|value| (b, r, value)));
+                        }
+                        Step::Emitted(_) => {
+                            let (reads, writes) = (probe.reads.iter().filter(|&&(c, s, _)| (c, s) == (b, r)), probe.writes.iter().filter(|&&(c, s, _)| (c, s) == (b, r)));
+                            let (reads, writes): (Vec<_>, Vec<_>) = (reads.copied().collect(), writes.copied().collect());
+                            probe.acc_in.extend(reads);
+                            probe.acc_out.extend(writes.into_iter().take(1));
+                        }
+                        _ => {}
                     }
                 }
             }
@@ -2703,6 +2730,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ("made", weighed(&mut probe.made.iter().map(|&(_, b, _)| b)).into()),
                 ("chained", weighed(&mut probe.read_next.iter().map(|&(_, b)| b)).into()),
                 ("accumulated", weighed(&mut probe.accumulated.iter().map(|&(_, b)| b)).into()),
+                ("window", weighed(&mut probe.window.iter().map(|&(b, _)| b)).into()),
+                ("moves_in", weighed(&mut probe.move_in.iter().map(|&(b, _)| b)).into()),
+                ("moves_out", weighed(&mut probe.move_out.iter().map(|&(_, b)| b)).into()),
             ]);
         }
         #[cfg(feature = "tracing")]

@@ -718,8 +718,16 @@ ascent::ascent! {
 
 // The values a window or emitted op makes that the residual after it along its line reads, which
 // it could pass in an accumulator, a register the op writes and the next reads, and those only that
-// residual reads, which an accumulator could hold without a window register, for `just trace-sql`. Blocks and residuals are by index, and values by their numbers.
-// `follows(b, r, c, s)` is that residual `s` of block `c` comes after residual `r` of block `b`.
+// residual reads, which an accumulator could hold without a window register, for `just trace-sql`.
+// Blocks and residuals are by index, and values by their numbers. `follows(b, r, c, s)` is that
+// residual `s` of block `c` comes after residual `r` of block `b`.
+//
+// It also counts the moves window ops would need if each took one operand in the accumulator and
+// left its output there. `window(b, r)` is a window op, `acc_in` the values a residual may take in
+// the accumulator, `acc_out` the value it leaves there, and `register_read` the values it reads in
+// other operands. A window op whose accumulator input the residual before it did not leave there
+// moves it in, and a window op's output that is not the next residual's accumulator input alone,
+// and nothing else's, moves out.
 #[cfg(feature = "tracing")]
 ascent::ascent! {
     pub struct AccumulatorProbe;
@@ -735,6 +743,18 @@ ascent::ascent! {
     read_elsewhere(*value) <-- made(value, b, r), reads(c, s, value), !follows(b, r, c, s);
     relation accumulated(u32, usize);
     accumulated(*value, *b) <-- read_next(value, b), !read_elsewhere(value);
+    relation window(usize, usize);
+    relation acc_in(usize, usize, u32);
+    relation acc_out(usize, usize, u32);
+    relation register_read(usize, usize, u32);
+    relation fed(usize, usize);
+    fed(*c, *s) <-- acc_in(c, s, value), follows(b, r, c, s), acc_out(b, r, value);
+    relation move_in(usize, usize);
+    move_in(*b, *r) <-- window(b, r), acc_in(b, r, _), !fed(b, r);
+    relation kept(u32);
+    kept(*value) <-- acc_out(b, r, value), follows(b, r, c, s), acc_in(c, s, value), !register_read(c, s, value), !read_elsewhere(value);
+    relation move_out(u32, usize);
+    move_out(*value, *b) <-- window(b, r), acc_out(b, r, value), !kept(value);
 }
 
 

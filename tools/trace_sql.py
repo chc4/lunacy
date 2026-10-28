@@ -83,10 +83,12 @@ The specializer's are also views, one column per argument:
       dirty marked `*`, and the window planned before each window op, one
       `offset what: window` a line, `what` its `SKIP`, a rename, or an
       emitted op's output register.
-  jit_accumulator(region, made, chained, accumulated)
+  jit_accumulator(region, made, chained, accumulated, window, moves_in, moves_out)
       each region the JIT traces: how often its window and emitted ops make a
       value, how often one the residual after it along its line reads, and how
-      often one only that residual reads,
+      often one only that residual reads; how often a window op runs, and the
+      moves into and out of an accumulator window ops would need, each taking
+      its last read operand there and leaving its first written one there,
       each made value counted as often as its block ran recently.
   jit_trace(region, trace, blocks, future, reads, visit)
       each trace of each region, in the order they are built: its blocks, its
@@ -173,7 +175,7 @@ VIEWS = {
     'block_summary': ['block', 'line', 'pc', 'residuals', 'code', 'context', 'hotness', 'jit_entry', 'compiled', 'returns', 'returned_from', 'unreachable'],
     'jit_region_block': ['region', 'block', 'pc', 'weight', 'edges', 'header', 'future', 'reads', 'hints', 'next', 'events', 'residuals', 'numbers', 'entry', 'plan'],
     'jit_trace': ['region', 'trace', 'blocks', 'future', 'reads', 'visit'],
-    'jit_accumulator': ['region', 'made', 'chained', 'accumulated'],
+    'jit_accumulator': ['region', 'made', 'chained', 'accumulated', 'window', 'moves_in', 'moves_out'],
     'jit_flush': ['region', 'block', 'offset', 'residual'],
     'contractible': ['line', 'pc', 'duplicates', 'origins', 'context', 'theirs'],
     'contract': ['line', 'origins', 'how', 'offsets', 'forgotten'],
