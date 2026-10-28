@@ -180,7 +180,9 @@ pub fn get_ptr_from_closure(f: &dyn for <'a, 'b, 'src, 'intern> Fn(&mut Owner, &
 // compile such a block again as they would any new one, so a block may have code in several
 // regions. A thunk in it has a site in each, which forcing, linking and unlinking reach every one
 // of. The entry window of a block that isn't exposed is then a contract only with the edges of
-// its own region.
+// its own region: the first jump into it fixes it, and if that is the jump of the block before it
+// in its trace, it keeps the clean values that block's window has in registers its plan leaves
+// free, such as a spilled value an op just loaded, which every other edge into it fills too.
 
 // Note [Snapshots]
 // ~~~~~~~~~~~~~~~~
@@ -2930,7 +2932,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
 
         // Jump to `target`, or fall through to it if `skip`, transferring the
         // window to the one it is entered with: its planned entry window, dirty where the
-        // first jump to it compiled delivers it dirty.
+        // first jump to it compiled delivers it dirty, and with the clean values in free
+        // registers of the block it continues if that jump is that block's.
+        // See Note [Exposed blocks].
         // With `defer`, its moves and target, for code laid out elsewhere, in
         // place of emitting it.
         let mut emit_jump = |ops: &mut Assembler, alloc: &WindowAlloc, target: &BlockId, skip: bool, defer: bool| -> Option<(SmallVec<[Emit; 16]>, JumpTo, Option<i64>, Cache)> {
@@ -2962,6 +2966,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     offset: offset.get(),
                     label: ops.new_dynamic_label(),
                     window: match plans.get(target) {
+                        Some(plan) if plan.continues == Some(id.0) => plan.entry_window_from(alloc.cache()),
                         Some(plan) => plan.entry_window(),
                         // A cold edge, whose exit stores the window the jump brings.
                         None => alloc.cache().clone(),

@@ -73,12 +73,37 @@ pub struct BlockPlan {
     pub numbers: Vec<Number>,
     /// The index of each of its residuals' first event, then its event count.
     pub firsts: Vec<usize>,
+    /// The id of the block before it in its trace, if it has one and isn't exposed. See Note
+    /// [Exposed blocks].
+    pub continues: Option<usize>,
 }
 
 impl BlockPlan {
     /// Its entry window.
     pub fn entry_window(&self) -> Cache {
         Cache::entry(self.entry, &self.unboxed, &self.dirty, &self.observed, At { numbers: &self.numbers, event: 0 })
+    }
+
+    /// Its entry window, for the block it continues to jump in with the window `from`: its planned
+    /// one, and the clean values `from` holds in registers that leaves free, which its code keeps
+    /// until it overwrites them. Every other edge into it fills them as any register of it, so
+    /// only slots it observes, whose stack homes every edge into it keeps current, are kept.
+    pub fn entry_window_from(&self, from: &Cache) -> Cache {
+        let at = At { numbers: &self.numbers, event: 0 };
+        let (mut entry, mut unboxed, mut dirty) = (self.entry, self.unboxed.clone(), self.dirty);
+        for reg in 0..WINDOW {
+            let slot = from.clean_slot(reg).filter(|&slot| entry[reg].is_none() && self.observed.contains(slot));
+            let Some(value) = slot.and_then(|slot| at.value(slot)) else { continue };
+            if entry.contains(&Some(value)) {
+                continue;
+            }
+            entry[reg] = Some(value);
+            unboxed.set(reg, from.unboxed().contains(reg));
+            for number in self.numbers.iter().filter(|number| number.start == 0 && number.value == value) {
+                dirty.remove(number.slot);
+            }
+        }
+        Cache::entry(entry, &unboxed, &dirty, &self.observed, at)
     }
 }
 
@@ -352,6 +377,7 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
         }
         placement
     };
+    let headers: HashSet<usize, FxBuildHasher> = region.loop_headers().collect();
     let plans = (0..n)
         .map(|b| {
             let (t, k) = places[b];
@@ -391,6 +417,7 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
                 placed,
                 numbers: hot.numbers[b].clone(),
                 firsts: firsts.clone(),
+                continues: (b != 0 && k > 0 && !headers.contains(&b)).then(|| region.blocks[traces[t][k - 1]].id),
             }
         })
         .collect();
@@ -600,10 +627,15 @@ mod tests {
             values.iter().enumerate().all(|(i, value)| !values[..i].contains(value))
         };
         let mut edges = Vec::new();
-        let mut actions: Vec<Vec<Action>> = Vec::new();
-        for (b, plan) in plans.iter().enumerate() {
+        // Each block's code, generated along its trace after the block before it, entered with
+        // the window the first jump into it fixes, as the JIT's is.
+        let mut actions: Vec<Vec<Action>> = (0..plans.len()).map(|_| Vec::new()).collect();
+        let mut windows: Vec<Option<Cache>> = vec![None; plans.len()];
+        for &b in traces.iter().flatten() {
+            let plan = &plans[b];
             assert!(one_each(&plan.entry), "block {b}'s entry window has a value in two registers");
-            let mut alloc = WindowAlloc::entering(plan.entry_window(), &plan.numbers, &plan.firsts);
+            let window = windows[b].get_or_insert_with(|| plan.entry_window()).clone();
+            let mut alloc = WindowAlloc::entering(window, &plan.numbers, &plan.firsts);
             let mut code = Vec::new();
             for (off, res) in blocks[b].iter().enumerate() {
                 alloc.at(off);
@@ -627,7 +659,11 @@ mod tests {
                     (_, Residual::Jump(targets)) => {
                         let mut jumps = Vec::new();
                         for &to in targets {
-                            let emits = alloc.cache().transfer(&plans[to].entry_window());
+                            let target = windows[to].get_or_insert_with(|| match plans[to].continues {
+                                Some(from) if from == b => plans[to].entry_window_from(alloc.cache()),
+                                _ => plans[to].entry_window(),
+                            });
+                            let emits = alloc.cache().transfer(target);
                             if follows(&traces, b, to) {
                                 straight(&alloc, b, to, &emits);
                             }
@@ -639,7 +675,7 @@ mod tests {
                     _ => {}
                 }
             }
-            actions.push(code);
+            actions[b] = code;
         }
         let slots = blocks.iter().flatten().filter_map(|res| match res {
             Residual::Op(w) => Some(w.operands()),
@@ -658,14 +694,14 @@ mod tests {
                 machine.current.insert(slot, value);
             }
             machine.holding(&window);
-            walk(&mut machine, &entered, &actions, &plans, &slots, &mut rng);
+            walk(&mut machine, &entered, &actions, &windows, &slots, &mut rng);
         }
         Moved { edges, entered }
     }
 
     /// Run `actions` from the entry, `entered` moving the window into it, along a random path of up
-    /// to 64 blocks. See `planned`.
-    fn walk(machine: &mut Machine, entered: &[Emit], actions: &[Vec<Action>], plans: &[BlockPlan], slots: &[usize], rng: &mut Rng) {
+    /// to 64 blocks, each entered with its window of `windows`. See `planned`.
+    fn walk(machine: &mut Machine, entered: &[Emit], actions: &[Vec<Action>], windows: &[Option<Cache>], slots: &[usize], rng: &mut Rng) {
         let current = |machine: &Machine, what: &str| {
             for &slot in slots {
                 assert_eq!(Machine::version(&machine.memory, slot), Machine::version(&machine.current, slot), "{what}: slot {slot} on the stack");
@@ -676,7 +712,7 @@ mod tests {
         }
         let mut b = 0;
         for _ in 0..64 {
-            machine.check(&plans[b].entry_window(), &format!("entering block {b}"));
+            machine.check(windows[b].as_ref().expect("an entered block's window"), &format!("entering block {b}"));
             let mut next = None;
             for (off, action) in actions[b].iter().enumerate() {
                 match action {
