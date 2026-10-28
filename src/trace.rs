@@ -281,11 +281,13 @@ impl Policy {
 // region's entry may be entered with slots dirty, as the window of a thunk linked
 // into it has them (Note [Thunk stitching]). A loop's header uses the values its
 // back edges bring written whose stack homes it observes, so that they are
-// carried round dirty. A slot is live into a block if the value naming it at the
-// block's start is used there or after along its trace, so liveness crosses from
-// one trace to another only by the edges between them, each a copy of the values
-// on its two sides. Two values interfere where they are live at the same place on
-// a line (Note [Window planning]).
+// carried round dirty. A block has dirty only the slots its trace names values
+// for: no register holds the others there, so an edge into it stores their dirty
+// values. A slot is live into a block if the value naming it at the block's start
+// is used there or after along its trace, so liveness crosses from one trace to
+// another only by the edges between them, each a copy of the values on its two
+// sides. Two values interfere where they are live at the same place on a line
+// (Note [Window planning]).
 //
 // A slot's stack home is observed from a block's start if something may read it
 // before the slot is written: a read of the slot, a store of the window, an op
@@ -691,10 +693,16 @@ ascent::ascent! {
     dirty_end(*b, Slots::of(*slot)) <-- write(b, i, slot), final_flush(b, f), if i > f;
     dirty_end(*b, Slots::of(*slot)) <-- write(b, _, slot), !final_flush(b, _);
     dirty_end(*b, *slots) <-- dirty_start(b, slots), !final_flush(b, _);
-    lattice dirty_start(BlockId, Slots);
-    dirty_start(*n, *slots) <-- edge(b, n, _), dirty_end(b, slots);
+    lattice dirty_reaching(BlockId, Slots);
+    dirty_reaching(*n, *slots) <-- edge(b, n, _), dirty_end(b, slots);
     relation entering(BlockId, Slots);
-    dirty_start(*b, *slots) <-- entering(b, slots);
+    dirty_reaching(*b, *slots) <-- entering(b, slots);
+    // A block's window holds only the slots its trace names values for, so an edge into it stores
+    // the others' dirty values.
+    lattice traced_slots(usize, Slots);
+    traced_slots(*t, Slots::of(*slot)) <-- traced(t, slot);
+    lattice dirty_start(BlockId, Slots);
+    dirty_start(*b, both) <-- dirty_reaching(b, slots), trace(t, _, b), traced_slots(t, named), let both = { let mut both = *slots; both.intersect(named); both };
 
     // The slots whose stack homes may be read from each block's start before they are written.
     // See Note [Window liveness].
