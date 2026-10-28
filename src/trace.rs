@@ -275,13 +275,20 @@ impl Policy {
 // store reads it from its register; an edge leaving its line into a block a slot
 // naming it is live into; and its line's jump into a cold path that uses it. The
 // region's entry may be entered with slots dirty, as the window of a thunk linked
-// into it has them (Note [Thunk stitching]). A
-// loop's header uses the values its back edges bring written, so that they are
+// into it has them (Note [Thunk stitching]). A loop's header uses the values its
+// back edges bring written whose stack homes it observes, so that they are
 // carried round dirty. A slot is live into a block if the value naming it at the
-// block's start is used there or after along its trace, so liveness crosses
-// from one trace to another only by the edges between them, each a copy of the
-// values on its two sides. Two values interfere where they are live at the same
-// place on a line (Note [Window planning]).
+// block's start is used there or after along its trace, so liveness crosses from
+// one trace to another only by the edges between them, each a copy of the values
+// on its two sides. Two values interfere where they are live at the same place on
+// a line (Note [Window planning]).
+//
+// A slot's stack home is observed from a block's start if something may read it
+// before the slot is written: a read of the slot, a store of the window, an op
+// setting a cell that may be the home, or an edge into a block observing it. A
+// block entered with a dirty value of a slot it doesn't observe writes the slot
+// before anything sees the value, so the edge drops the value instead of storing
+// it.
 
 /// What a value the hot path carries is known by, shared by its future uses. See Note [Future
 /// use].
@@ -327,6 +334,9 @@ pub struct HotPath {
     pub reads: HashMap<u32, Vec<(usize, usize)>, FxBuildHasher>,
     /// The slots each block may be entered with written since the last flush, along any edge.
     pub stale: Vec<Slots>,
+    /// The slots whose stack homes each block may read from its start before it writes them. See
+    /// Note [Window liveness].
+    pub observed: Vec<Slots>,
     /// Where each value is live, by its number: a range along each line it is on. See Note [Window
     /// liveness].
     pub ranges: HashMap<u32, SmallVec<[Range; 1]>, FxBuildHasher>,
@@ -675,6 +685,24 @@ ascent::ascent! {
     dirty_start(*n, *slots) <-- edge(b, n, _), dirty_end(b, slots);
     relation entering(BlockId, Slots);
     dirty_start(*b, *slots) <-- entering(b, slots);
+
+    // The slots whose stack homes may be read from each block's start before they are written.
+    // See Note [Window liveness].
+    relation writes_slot(BlockId, usize);
+    writes_slot(*b, *slot) <-- write(b, _, slot);
+    relation first_write_at(BlockId, usize, usize);
+    first_write_at(*b, *slot, first) <-- writes_slot(b, slot), agg first = min(i) in write(b, i, slot);
+    // The slots a block writes before each of its stores and jumps.
+    lattice written_by(BlockId, usize, Slots);
+    written_by(*b, *i, Slots::default()) <-- stores(b, i);
+    written_by(*b, *i, Slots::default()) <-- jump(b, i, _);
+    written_by(*b, *i, Slots::of(*slot)) <-- written_by(b, i, _), write(b, k, slot), if k < i;
+    lattice observed(BlockId, Slots);
+    observed(*b, Slots::of(*slot)) <-- read(b, _, slot), !writes_slot(b, slot);
+    observed(*b, Slots::of(*slot)) <-- read(b, i, slot), first_write_at(b, slot, first), if i < first;
+    observed(*b, Slots::every().without(written)) <-- stores(b, i), written_by(b, i, written);
+    observed(*b, *slots) <-- clobber(b, _, slots);
+    observed(*b, slots.without(written)) <-- jump(b, i, n), observed(n, slots), written_by(b, i, written);
     // An event where the window is stored, and the slots that may be dirty there: written before it
     // in its block since a flush, or dirty at the block's start with no flush before it.
     relation stores(BlockId, usize);
@@ -709,10 +737,10 @@ ascent::ascent! {
         segment(b, slot, first, last, value), if first <= i && i <= last;
     used(*value, line, (*k, *e)) <-- valued(cold, _, from, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
         used(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
-    // A loop's header is entered with the values its back edges bring written, so that the back
-    // edges carry them dirty, and the edges into the loop pay for them instead.
-    used(*value, line, (*k, 0)) <-- header(h), trace(t, k, h), let line = Line::Trace(*t), dirty_in(h, written), future_use(h, uses),
-        segment(h, slot, 0, _, value), if written.contains(*slot) && uses.contains(*slot);
+    // A loop's header is entered with the values its back edges bring written that it may observe,
+    // so that the back edges carry them dirty, and the edges into the loop pay for them instead.
+    used(*value, line, (*k, 0)) <-- header(h), trace(t, k, h), let line = Line::Trace(*t), dirty_in(h, written), observed(h, seen),
+        segment(h, slot, 0, _, value), if written.contains(*slot) && seen.contains(*slot);
     // The values on either side of an edge leaving its line, for each slot live into its target: a
     // copy the edge makes, as often as the edge runs.
     relation pair(u32, u32, u64);
@@ -1013,7 +1041,8 @@ impl Region {
         }
         let pairs = program.pair.iter().map(|&(from, to, weight)| (first_of[&from], first_of[&to], weight)).collect();
         let stale = by_block(&program.dirty_start);
-        HotPath { next, ends, future, dirty, numbers, live, reads, stale, ranges, pairs, spill_weights }
+        let observed = by_block(&program.observed);
+        HotPath { next, ends, future, dirty, numbers, live, reads, stale, observed, ranges, pairs, spill_weights }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest

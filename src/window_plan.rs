@@ -63,6 +63,8 @@ pub struct BlockPlan {
     pub unboxed: BitSet,
     /// The slots its entry window has dirty.
     pub dirty: Slots,
+    /// The slots whose stack homes it may read from its start before it writes them.
+    pub observed: Slots,
     /// Per residual, for a window op with a stencil, its `SKIP`, or for an emitted op its output's
     /// register, and the placement planned before it.
     pub placed: Vec<Option<(u8, Placement)>>,
@@ -75,7 +77,7 @@ pub struct BlockPlan {
 impl BlockPlan {
     /// Its entry window.
     pub fn entry_window(&self) -> Cache {
-        Cache::entry(self.entry, &self.unboxed, &self.dirty, At { numbers: &self.numbers, event: 0 })
+        Cache::entry(self.entry, &self.unboxed, &self.dirty, &self.observed, At { numbers: &self.numbers, event: 0 })
     }
 }
 
@@ -366,6 +368,7 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
                     entry: window(t, (k, 0), None),
                     unboxed: BitSet::default(),
                     dirty: hot.stale[b],
+                    observed: hot.observed[b],
                     placed,
                     numbers: hot.numbers[b].clone(),
                     firsts: firsts.clone(),
@@ -385,7 +388,8 @@ mod tests {
     use crate::trace::tests::Rng;
     use crate::trace::{Block, Policy};
     use crate::window::{windowed, Access, Window};
-    use crate::window_alloc::{Emit, WindowAlloc};
+    use crate::window_alloc::tests::Machine;
+    use crate::window_alloc::{Emit, Loc, WindowAlloc};
 
     windowed!(Bin, [], [], |owner, state, base| (a, b, out d) {
         *d = LBoxed::from_number(crate::unchecked_unwrap(a.as_number()) + crate::unchecked_unwrap(b.as_number()));
@@ -433,6 +437,8 @@ mod tests {
         /// An inline guard of a slot.
         Guard(usize),
         Flush,
+        /// An exit to the interpreter, which a path may take.
+        Exit,
         /// A jump to blocks of the region.
         Jump(Vec<usize>),
     }
@@ -479,6 +485,7 @@ mod tests {
                     }
                     &Residual::Guard(slot) => events.push(Event::Read(slot)),
                     Residual::Flush => events.push(Event::Flush),
+                    Residual::Exit => events.push(Event::Leave),
                     Residual::Jump(targets) => {
                         for &to in targets {
                             events.push(Event::Edge(to));
@@ -520,11 +527,26 @@ mod tests {
         entered: SmallVec<[Emit; 16]>,
     }
 
+    /// What a block's code does to its window, residual by residual.
+    enum Action<'a> {
+        /// Moves and an op on registers, a copy's source and output slots if it renames.
+        Op(SmallVec<[Emit; 16]>, Op<'a>, SmallVec<[usize; WINDOW]>, Option<(usize, usize)>),
+        /// A flush's stores, after which the stack is read and the path goes on.
+        Flush(SmallVec<[Emit; WINDOW]>),
+        /// An exit's stores, after which the stack is read if the path takes it.
+        Exit(SmallVec<[Emit; WINDOW]>),
+        /// Each target, and the transfer into it.
+        Jump(Vec<(usize, SmallVec<[Emit; 16]>)>),
+    }
+
     /// Plan `blocks`, as `region` builds them, entered with a window holding in each register of
     /// `entered` its slot, dirty or not, and generate their code's window moves as code generation
     /// does, which checks each op's plan and that no dirty value is dropped without a store, that
     /// each plan has one register to a value, that each window op runs at a `SKIP` it has a stencil
-    /// at, and that edges between consecutive blocks of a trace keep the window.
+    /// at, and that edges between consecutive blocks of a trace keep the window. Then, if no
+    /// classes are given, run the code along random paths from the entry, checking that each op reads its inputs' current values,
+    /// each store writes its slot's current value, and the stack holds every slot's current value
+    /// wherever it is read.
     fn planned(blocks: &[Vec<Residual>], weights: &[((usize, usize), u64)], classes: &[Vec<Option<u32>>], entered: &[(usize, usize, bool)]) -> Moved {
         let (region, steps) = region(blocks, weights, classes);
         let traces = region.traces(Policy::Unidirectional);
@@ -538,17 +560,21 @@ mod tests {
         }
         let hot = region.hot_path(&traces, &dirty);
         let plans = plan(&region, &traces, &hot, &steps, regs);
-        let start = At { numbers: &hot.numbers[0], event: 0 };
-        let window = Cache::entry(regs.map(|slot| slot.and_then(|slot| start.value(slot))), &BitSet::default(), &dirty, start);
+        // The window is of code elsewhere, whose numbering names each of its slots a value of its own.
+        let numbers: Vec<Number> = regs.iter().flatten().map(|&slot| Number { slot, start: 0, last: 0, value: slot as u32 }).collect();
+        let start = At { numbers: &numbers, event: 0 };
+        let window = Cache::entry(regs.map(|slot| slot.map(|slot| slot as u32)), &BitSet::default(), &dirty, &Slots::every(), start);
         let entered = window.transfer(&plans[0].entry_window());
         let one_each = |placement: &Placement| {
             let values: Vec<u32> = placement.iter().flatten().copied().collect();
             values.iter().enumerate().all(|(i, value)| !values[..i].contains(value))
         };
         let mut edges = Vec::new();
+        let mut actions: Vec<Vec<Action>> = Vec::new();
         for (b, plan) in plans.iter().enumerate() {
             assert!(one_each(&plan.entry), "block {b}'s entry window has a value in two registers");
             let mut alloc = WindowAlloc::entering(plan.entry_window(), &plan.numbers, &plan.firsts);
+            let mut code = Vec::new();
             for (off, res) in blocks[b].iter().enumerate() {
                 alloc.at(off);
                 if let Some((_, want)) = plan.placed[off] {
@@ -558,29 +584,122 @@ mod tests {
                     (Step::Window(op, skips) | Step::Move(op, skips), _) => {
                         let (skip, want) = plan.placed[off].expect("a placed window op");
                         assert!(skip as usize >= RENAME || skips.contains(&(skip as usize)), "block {b}'s op {off} at {skip}, which it has no stencil at");
-                        alloc.planned(op, skip, &want);
+                        let copied = matches!(steps[b][off], Step::Move(..)).then(|| (op.slots()[0], op.slots()[1]));
+                        code.push(Action::Op(alloc.planned(op, skip, &want), op.op, op.run(skip as usize), copied));
                     }
                     (Step::Emitted(op), _) => {
                         let (out, want) = plan.placed[off].expect("a placed emitted op");
-                        alloc.planned_emitted(op, out, &want);
+                        let (regs, emits) = alloc.planned_emitted(op, out, &want);
+                        code.push(Action::Op(emits, op.op, regs, None));
                     }
-                    (_, Residual::Flush) => {
-                        alloc.flush();
-                    }
+                    (_, Residual::Flush) => code.push(Action::Flush(alloc.flush())),
+                    (_, Residual::Exit) => code.push(Action::Exit(alloc.cache().stores())),
                     (_, Residual::Jump(targets)) => {
+                        let mut jumps = Vec::new();
                         for &to in targets {
                             let emits = alloc.cache().transfer(&plans[to].entry_window());
                             if follows(&traces, b, to) {
                                 straight(&alloc, b, to, &emits);
                             }
-                            edges.push(((b, to), emits));
+                            edges.push(((b, to), emits.clone()));
+                            jumps.push((to, emits));
                         }
+                        code.push(Action::Jump(jumps));
                     }
                     _ => {}
                 }
             }
+            actions.push(code);
+        }
+        let slots = blocks.iter().flatten().filter_map(|res| match res {
+            Residual::Op(w) => Some(w.operands()),
+            Residual::Emitted(e) => Some(e.operands()),
+            _ => None,
+        });
+        let slots: Vec<usize> = (0..=slots.flatten().copied().chain(regs.iter().flatten().copied()).max().unwrap_or(0)).collect();
+        // Classes say slots are equal, which a random region's paths needn't make them, so only a
+        // region with none runs. Nor does one with copies: a copy's slots are one value where its
+        // trace goes on into the next block, though another edge into that block may bring them
+        // apart, and its entry window then has one register for both.
+        let mut rng = Rng(0x9e3779b97f4a7c15);
+        let copies = blocks.iter().flatten().any(|res| matches!(res, Residual::Op(w) if w.copies()));
+        let runs = if classes.iter().flatten().all(Option::is_none) && !copies { 8 } else { 0 };
+        for _ in 0..runs {
+            let mut machine = Machine::default();
+            for slot in dirty.iter() {
+                let value = machine.fresh();
+                machine.current.insert(slot, value);
+            }
+            machine.holding(&window);
+            walk(&mut machine, &entered, &actions, &plans, &slots, &mut rng);
         }
         Moved { edges, entered }
+    }
+
+    /// Run `actions` from the entry, `entered` moving the window into it, along a random path of up
+    /// to 64 blocks. See `planned`.
+    fn walk(machine: &mut Machine, entered: &[Emit], actions: &[Vec<Action>], plans: &[BlockPlan], slots: &[usize], rng: &mut Rng) {
+        let current = |machine: &Machine, what: &str| {
+            for &slot in slots {
+                assert_eq!(Machine::version(&machine.memory, slot), Machine::version(&machine.current, slot), "{what}: slot {slot} on the stack");
+            }
+        };
+        for &emit in entered {
+            machine.exec(emit, None, &[]);
+        }
+        let mut b = 0;
+        for _ in 0..64 {
+            machine.check(&plans[b].entry_window(), &format!("entering block {b}"));
+            let mut next = None;
+            for (off, action) in actions[b].iter().enumerate() {
+                match action {
+                    // A copy's output is its input's value, whether it runs or renames.
+                    Action::Op(emits, op, regs, Some((from, to))) => {
+                        let value = Machine::version(&machine.current, *from);
+                        for &emit in emits {
+                            if let Emit::Op { .. } = emit {
+                                assert_eq!(*machine.half(Loc { reg: regs[0], unboxed: false }), Some(value), "block {b}'s copy {off}");
+                                *machine.half(Loc { reg: regs[1], unboxed: false }) = Some(value);
+                            } else {
+                                machine.exec(emit, Some(*op), regs);
+                            }
+                        }
+                        machine.current.insert(*to, value);
+                    }
+                    Action::Op(emits, op, regs, None) => {
+                        for &emit in emits {
+                            machine.exec(emit, Some(*op), regs);
+                        }
+                    }
+                    Action::Flush(stores) => {
+                        for &emit in stores {
+                            machine.exec(emit, None, &[]);
+                        }
+                        current(machine, &format!("block {b}'s flush {off}"));
+                    }
+                    Action::Exit(stores) => {
+                        let mut exited = machine.clone();
+                        for &emit in stores {
+                            exited.exec(emit, None, &[]);
+                        }
+                        current(&exited, &format!("block {b}'s exit {off}"));
+                    }
+                    Action::Jump(jumps) if !jumps.is_empty() => {
+                        let (to, emits) = &jumps[rng.below(jumps.len())];
+                        for &emit in emits {
+                            machine.exec(emit, None, &[]);
+                        }
+                        next = Some(*to);
+                    }
+                    Action::Jump(_) => {}
+                }
+                if next.is_some() {
+                    break;
+                }
+            }
+            let Some(to) = next else { return };
+            b = to;
+        }
     }
 
     /// Whether `to` follows `from` in a trace.
@@ -685,6 +804,9 @@ mod tests {
                             _ => Residual::Guard(x),
                         });
                     }
+                    if rng.below(4) == 0 || targets[b].is_empty() {
+                        residuals.push(Residual::Exit);
+                    }
                     residuals.push(Residual::Jump(targets[b].clone()));
                     residuals
                 })
@@ -695,7 +817,8 @@ mod tests {
                     weights.push(((b, t), rng.below(100) as u64));
                 }
             }
-            let classes: Vec<Vec<Option<u32>>> = (0..n).map(|_| (0..6).map(|_| (rng.below(3) == 0).then(|| rng.below(2) as u32)).collect()).collect();
+            let classed = rng.below(2) == 0;
+            let classes: Vec<Vec<Option<u32>>> = (0..n).map(|_| (0..6).map(|_| (classed && rng.below(3) == 0).then(|| rng.below(2) as u32)).collect()).collect();
             // Slots of one class are one value, which one register holds.
             let mut entered: Vec<(usize, usize, bool)> = Vec::new();
             for slot in 0..6 {

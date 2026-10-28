@@ -157,6 +157,9 @@ pub struct Cache {
     names: std::collections::BTreeMap<usize, u32>,
     /// Named slots whose stack home is stale, with the value each names.
     dirty: SmallVec<[(usize, u32); WINDOW]>,
+    /// Slots the code entered with this window writes before it may read their stack homes, whose
+    /// dirty values an edge into it drops. See Note [Window liveness].
+    unobserved: Slots,
 }
 
 /// Two windows are equal when each register's value has the same names, form and dirty slots.
@@ -197,22 +200,24 @@ impl std::fmt::Display for Cache {
 
 impl Cache {
     /// A block's entry window: `regs`, those of `unboxed` unboxed, named as the block's values are
-    /// at its start, `at`, those of `dirty` dirty. A clean value marked dirty is only stored again,
-    /// so any slot can be.
-    pub fn entry(regs: Placement, unboxed: &BitSet, dirty: &Slots, at: At) -> Cache {
+    /// at its start, `at`, those of `dirty` dirty, its block observing the stack homes of only the
+    /// slots of `observed`. A clean value marked dirty is only stored again, so any slot can be.
+    pub fn entry(regs: Placement, unboxed: &BitSet, dirty: &Slots, observed: &Slots, at: At) -> Cache {
         let mut entry = Cache::default();
         entry.hold(&regs, |reg, _| unboxed.contains(reg));
         entry.name(at);
         entry.dirty = entry.names.iter().filter(|&(&slot, _)| dirty.contains(slot)).map(|(&slot, &value)| (slot, value)).collect();
+        entry.unobserved = Slots::every().without(observed);
         entry
     }
 
     /// Leave the window's contents for a block expecting `to`: store the dirty values `to` doesn't
-    /// carry dirty, then fill its registers (see Note [Window allocation]). The window itself is
-    /// unchanged, for the paths that don't take this edge. The two are matched by slot, since each
-    /// has the value numbers of its own block.
+    /// carry dirty and may read the stack homes of, then fill its registers (see Note [Window
+    /// allocation]). The window itself is unchanged, for the paths that don't take this edge. The
+    /// two are matched by slot, since each has the value numbers of its own block.
     pub fn transfer(&self, to: &Cache) -> SmallVec<[Emit; 16]> {
-        let mut emits: SmallVec<[Emit; 16]> = self.dirty_slots().filter(|&slot| !to.is_dirty(slot)).map(|slot| self.store(slot)).collect();
+        let stored = |slot: usize| !to.is_dirty(slot) && !to.unobserved.contains(slot);
+        let mut emits: SmallVec<[Emit; 16]> = self.dirty_slots().filter(|&slot| stored(slot)).map(|slot| self.store(slot)).collect();
         let mut wants: SmallVec<[(Loc, Wanted); WINDOW]> = SmallVec::new();
         for reg in 0..WINDOW {
             let Some(value) = to.regs[reg] else { continue };
@@ -782,7 +787,7 @@ fn parallel_move(wants: &[(Loc, Wanted)], holding: &[(Loc, u32)], emits: &mut Sm
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::window::windowed;
     use std::collections::HashMap;
@@ -796,28 +801,28 @@ mod tests {
     /// the stack must hold every slot's current value. A value is an id. A slot never written has
     /// its own, a write makes a new one, and a rename copies its source's.
     #[derive(Debug, Default, Clone)]
-    struct Machine {
-        memory: HashMap<usize, u64>,
-        current: HashMap<usize, u64>,
+    pub(crate) struct Machine {
+        pub(crate) memory: HashMap<usize, u64>,
+        pub(crate) current: HashMap<usize, u64>,
         regs: [Option<u64>; WINDOW + 1],
         xregs: [Option<u64>; WINDOW + 1],
         next: u64,
     }
 
     impl Machine {
-        fn version(map: &HashMap<usize, u64>, slot: usize) -> u64 {
+        pub(crate) fn version(map: &HashMap<usize, u64>, slot: usize) -> u64 {
             map.get(&slot).copied().unwrap_or(slot as u64)
         }
         /// A value no slot has had.
-        fn fresh(&mut self) -> u64 {
+        pub(crate) fn fresh(&mut self) -> u64 {
             self.next += 1;
             1 << 32 | self.next
         }
-        fn half(&mut self, loc: Loc) -> &mut Option<u64> {
+        pub(crate) fn half(&mut self, loc: Loc) -> &mut Option<u64> {
             if loc.unboxed { &mut self.xregs[loc.reg] } else { &mut self.regs[loc.reg] }
         }
         /// Load the registers with the window `cache` describes, each holding its slots' value.
-        fn holding(&mut self, cache: &Cache) {
+        pub(crate) fn holding(&mut self, cache: &Cache) {
             for (reg, slot) in cache.regs().iter().enumerate() {
                 let value = slot.map(|slot| Self::version(&self.current, slot));
                 *self.half(cache.loc(reg)) = value;
@@ -825,13 +830,13 @@ mod tests {
         }
         /// Check that each register of `cache` holds the current value of every slot naming it, in its
         /// form.
-        fn check(&mut self, cache: &Cache, what: &str) {
+        pub(crate) fn check(&mut self, cache: &Cache, what: &str) {
             for (reg, slot) in cache.slots() {
                 let current = Self::version(&self.current, slot);
                 assert_eq!(*self.half(cache.loc(reg)), Some(current), "{what}: slot {slot} in register {reg} of {cache}");
             }
         }
-        fn exec(&mut self, emit: Emit, op: Option<Op>, regs: &[usize]) {
+        pub(crate) fn exec(&mut self, emit: Emit, op: Option<Op>, regs: &[usize]) {
             match emit {
                 Emit::Load { reg, slot, unboxed } => {
                     *self.half(Loc { reg, unboxed }) = Some(Self::version(&self.memory, slot));
