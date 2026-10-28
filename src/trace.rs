@@ -258,10 +258,14 @@ impl Policy {
 // from the values its slots name at the jump, and a renaming there starts a
 // value that lasts to the block's end.
 //
-// A copy's output names its input's value, and at a block's start the slots its
-// context knows hold one value name one. The values a copy or a class joins are
-// one value, known by the lowest of their numbers. The JIT's window names
-// values the same way, from the same classes and copies.
+// A copy's output names its input's value to its block's end, and at a block's
+// start the slots its context knows hold one value name one. The values a copy
+// or a class joins are one value, known by the lowest of their numbers. A block
+// may be entered by any edge, even one a later region links to it, so only its
+// context says which of its slots are one value: the block a copy's trace goes on
+// into starts a value of its own for the copy's output, in a register from the
+// block's start, a copy of the value the jump has. The JIT's window names values
+// the same way, from the same classes and copies.
 
 // Note [Window liveness]
 // ~~~~~~~~~~~~~~~~~~~~~~
@@ -628,6 +632,11 @@ ascent::ascent! {
     // A renaming on a line, at its position there.
     relation cut(Line, usize, (usize, usize));
     cut(*line, *slot, (*k, *i)) <-- span(line, b, k, lo, hi), renamed(b, slot, i), if lo <= i && i < hi;
+    // A copy's output, at its block's jump into the next block of its trace. See Note [Value
+    // numbering].
+    relation handed(Line, usize, (usize, usize));
+    handed(Line::Trace(*t), *to, (*k, *e)) <-- copy(b, i, _, to), trace(t, k, b), step(b, _), end(b, e), if i < e;
+    cut(*line, *slot, *at) <-- handed(line, slot, at);
     // Where each value a slot names along a line starts, at the line's start or after a cut, and
     // its last position: the slot's next cut, else the line's end.
     relation start(Line, usize, (usize, usize));
@@ -650,7 +659,8 @@ ascent::ascent! {
     // events and its value: a range's part in each block of its line it reaches.
     relation segment(BlockId, usize, usize, usize, u32);
     segment(*b, *slot, first, last, *value) <-- valued(line, slot, from, value), range(line, slot, from, ?Dual(to)), span(line, b, k, lo, hi),
-        if from.0 <= *k && *k <= to.0, let first = if from.0 == *k { from.1 } else { *lo }, let last = if to.0 == *k { to.1 } else { *hi - 1 };
+        if from.0 <= *k && *k <= to.0, let first = if from.0 == *k { from.1 } else { *lo }, let last = if to.0 == *k { to.1 } else { *hi - 1 },
+        if first <= last;
     // The values a copy joins, and those the slots of a class name at a block's start, are one,
     // known by the lowest of their numbers.
     lattice value(u32, Dual<u32>);
@@ -744,6 +754,8 @@ ascent::ascent! {
     // The values on either side of an edge leaving its line, for each slot live into its target: a
     // copy the edge makes, as often as the edge runs.
     relation pair(u32, u32, u64);
+    pair(*from, *to, *w) <-- handed(line, slot, at), if let Line::Trace(t) = line, trace(t, k, b), if *k == at.0, step(b, n), edge(b, n, w),
+        segment(b, slot, first, last, from), if *first <= at.1 && at.1 <= *last, segment(n, slot, 0, _, to);
     pair(*from, *to, *w) <-- crossing(b, i, t), live_into(t, slot), edge(b, t, w),
         segment(b, slot, first, last, from), if first <= i && i <= last, segment(t, slot, 0, _, to);
 }
@@ -1009,12 +1021,15 @@ impl Region {
         let firsts: HashMap<Line, (usize, usize), FxBuildHasher> = program.bounds.iter().map(|&(line, first, _)| (line, first)).collect();
         let mut spans: HashMap<(u32, usize), Span, FxBuildHasher> = HashMap::default();
         let mut spill_weights: HashMap<u32, u64, FxBuildHasher> = HashMap::default();
+        let handed: HashSet<(Line, usize, (usize, usize)), FxBuildHasher> = program.handed.iter().map(|&(line, slot, (k, e))| (line, slot, (k, e + 1))).collect();
         for &(line, slot, (k, event), value) in &program.valued {
             let b = block_on(&line, k);
             let value = first_of[&value];
             let span = spans.entry((value, line_of(&line))).or_default();
             let held = if firsts[&line] == (k, event) {
                 (k, before(b, event))
+            } else if handed.contains(&(line, slot, (k, event))) {
+                (k + 1, 0)
             } else if self.blocks[b].events[event - 1] == Event::Write(slot) {
                 *spill_weights.entry(value).or_default() += self.blocks[b].weight;
                 span.made = true;

@@ -618,12 +618,9 @@ mod tests {
         });
         let slots: Vec<usize> = (0..=slots.flatten().copied().chain(regs.iter().flatten().copied()).max().unwrap_or(0)).collect();
         // Classes say slots are equal, which a random region's paths needn't make them, so only a
-        // region with none runs. Nor does one with copies: a copy's slots are one value where its
-        // trace goes on into the next block, though another edge into that block may bring them
-        // apart, and its entry window then has one register for both.
+        // region with none runs.
         let mut rng = Rng(0x9e3779b97f4a7c15);
-        let copies = blocks.iter().flatten().any(|res| matches!(res, Residual::Op(w) if w.copies()));
-        let runs = if classes.iter().flatten().all(Option::is_none) && !copies { 8 } else { 0 };
+        let runs = if classes.iter().flatten().all(Option::is_none) { 8 } else { 0 };
         for _ in 0..runs {
             let mut machine = Machine::default();
             for slot in dirty.iter() {
