@@ -2654,7 +2654,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         self.jctx.region_headers = region.loop_headers().map(|header| ids[header]).collect();
         let traces = region.traces(policy);
         window_dump!(self.jctx, "traces {}", traces.iter().map(|trace| trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | "));
-        let hot = region.hot_path(&traces, &entered.dirty());
         // Each residual as planning sees it: a window op as the walk's events have it.
         let steps: Vec<Vec<Step>> = ids
             .iter()
@@ -2669,7 +2668,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 }).collect()
             })
             .collect();
-        let plans = crate::window_plan::plan(&region, &traces, &hot, &steps, entered.regs());
+        let (plans, hot) = crate::window_plan::plan(&region, &traces, &entered.dirty(), &steps, entered.regs());
         // The region's blocks, which of them head loops, its traces, their future uses and plans,
         // for `just trace-sql`.
         #[cfg(feature = "tracing")]

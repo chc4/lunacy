@@ -32,8 +32,9 @@ use crate::window_alloc::{Cache, Framed, Op, Placement, RENAME};
 // when the value can have it. Each copy an edge leaving its line makes is a move too, the most
 // often run tried first.
 //
-// A value the coloring spills has no register: its slot's stack home holds it, and a window op
-// loads it into its run. An emitted op needs its operands in registers, so it has a spilled value
+// A value the coloring spills has no register: its slot's stack home holds it, stored where the
+// value leaves the registers, and a window op loads it into its run. Its slot is clean from there
+// on, so the coloring is run again on liveness that knows it (Note [Window liveness]). An emitted op needs its operands in registers, so it has a spilled value
 // in a register of its own just at the op, a value of its own the coloring is run again with. A
 // `Move` of a spilled value runs as a window op, and of one with a register is a rename.
 //
@@ -168,9 +169,28 @@ fn runs(region: &Region, traces: &[Vec<usize>], hots: &[usize], hot: &HotPath, s
     chosen
 }
 
-/// Plan each block of `region`, whose residuals are `steps`, its entry entered with `entered`, a
-/// slot naming each register's value.
-pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Step>], entered: [Option<usize>; WINDOW]) -> Vec<BlockPlan> {
+/// Plan each block of `region`, whose residuals are `steps`, the region entered with a window
+/// holding in each register the value `entered` names, with the slots of `entering` dirty, and the
+/// hot path it is planned with. A coloring that spills values colors again with their slots
+/// stored where they leave registers. See Note [Window planning].
+pub fn plan(region: &Region, traces: &[Vec<usize>], entering: &Slots, steps: &[Vec<Step>], entered: [Option<usize>; WINDOW]) -> (Vec<BlockPlan>, HotPath) {
+    let mut spilled: HashSet<u32, FxBuildHasher> = HashSet::default();
+    let mut numbers = None;
+    loop {
+        let mut spills: Vec<u32> = spilled.iter().copied().collect();
+        spills.sort_unstable();
+        let hot = region.hot_path(traces, entering, &spills);
+        let numbers = numbers.get_or_insert_with(|| hot.numbers.clone());
+        assert_eq!(*numbers, hot.numbers, "spills renumbered the region");
+        if let Some(plans) = color(region, traces, &hot, steps, entered, &mut spilled) {
+            return (plans, hot);
+        }
+    }
+}
+
+/// Color `region`'s values along `hot`, those of `spilled` spilled already: the plans, or none if
+/// the coloring spills more, which it adds to `spilled`.
+fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Step>], entered: [Option<usize>; WINDOW], spilled: &mut HashSet<u32, FxBuildHasher>) -> Option<Vec<BlockPlan>> {
     let n = region.blocks.len();
     // Each block's trace and place in it, and how many of its residuals are on its trace's line,
     // up to its jump into the next block of its trace: the rest are its cold path's.
@@ -202,180 +222,178 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
         (hot.ranges.contains_key(&value) && !spilled.contains(&value)).then_some((i, value))
     };
 
-    let mut spilled: HashSet<u32, FxBuildHasher> = HashSet::default();
-    loop {
-        let mut nodes: Vec<Node> = (0..WINDOW).map(Node::Register).collect();
-        let mut ranges: Vec<SmallVec<[Range; 1]>> = vec![SmallVec::new(); WINDOW];
-        let mut cost: Vec<Option<u64>> = vec![None; WINDOW];
-        let mut values: Vec<u32> = hot.ranges.keys().copied().filter(|value| !spilled.contains(value)).collect();
-        values.sort_unstable();
-        for value in values {
-            nodes.push(Node::Value(value));
-            ranges.push(hot.ranges[&value].clone());
-            cost.push(Some(hot.spill_weights.get(&value).copied().unwrap_or(0)));
-        }
-        for b in 0..n {
-            let firsts = &region.blocks[b].firsts;
-            for (off, step) in steps[b].iter().enumerate() {
-                let Step::Emitted(op) = step else { continue };
-                for (&slot, access) in op.slots().iter().zip(op.op.accesses()) {
-                    let (event, half) = if access.writes() { (firsts[off + 1], 2 * off + 1) } else { (firsts[off], 2 * off) };
-                    let Some(value) = at(b, event).value(slot) else { continue };
-                    if spilled.contains(&value) && !nodes.contains(&Node::At(b, off, value)) {
-                        let place = (places[b].1, half);
-                        nodes.push(Node::At(b, off, value));
-                        ranges.push(SmallVec::from_elem(Range { line: line(b, off), from: place, to: place }, 1));
-                        cost.push(None);
-                    }
-                }
-            }
-        }
-        let id: HashMap<Node, usize, FxBuildHasher> = nodes.iter().enumerate().map(|(i, &node)| (node, i)).collect();
-        let mut graph = Graph::new(WINDOW, cost);
-        // Each line's ranges, by node.
-        let mut lines: HashMap<usize, Vec<(usize, Range)>, FxBuildHasher> = HashMap::default();
-        for (node, of) in ranges.iter().enumerate() {
-            for &range in of {
-                lines.entry(range.line).or_default().push((node, range));
-            }
-        }
-        for on in lines.values() {
-            for (i, &(u, a)) in on.iter().enumerate() {
-                for &(v, b) in &on[..i] {
-                    if u != v && a.overlaps(b) {
-                        graph.add_edge(u, v);
-                    }
-                }
-            }
-        }
-        // A window op's run overwrites its registers, and its operands move to and from them.
-        let mut moves: Vec<(u64, usize, usize)> = Vec::new();
-        for b in 0..n {
-            let firsts = &region.blocks[b].firsts;
-            let weight = region.blocks[b].weight;
-            for (off, step) in steps[b].iter().enumerate() {
-                let (op, skips) = match step {
-                    Step::Window(op, skips) => (op, skips),
-                    Step::Move(op, skips) if at(b, firsts[off]).value(op.slots()[0]).is_some_and(|value| spilled.contains(&value)) => (op, skips),
-                    _ => continue,
-                };
-                let free = alone_value(b, off, &spilled);
-                if let Some((_, value)) = free {
-                    for reg in (0..WINDOW).filter(|reg| !skips.contains(reg)) {
-                        graph.add_edge(id[&Node::Value(value)], reg);
-                    }
-                }
-                let fixed = |i: usize| free.is_none_or(|(alone, _)| alone != i);
-                let regs = op.run(skip(b, off));
-                let (slots, accesses) = (op.slots(), op.op.accesses());
-                let input = |i: usize| at(b, firsts[off]).value(slots[i]);
-                let (here, place) = (line(b, off), places[b].1);
-                for &(node, range) in lines.get(&here).into_iter().flatten() {
-                    if !range.across(here, place, off) {
-                        continue;
-                    }
-                    for i in (0..slots.len()).filter(|&i| fixed(i)) {
-                        let written = (0..slots.len()).any(|j| fixed(j) && regs[j] == regs[i] && accesses[j].writes());
-                        let kept = !written && nodes[node] == Node::Value(input(i).unwrap_or(u32::MAX));
-                        if !kept {
-                            graph.add_edge(node, regs[i]);
-                        }
-                    }
-                }
-                for (i, (&slot, access)) in slots.iter().zip(accesses).enumerate().filter(|&(i, _)| fixed(i)) {
-                    let value = if access.writes() { at(b, firsts[off + 1]).value(slot) } else { input(i) };
-                    if let Some(&node) = value.and_then(|value| id.get(&Node::Value(value))) {
-                        moves.push((weight, node, regs[i]));
-                    }
-                }
-            }
-        }
-        for (reg, slot) in entered.iter().enumerate() {
-            if let Some(&node) = slot.and_then(|slot| at(0, 0).value(slot)).and_then(|value| id.get(&Node::Value(value))) {
-                moves.push((region.blocks[0].weight, node, reg));
-            }
-        }
-        for &(from, to, weight) in &hot.pairs {
-            if let (Some(&u), Some(&v)) = (id.get(&Node::Value(from)), id.get(&Node::Value(to))) {
-                moves.push((weight, u, v));
-            }
-        }
-        moves.sort_by_key(|&(weight, _, _)| std::cmp::Reverse(weight));
-        for (_, u, v) in moves {
-            graph.add_move(u, v);
-        }
-        let coloring = graph.color();
-        let mut again = false;
-        for &node in &coloring.spilled {
-            match nodes[node] {
-                Node::Value(value) => {
-                    spilled.insert(value);
-                    again = true;
-                }
-                node => panic!("{node:?}, at an op, with no register"),
-            }
-        }
-        if again {
-            continue;
-        }
-        // The register of each value live at `place` on `line`, and of each value just at the
-        // emitted op `at`.
-        let window = |line: usize, place: (usize, usize), op: Option<(usize, usize)>| {
-            let mut placement: Placement = [None; WINDOW];
-            for (node, &kind) in nodes.iter().enumerate() {
-                let value = match kind {
-                    Node::Value(value) if ranges[node].iter().any(|range| contains(range, line, place)) => value,
-                    Node::At(b, off, value) if Some((b, off)) == op && ranges[node][0].from == place => value,
-                    _ => continue,
-                };
-                let reg = coloring.colors[node].expect("a value with a register");
-                assert!(placement[reg].is_none(), "two values live at once in register {reg}");
-                placement[reg] = Some(value);
-            }
-            placement
-        };
-        return (0..n)
-            .map(|b| {
-                let (t, k) = places[b];
-                let firsts = &region.blocks[b].firsts;
-                let placed = steps[b]
-                    .iter()
-                    .enumerate()
-                    .map(|(off, step)| {
-                        let before = window(line(b, off), (k, 2 * off), Some((b, off)));
-                        match step {
-                            Step::Window(..) => {
-                                let skip = alone_value(b, off, &spilled).map_or(skip(b, off), |(_, value)| coloring.colors[id[&Node::Value(value)]].expect("a value with a register"));
-                                Some((skip as u8, before))
-                            }
-                            Step::Move(op, _) => match at(b, firsts[off]).value(op.slots()[0]) {
-                                Some(value) if spilled.contains(&value) => Some((skip(b, off) as u8, before)),
-                                _ => Some((RENAME as u8, before)),
-                            },
-                            Step::Emitted(op) => {
-                                let out = op.slots().iter().zip(op.op.accesses()).find(|(_, access)| access.writes()).map_or(0, |(&slot, _)| {
-                                    let value = at(b, firsts[off + 1]).value(slot).expect("an output the value numbering names");
-                                    let node = id.get(&Node::Value(value)).or_else(|| id.get(&Node::At(b, off, value))).expect("an output with a register");
-                                    coloring.colors[*node].expect("an output with a register")
-                                });
-                                Some((out as u8, before))
-                            }
-                            Step::Other => None,
-                        }
-                    })
-                    .collect();
-                BlockPlan {
-                    entry: window(t, (k, 0), None),
-                    unboxed: BitSet::default(),
-                    dirty: hot.stale[b],
-                    observed: hot.observed[b],
-                    placed,
-                    numbers: hot.numbers[b].clone(),
-                    firsts: firsts.clone(),
-                }
-            })
-            .collect();
+    let mut nodes: Vec<Node> = (0..WINDOW).map(Node::Register).collect();
+    let mut ranges: Vec<SmallVec<[Range; 1]>> = vec![SmallVec::new(); WINDOW];
+    let mut cost: Vec<Option<u64>> = vec![None; WINDOW];
+    let mut values: Vec<u32> = hot.ranges.keys().copied().filter(|value| !spilled.contains(value)).collect();
+    values.sort_unstable();
+    for value in values {
+        nodes.push(Node::Value(value));
+        ranges.push(hot.ranges[&value].clone());
+        cost.push(Some(hot.spill_weights.get(&value).copied().unwrap_or(0)));
     }
+    for b in 0..n {
+        let firsts = &region.blocks[b].firsts;
+        for (off, step) in steps[b].iter().enumerate() {
+            let Step::Emitted(op) = step else { continue };
+            for (&slot, access) in op.slots().iter().zip(op.op.accesses()) {
+                let (event, half) = if access.writes() { (firsts[off + 1], 2 * off + 1) } else { (firsts[off], 2 * off) };
+                let Some(value) = at(b, event).value(slot) else { continue };
+                if spilled.contains(&value) && !nodes.contains(&Node::At(b, off, value)) {
+                    let place = (places[b].1, half);
+                    nodes.push(Node::At(b, off, value));
+                    ranges.push(SmallVec::from_elem(Range { line: line(b, off), from: place, to: place }, 1));
+                    cost.push(None);
+                }
+            }
+        }
+    }
+    let id: HashMap<Node, usize, FxBuildHasher> = nodes.iter().enumerate().map(|(i, &node)| (node, i)).collect();
+    let mut graph = Graph::new(WINDOW, cost);
+    // Each line's ranges, by node.
+    let mut lines: HashMap<usize, Vec<(usize, Range)>, FxBuildHasher> = HashMap::default();
+    for (node, of) in ranges.iter().enumerate() {
+        for &range in of {
+            lines.entry(range.line).or_default().push((node, range));
+        }
+    }
+    for on in lines.values() {
+        for (i, &(u, a)) in on.iter().enumerate() {
+            for &(v, b) in &on[..i] {
+                if u != v && a.overlaps(b) {
+                    graph.add_edge(u, v);
+                }
+            }
+        }
+    }
+    // A window op's run overwrites its registers, and its operands move to and from them.
+    let mut moves: Vec<(u64, usize, usize)> = Vec::new();
+    for b in 0..n {
+        let firsts = &region.blocks[b].firsts;
+        let weight = region.blocks[b].weight;
+        for (off, step) in steps[b].iter().enumerate() {
+            let (op, skips) = match step {
+                Step::Window(op, skips) => (op, skips),
+                Step::Move(op, skips) if at(b, firsts[off]).value(op.slots()[0]).is_some_and(|value| spilled.contains(&value)) => (op, skips),
+                _ => continue,
+            };
+            let free = alone_value(b, off, spilled);
+            if let Some((_, value)) = free {
+                for reg in (0..WINDOW).filter(|reg| !skips.contains(reg)) {
+                    graph.add_edge(id[&Node::Value(value)], reg);
+                }
+            }
+            let fixed = |i: usize| free.is_none_or(|(alone, _)| alone != i);
+            let regs = op.run(skip(b, off));
+            let (slots, accesses) = (op.slots(), op.op.accesses());
+            let input = |i: usize| at(b, firsts[off]).value(slots[i]);
+            let (here, place) = (line(b, off), places[b].1);
+            for &(node, range) in lines.get(&here).into_iter().flatten() {
+                if !range.across(here, place, off) {
+                    continue;
+                }
+                for i in (0..slots.len()).filter(|&i| fixed(i)) {
+                    let written = (0..slots.len()).any(|j| fixed(j) && regs[j] == regs[i] && accesses[j].writes());
+                    let kept = !written && nodes[node] == Node::Value(input(i).unwrap_or(u32::MAX));
+                    if !kept {
+                        graph.add_edge(node, regs[i]);
+                    }
+                }
+            }
+            for (i, (&slot, access)) in slots.iter().zip(accesses).enumerate().filter(|&(i, _)| fixed(i)) {
+                let value = if access.writes() { at(b, firsts[off + 1]).value(slot) } else { input(i) };
+                if let Some(&node) = value.and_then(|value| id.get(&Node::Value(value))) {
+                    moves.push((weight, node, regs[i]));
+                }
+            }
+        }
+    }
+    for (reg, slot) in entered.iter().enumerate() {
+        if let Some(&node) = slot.and_then(|slot| at(0, 0).value(slot)).and_then(|value| id.get(&Node::Value(value))) {
+            moves.push((region.blocks[0].weight, node, reg));
+        }
+    }
+    for &(from, to, weight) in &hot.pairs {
+        if let (Some(&u), Some(&v)) = (id.get(&Node::Value(from)), id.get(&Node::Value(to))) {
+            moves.push((weight, u, v));
+        }
+    }
+    moves.sort_by_key(|&(weight, _, _)| std::cmp::Reverse(weight));
+    for (_, u, v) in moves {
+        graph.add_move(u, v);
+    }
+    let coloring = graph.color();
+    let mut again = false;
+    for &node in &coloring.spilled {
+        match nodes[node] {
+            Node::Value(value) => {
+                spilled.insert(value);
+                again = true;
+            }
+            node => panic!("{node:?}, at an op, with no register"),
+        }
+    }
+    if again {
+        return None;
+    }
+    // The register of each value live at `place` on `line`, and of each value just at the
+    // emitted op `at`.
+    let window = |line: usize, place: (usize, usize), op: Option<(usize, usize)>| {
+        let mut placement: Placement = [None; WINDOW];
+        for (node, &kind) in nodes.iter().enumerate() {
+            let value = match kind {
+                Node::Value(value) if ranges[node].iter().any(|range| contains(range, line, place)) => value,
+                Node::At(b, off, value) if Some((b, off)) == op && ranges[node][0].from == place => value,
+                _ => continue,
+            };
+            let reg = coloring.colors[node].expect("a value with a register");
+            assert!(placement[reg].is_none(), "two values live at once in register {reg}");
+            placement[reg] = Some(value);
+        }
+        placement
+    };
+    let plans = (0..n)
+        .map(|b| {
+            let (t, k) = places[b];
+            let firsts = &region.blocks[b].firsts;
+            let placed = steps[b]
+                .iter()
+                .enumerate()
+                .map(|(off, step)| {
+                    let before = window(line(b, off), (k, 2 * off), Some((b, off)));
+                    match step {
+                        Step::Window(..) => {
+                            let skip = alone_value(b, off, spilled).map_or(skip(b, off), |(_, value)| coloring.colors[id[&Node::Value(value)]].expect("a value with a register"));
+                            Some((skip as u8, before))
+                        }
+                        Step::Move(op, _) => match at(b, firsts[off]).value(op.slots()[0]) {
+                            Some(value) if spilled.contains(&value) => Some((skip(b, off) as u8, before)),
+                            _ => Some((RENAME as u8, before)),
+                        },
+                        Step::Emitted(op) => {
+                            let out = op.slots().iter().zip(op.op.accesses()).find(|(_, access)| access.writes()).map_or(0, |(&slot, _)| {
+                                let value = at(b, firsts[off + 1]).value(slot).expect("an output the value numbering names");
+                                let node = id.get(&Node::Value(value)).or_else(|| id.get(&Node::At(b, off, value))).expect("an output with a register");
+                                coloring.colors[*node].expect("an output with a register")
+                            });
+                            Some((out as u8, before))
+                        }
+                        Step::Other => None,
+                    }
+                })
+                .collect();
+            BlockPlan {
+                entry: window(t, (k, 0), None),
+                unboxed: BitSet::default(),
+                dirty: hot.stale[b],
+                observed: hot.observed[b],
+                placed,
+                numbers: hot.numbers[b].clone(),
+                firsts: firsts.clone(),
+            }
+        })
+        .collect();
+    Some(plans)
 }
 
 #[cfg(test)]
@@ -558,8 +576,7 @@ mod tests {
                 dirty.insert(slot);
             }
         }
-        let hot = region.hot_path(&traces, &dirty);
-        let plans = plan(&region, &traces, &hot, &steps, regs);
+        let (plans, hot) = plan(&region, &traces, &dirty, &steps, regs);
         // The window is of code elsewhere, whose numbering names each of its slots a value of its own.
         let numbers: Vec<Number> = regs.iter().flatten().map(|&slot| Number { slot, start: 0, last: 0, value: slot as u32 }).collect();
         let start = At { numbers: &numbers, event: 0 };
