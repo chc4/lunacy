@@ -5168,7 +5168,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             {
                 args.push(("hotness", block.jit_info.hotness.get().into()));
                 args.push(("jit_entry", (block.jit_info.entry.is_some() as u64).into()));
-                args.push(("compiled", (self.jctx.blocks.contains_key(&BlockId(id)) as u64).into()));
+                args.push(("compiled", (self.jctx.coded.contains(&BlockId(id)) as u64).into()));
             }
             crate::tracing::instant("spec", "block_summary", &args);
         }
@@ -5606,7 +5606,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     /// jump. See Note [Thunk stitching].
     fn compiled(&self, block: BlockId) -> bool {
         #[cfg(feature = "jit")]
-        return self.jctx.blocks.contains_key(&block);
+        return self.jctx.coded.contains(&block);
         #[cfg(not(feature = "jit"))]
         return false;
     }

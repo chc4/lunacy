@@ -173,6 +173,15 @@ pub fn get_ptr_from_closure(f: &dyn for <'a, 'b, 'src, 'intern> Fn(&mut Owner, &
 // slots stay dirty, and its values stay in their registers where the region can
 // keep them there (Note [Window planning]).
 
+// Note [Exposed blocks]
+// ~~~~~~~~~~~~~~~~~~~~~
+// Code from outside a region enters it only at its exposed blocks: its entry and its loop
+// headers. Thunks, other regions and the interpreter see no code for its other blocks, and
+// compile such a block again as they would any new one, so a block may have code in several
+// regions. A thunk in it has a site in each, which forcing, linking and unlinking reach every one
+// of. The entry window of a block that isn't exposed is then a contract only with the edges of
+// its own region.
+
 // Note [Snapshots]
 // ~~~~~~~~~~~~~~~~
 // Flushing the window, storing its dirty registers to their slots, is data:
@@ -1249,7 +1258,11 @@ fn jit_size() -> usize {
 }
 pub struct JitContext {
     pub memory: std::cell::Cell<dynasmrt::mmap::ExecutableBuffer>,
+    /// The JIT code of each block code may enter: each region's exposed blocks, and every block of
+    /// the region being compiled. See Note [Exposed blocks].
     pub blocks: HashMap<BlockId, JitBlock, FxBuildHasher>,
+    /// Every block with JIT code, in any region.
+    pub coded: std::collections::HashSet<BlockId, FxBuildHasher>,
     pub pending: BTreeMap<BlockId, Pending>,
     pub stencils: Stencils,
     pub used: usize,
@@ -1272,17 +1285,17 @@ pub struct JitContext {
     /// `Specializer::inline_chains`.
     #[cfg(feature = "jit_disasm")]
     pub functions: HashMap<BlockId, String>,
-    /// Each thunk compiled into JIT code, by block and offset. See Note
-    /// [Thunk stitching].
-    thunk_sites: HashMap<(BlockId, usize), ThunkSite, FxBuildHasher>,
+    /// Each thunk compiled into JIT code, by block and offset: a site in each region with code
+    /// for the block. See Note [Thunk stitching] and Note [Exposed blocks].
+    thunk_sites: HashMap<(BlockId, usize), Vec<ThunkSite>, FxBuildHasher>,
     /// Each thunk site linked, by what `thunk_sites` had it as, to unlink. See Note [Watched
     /// tables].
-    linked_sites: HashMap<(BlockId, usize), ThunkSite, FxBuildHasher>,
+    linked_sites: HashMap<(BlockId, usize), Vec<ThunkSite>, FxBuildHasher>,
     /// The thunk sites of the region being compiled, by offset in it.
     region_sites: Vec<(BlockId, usize, usize, Cache)>,
-    /// Each `PatchableJump` compiled: its jump, or the NOP5 it relaxed to, as a thunk site entered
-    /// with its target's window, and its exit's address.
-    patchable_sites: HashMap<(BlockId, usize), (ThunkSite, usize), FxBuildHasher>,
+    /// Each `PatchableJump` compiled, in each region with code for its block: its jump, or the
+    /// NOP5 it relaxed to, as a thunk site entered with its target's window, and its exit's address.
+    patchable_sites: HashMap<(BlockId, usize), Vec<(ThunkSite, usize)>, FxBuildHasher>,
     /// The `PatchableJump`s of the region being compiled: by offset in it, and their exits.
     region_patchables: Vec<(BlockId, usize, usize, DynamicLabel, Cache)>,
     /// Where each call JIT code makes of a function holds the function's frame size, by the
@@ -1661,6 +1674,7 @@ impl JitContext {
         let mut jctx = Self {
             memory: Cell::new(memory.make_exec().unwrap()),
             blocks: HashMap::default(),
+            coded: Default::default(),
             pending: BTreeMap::new(),
             thunk_sites: HashMap::default(),
             linked_sites: HashMap::default(),
@@ -2219,14 +2233,22 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         }
         let entrypoint: JitExec = unsafe { core::mem::transmute(slab.add(entry.0)) };
         for (block, off, at, window) in std::mem::take(&mut self.jctx.region_sites) {
-            self.jctx.thunk_sites.insert((block, off), ThunkSite { at: slab as usize + at, window });
+            self.jctx.thunk_sites.entry((block, off)).or_default().push(ThunkSite { at: slab as usize + at, window });
         }
         for (target, at, window) in std::mem::take(&mut self.jctx.region_edges) {
             self.jctx.waiting.entry(target).or_default().push(ThunkSite { at: slab as usize + at, window });
         }
         self.jctx.region_set = None;
         for (block, off, at, exit, window) in patchables {
-            self.jctx.patchable_sites.insert((block, off), (ThunkSite { at: slab as usize + at, window }, slab as usize + exit));
+            self.jctx.patchable_sites.entry((block, off)).or_default().push((ThunkSite { at: slab as usize + at, window }, slab as usize + exit));
+        }
+        // Only the region's entry and loop headers may be entered from outside it. See Note
+        // [Exposed blocks].
+        for &(block, _, _) in &compiled_offsets {
+            self.jctx.coded.insert(block);
+            if block != id && !self.jctx.region_headers.contains(&block) {
+                self.jctx.blocks.remove(&block);
+            }
         }
         // Thunk sites waiting for a block compiled here jump to it now.
         let ready: Vec<BlockId> = self.jctx.waiting.keys().filter(|target| self.jctx.blocks.contains_key(target)).copied().collect();
@@ -2354,32 +2376,38 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // Whether the site was compiled, not whether it ran: a thunk that never
         // ran is linked when it first runs and is forced, to a target compiled
         // by then or not.
-        let Some(site) = self.jctx.thunk_sites.remove(&(block, off)) else { return };
-        self.jctx.linked_sites.insert((block, off), site.clone());
-        if self.jctx.blocks.contains_key(&target) {
-            self.stitch_thunk(site, target);
-        } else {
-            self.jctx.waiting.entry(target).or_default().push(site);
+        let Some(sites) = self.jctx.thunk_sites.remove(&(block, off)) else { return };
+        self.jctx.linked_sites.entry((block, off)).or_default().extend(sites.iter().cloned());
+        for site in sites {
+            if self.jctx.blocks.contains_key(&target) {
+                self.stitch_thunk(site, target);
+            } else {
+                self.jctx.waiting.entry(target).or_default().push(site);
+            }
         }
     }
 
     /// The thunk at `off` in `block` is a thunk again: its JIT code, if linked, exits again. See
     /// Note [Watched tables].
     pub fn unlink_thunk(&mut self, block: BlockId, off: usize) {
-        if let Some((site, exit)) = self.jctx.patchable_sites.remove(&(block, off)) {
-            let rel = i32::try_from(exit as isize - (site.at as isize + NOP5.len() as isize)).expect("a patchable jump's exit within rel32 of it");
-            let mut jmp = [0xe9, 0, 0, 0, 0];
-            jmp[1..].copy_from_slice(&rel.to_le_bytes());
-            self.jctx.patch(site.at, &jmp);
-            self.jctx.thunk_sites.insert((block, off), site);
+        if let Some(patchables) = self.jctx.patchable_sites.remove(&(block, off)) {
+            for (site, exit) in patchables {
+                let rel = i32::try_from(exit as isize - (site.at as isize + NOP5.len() as isize)).expect("a patchable jump's exit within rel32 of it");
+                let mut jmp = [0xe9, 0, 0, 0, 0];
+                jmp[1..].copy_from_slice(&rel.to_le_bytes());
+                self.jctx.patch(site.at, &jmp);
+                self.jctx.thunk_sites.entry((block, off)).or_default().push(site);
+            }
             return;
         }
-        let Some(site) = self.jctx.linked_sites.remove(&(block, off)) else { return };
-        for waiting in self.jctx.waiting.values_mut() {
-            waiting.retain(|other| other.at != site.at);
+        let Some(sites) = self.jctx.linked_sites.remove(&(block, off)) else { return };
+        for site in sites {
+            for waiting in self.jctx.waiting.values_mut() {
+                waiting.retain(|other| other.at != site.at);
+            }
+            self.jctx.patch(site.at, &NOP5);
+            self.jctx.thunk_sites.entry((block, off)).or_default().push(site);
         }
-        self.jctx.patch(site.at, &NOP5);
-        self.jctx.thunk_sites.insert((block, off), site);
     }
 
     /// Make the thunk site `site` jump into `target`'s JIT code, through its
