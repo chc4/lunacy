@@ -20,8 +20,11 @@ use crate::window_alloc::{Cache, Framed, Placement, RENAME};
 // same registers whichever edge it is entered by, and code generation moves a value only into an
 // op's run, or across an edge whose copy the coloring couldn't coalesce.
 //
-// A window op's operands are a run at its `SKIP`, the highest it can run at, chosen before the
-// coloring. The op overwrites its run's registers, so a value live across it interferes with each
+// A window op's operands are a run at its `SKIP`, chosen before the coloring, along each line in
+// order: the one with the most of its inputs where an earlier window op left them, then the one
+// whose run has the most registers earlier runs used, which long-lived values lose fewest
+// registers to, then the highest. The op overwrites its run's registers, so a value live across it
+// interferes with each
 // of them but its own operand's, if it is an input it only reads. Each input and output of the op
 // is a move to its operand's register, which coalescing removes when the value can have it. Each
 // copy an edge leaving its line makes is a move too, the most often run tried first.
@@ -80,6 +83,62 @@ enum Node {
     At(usize, usize, u32),
 }
 
+/// The `SKIP` each window op of `region` runs at, by its block and residual: the one with the most
+/// of its inputs where an earlier window op along its line left them, then with the most registers
+/// earlier runs along its line used, then the highest. `hots` is how many of each block's residuals
+/// are on its trace's line. See Note [Window planning].
+fn runs(region: &Region, traces: &[Vec<usize>], hots: &[usize], hot: &HotPath, steps: &[Vec<Step>]) -> HashMap<(usize, usize), usize, FxBuildHasher> {
+    #[derive(Clone, Default)]
+    struct Runs {
+        /// The register an earlier run left each value in.
+        left: HashMap<u32, usize, FxBuildHasher>,
+        /// The registers earlier runs used.
+        used: [bool; WINDOW],
+    }
+    let mut chosen = HashMap::default();
+    let mut choose = |b: usize, off: usize, runs: &mut Runs| {
+        let (op, skips) = match &steps[b][off] {
+            Step::Window(op, skips) | Step::Move(op, skips) => (op, skips),
+            _ => return,
+        };
+        let firsts = &region.blocks[b].firsts;
+        let (before, after) = (At { numbers: &hot.numbers[b], event: firsts[off] }, At { numbers: &hot.numbers[b], event: firsts[off + 1] });
+        let (slots, accesses) = (op.slots(), op.op.accesses());
+        let inputs: SmallVec<[(usize, u32); WINDOW]> = (0..slots.len()).filter(|&i| accesses[i].reads()).filter_map(|i| Some((i, before.value(slots[i])?))).collect();
+        let outputs: SmallVec<[(usize, u32); WINDOW]> = (0..slots.len()).filter(|&i| accesses[i].writes()).filter_map(|i| Some((i, after.value(slots[i])?))).collect();
+        let left = |skip: usize| inputs.iter().filter(|&&(i, value)| runs.left.get(&value) == Some(&(skip + i))).count();
+        let reused = |skip: usize| (skip..skip + slots.len()).filter(|&reg| runs.used[reg]).count();
+        let skip = skips
+            .iter()
+            .copied()
+            .filter(|&skip| skip + slots.len() <= WINDOW)
+            .max_by_key(|&skip| (left(skip), reused(skip), skip))
+            .expect("a window op with a usable SKIP");
+        let run = skip..skip + slots.len();
+        runs.left.retain(|_, reg| !run.contains(reg));
+        for &(i, value) in inputs.iter().chain(&outputs) {
+            runs.left.insert(value, skip + i);
+        }
+        for reg in run {
+            runs.used[reg] = true;
+        }
+        chosen.insert((b, off), skip);
+    };
+    for trace in traces {
+        let mut runs = Runs::default();
+        for &b in trace {
+            for off in 0..hots[b] {
+                choose(b, off, &mut runs);
+            }
+            let mut cold = runs.clone();
+            for off in hots[b]..steps[b].len() {
+                choose(b, off, &mut cold);
+            }
+        }
+    }
+    chosen
+}
+
 /// Plan each block of `region`, whose residuals are `steps`.
 pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Step>]) -> Vec<BlockPlan> {
     let n = region.blocks.len();
@@ -100,7 +159,8 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
         .collect();
     let line = |b: usize, off: usize| if off < hots[b] { places[b].0 } else { traces.len() + b };
     let at = |b: usize, event: usize| At { numbers: &hot.numbers[b], event };
-    let skip = |op: &Framed, skips: &[usize]| skips.iter().copied().filter(|&skip| skip + op.slots().len() <= WINDOW).max().expect("a window op with a usable SKIP");
+    let skips = runs(region, traces, &hots, hot, steps);
+    let skip = |b: usize, off: usize| skips[&(b, off)];
     let contains = |range: &Range, line: usize, place: (usize, usize)| range.line == line && range.from <= place && place <= range.to;
 
     let mut spilled: HashSet<u32, FxBuildHasher> = HashSet::default();
@@ -155,12 +215,12 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
             let firsts = &region.blocks[b].firsts;
             let weight = region.blocks[b].weight;
             for (off, step) in steps[b].iter().enumerate() {
-                let (op, skips) = match step {
-                    Step::Window(op, skips) => (op, skips),
-                    Step::Move(op, skips) if at(b, firsts[off]).value(op.slots()[0]).is_some_and(|value| spilled.contains(&value)) => (op, skips),
+                let op = match step {
+                    Step::Window(op, _) => op,
+                    Step::Move(op, _) if at(b, firsts[off]).value(op.slots()[0]).is_some_and(|value| spilled.contains(&value)) => op,
                     _ => continue,
                 };
-                let skip = skip(op, skips);
+                let skip = skip(b, off);
                 let (slots, accesses) = (op.slots(), op.op.accesses());
                 let input = |i: usize| at(b, firsts[off]).value(slots[i]);
                 let (here, place) = (line(b, off), places[b].1);
@@ -232,9 +292,9 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
                     .map(|(off, step)| {
                         let before = window(line(b, off), (k, 2 * off), Some((b, off)));
                         match step {
-                            Step::Window(op, skips) => Some((skip(op, skips) as u8, before)),
-                            Step::Move(op, skips) => match at(b, firsts[off]).value(op.slots()[0]) {
-                                Some(value) if spilled.contains(&value) => Some((skip(op, skips) as u8, before)),
+                            Step::Window(..) => Some((skip(b, off) as u8, before)),
+                            Step::Move(op, _) => match at(b, firsts[off]).value(op.slots()[0]) {
+                                Some(value) if spilled.contains(&value) => Some((skip(b, off) as u8, before)),
                                 _ => Some((RENAME as u8, before)),
                             },
                             Step::Emitted(op) => {
