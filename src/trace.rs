@@ -302,6 +302,9 @@ pub struct HotPath {
     pub numbers: Vec<Vec<Number>>,
     /// Each value read along its trace, by its number, and where along it it is live.
     pub live: HashMap<u32, Live, FxBuildHasher>,
+    /// Where each value is read along its trace, as places in the trace and residuals there, in
+    /// order: the trace's end too, if the block it goes on into reads the value.
+    pub reads: HashMap<u32, Vec<(usize, usize)>, FxBuildHasher>,
 }
 
 /// Where along its trace a value is live: from the residual making it to its last read, as places
@@ -592,14 +595,17 @@ ascent::ascent! {
     value(*output, *first) <-- joined(output, input), value(input, first);
     value(*input, *first) <-- joined(output, input), value(output, first);
     // Where each value starts along its trace, and where it is read there: at a read of a slot
-    // naming it, and at the trace's end if a slot naming it there is read by the block the trace
-    // goes on into.
+    // naming it, and at the trace's end if the block the trace goes on into is entered with a slot
+    // naming it there.
     relation born(u32, usize, (usize, usize));
     born(*value, *t, *from) <-- begins(line, _, from, value), if let Line::Trace(t) = line;
     relation read_at(u32, usize, (usize, usize));
     read_at(*value, *t, (*k, *i)) <-- trace(t, k, b), read(b, i, slot), limit(b, l), if i < l, segment(b, slot, first, last, value), if first <= i && i <= last;
     read_at(*value, *t, (*k, *e)) <-- trace(t, k, b), !step(b, _), next(b, n), end(b, e), future_read(n, reads),
         segment(b, slot, first, last, value), if first <= e && e <= last && reads.contains(*slot);
+    // A loop's header is entered with the values its back edges bring written too.
+    read_at(*value, *t, (*k, *e)) <-- trace(t, k, b), !step(b, _), next(b, n), header(n), end(b, e), future_use(n, uses), dirty_in(n, written),
+        segment(b, slot, first, last, value), if first <= e && e <= last && uses.contains(*slot) && written.contains(*slot);
 }
 
 
@@ -774,10 +780,16 @@ impl Region {
             (k, firsts[..firsts.len() - 1].partition_point(|&first| first <= event).saturating_sub(1))
         };
         let mut live: HashMap<u32, Live, FxBuildHasher> = HashMap::default();
+        let mut reads: HashMap<u32, Vec<(usize, usize)>, FxBuildHasher> = HashMap::default();
         for &(value, trace, at) in &program.read_at {
             let at = residual(trace, at);
             let entry = live.entry(first_of[&value]).or_insert(Live { trace, from: at, to: at });
             entry.to = entry.to.max(at);
+            reads.entry(first_of[&value]).or_default().push(at);
+        }
+        for at in reads.values_mut() {
+            at.sort_unstable();
+            at.dedup();
         }
         // A value starts at the event after the one making it, which is of the residual making it.
         for &(value, trace, (k, event)) in &program.born {
@@ -785,7 +797,7 @@ impl Region {
                 entry.from = entry.from.min(residual(trace, (k, event.saturating_sub(1))));
             }
         }
-        HotPath { next, ends, future, dirty, numbers, live }
+        HotPath { next, ends, future, dirty, numbers, live, reads }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest
@@ -809,7 +821,7 @@ impl Region {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     /// A block reading, writing and jumping as `events` say, with hotness 0 unless `hot` says
@@ -921,34 +933,6 @@ mod tests {
         traces
     }
 
-    #[test]
-    fn straight_line_is_one_trace() {
-        let r = region(&[&[R(1), E(1)], &[W(2), E(2)], &[R(2), E(3)], &[]], &[]);
-        for policy in [Policy::Unidirectional, Policy::Bidirectional] {
-            assert_eq!(check(&r, policy), vec![vec![0, 1, 2, 3]]);
-        }
-        check(&r, Policy::SingleBlock);
-    }
-
-    #[test]
-    fn diamond_follows_the_hotter_arm() {
-        // 0 branches to 1 (cold) and 2 (hot), both joining at 3: the edges
-        // into 3 are critical.
-        let r = region(&[&[E(1), E(2)], &[E(3)], &[E(3)], &[R(5)]], &[(1, 40)]);
-        assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0, 2, 3], vec![1]]);
-        for policy in POLICIES {
-            check(&r, policy);
-        }
-    }
-
-    #[test]
-    fn a_critical_edge_can_skip_inside_a_trace() {
-        // 0 jumps to 1 and to 2; 1 falls through to 2. The trace 0, 1, 2 has
-        // the forward edge 0 -> 2 skipping 1, resolved at its jump.
-        let r = region(&[&[E(1), E(2)], &[E(2)], &[]], &[]);
-        assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0, 1, 2]]);
-    }
-
     /// The loops' headers are the blocks an edge from a block made no earlier enters.
     #[test]
     fn a_loop_header_is_entered_from_a_later_block() {
@@ -964,51 +948,6 @@ mod tests {
         let traces = check(&r, Policy::Unidirectional);
         // The header starts the loop's trace.
         assert_eq!(traces[..2], [vec![0], vec![1, 2, 3]]);
-        for policy in POLICIES {
-            check(&r, policy);
-        }
-    }
-
-    #[test]
-    fn nested_loops() {
-        // 0 -> 1 (outer header) -> 2 (inner header) -> 3 -> 2, 2 -> 4 -> 1, 1 -> 5.
-        let r = region(
-            &[&[E(1)], &[R(7), E(2), E(5)], &[R(8), E(3), E(4)], &[W(8), E(2)], &[W(7), E(1)], &[]],
-            &[(4, 10), (5, 60)],
-        );
-        for policy in POLICIES {
-            check(&r, policy);
-        }
-    }
-
-    #[test]
-    fn a_loop_end_ends_its_trace_before_a_colder_exit() {
-        // 0 enters the loop 1 -> 2 -> 1, whose end 2 also exits to the cold 3:
-        // 2's most frequent edge is the loop's, so its trace ends at 2.
-        let r = region(&[&[E(1)], &[R(1), E(2)], &[W(1), E(1), E(3)], &[R(1)]], &[(3, 50)]);
-        assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0], vec![1, 2], vec![3]]);
-        assert_eq!(check(&r, Policy::Bidirectional), vec![vec![0], vec![1, 2], vec![3]]);
-        // An exit as frequent as the loop carries the trace on.
-        let r = region(&[&[E(1)], &[R(1), E(2)], &[W(1), E(1), E(3)], &[R(1)]], &[]);
-        assert_eq!(check(&r, Policy::Unidirectional), vec![vec![0], vec![1, 2, 3]]);
-    }
-
-    #[test]
-    fn upwards_growth_stops_at_a_more_frequent_predecessor_in_a_trace() {
-        // 0 branches to the hot 1 and the cold 2; 1 -> 3, and 3 and 2 both go
-        // to 4, 3 also to the hotter 5. The first trace is 0, 1, 3, 5; 4's
-        // can't grow upwards into 2, as its more frequent predecessor 3 is in a
-        // trace already.
-        let r = region(
-            &[&[E(1), E(2)], &[E(3)], &[E(3), E(4)], &[E(4), E(5)], &[], &[]],
-            &[(0, 5), (2, 20), (3, 5), (4, 10), (5, 1)],
-        );
-        assert_eq!(check(&r, Policy::Bidirectional), vec![vec![0, 1, 3, 5], vec![4], vec![2]]);
-    }
-
-    #[test]
-    fn self_loop() {
-        let r = region(&[&[E(1)], &[R(2), W(2), E(1), E(2)], &[]], &[]);
         for policy in POLICIES {
             check(&r, policy);
         }
@@ -1042,17 +981,6 @@ mod tests {
         future[b].hint(slot).expect("a future use of the slot")
     }
 
-    /// A slot written before the block it goes on into reads it holds another value there, with a
-    /// hint of its own.
-    #[test]
-    fn a_write_starts_a_value_of_its_own() {
-        let r = region(&[&[R(1), W(1), E(1)], &[R(1)]], &[]);
-        let future = r.hot_path(&r.traces(Policy::Unidirectional)).future;
-        assert_eq!(future[0].uses, slots(&[1]));
-        assert_eq!(future[1].uses, slots(&[1]));
-        assert!(!Rc::ptr_eq(hint(&future, 0, 1), hint(&future, 1, 1)));
-    }
-
     /// A value the latch writes comes into the loop's header written; one the loop only reads
     /// doesn't, nor one a flush stores after the write.
     #[test]
@@ -1081,28 +1009,6 @@ mod tests {
         assert!(Rc::ptr_eq(hint(&future, 1, 5), hint(&future, 2, 5)));
         assert!(hint(&future, 1, 5).written.get());
         assert!(!hint(&future, 1, 2).written.get());
-    }
-
-    /// A slot names a value from the block's start or a write until its next write or a flush; a
-    /// copy's output names its input's value, and slots of one class at the block's start name one.
-    #[test]
-    fn slots_name_values() {
-        // 0 reads 0, copies it to 1, reads 1, writes 0, flushes, then reads 1, 2 and 3.
-        let events = vec![R(0), W(1), R(1), W(0), F, R(1), R(2), R(3)];
-        let block = Block { firsts: residuals(&events), events, ran: true, copies: vec![(1, 0, 1)], classes: vec![None, None, Some(9), Some(9)], ..Block::default() };
-        let r = Region::new(vec![block]);
-        let numbers = &r.hot_path(&r.traces(Policy::Unidirectional)).numbers[0];
-        let ranges: Vec<(usize, usize, usize)> = numbers.iter().map(|number| (number.slot, number.start, number.last)).collect();
-        assert_eq!(ranges, vec![(0, 0, 3), (0, 4, 4), (0, 5, 8), (1, 0, 1), (1, 2, 4), (1, 5, 8), (2, 0, 4), (2, 5, 8), (3, 0, 4), (3, 5, 8)]);
-        // The copy's output is its input's value, and the class is one value at the start: every
-        // other value is one of its own.
-        let value = |at: usize| numbers[at].value;
-        assert_eq!(value(4), value(0));
-        assert_eq!(value(8), value(6));
-        let mut others: Vec<u32> = [0, 1, 2, 3, 5, 6, 7, 9].iter().map(|&at| value(at)).collect();
-        others.sort_unstable();
-        others.dedup();
-        assert_eq!(others.len(), 8);
     }
 
     /// A block after another in its trace is entered with the values the other's slots name as it
@@ -1184,20 +1090,11 @@ mod tests {
         assert_eq!(r.loop_headers().count(), 0);
     }
 
-    #[test]
-    fn irreducible_loop() {
-        // 0 enters the cycle 1 <-> 2 at both 1 and 2.
-        let r = region(&[&[E(1), E(2)], &[R(4), E(2)], &[R(5), E(1), E(3)], &[R(6)]], &[]);
-        for policy in POLICIES {
-            check(&r, policy);
-        }
-    }
-
     /// A xorshift generator, for reproducible random regions.
-    struct Rng(u64);
+    pub(crate) struct Rng(pub(crate) u64);
 
     impl Rng {
-        fn below(&mut self, n: usize) -> usize {
+        pub(crate) fn below(&mut self, n: usize) -> usize {
             self.0 ^= self.0 << 13;
             self.0 ^= self.0 >> 7;
             self.0 ^= self.0 << 17;

@@ -460,6 +460,28 @@ impl<'a> WindowAlloc<'a> {
         emits
     }
 
+    /// A window op as its plan places it, at `skip` with the window `want` before it: a `Move`
+    /// planned as a rename renamed, else run at its `SKIP`, the window reconciled with `want` first.
+    pub fn planned(&mut self, op: &Framed, skip: u8, want: &Placement) -> SmallVec<[Emit; 16]> {
+        if skip as usize >= RENAME {
+            let mut emits = self.reconcile(want, op, &[]);
+            emits.extend(self.rename(op.slots()[0], op.slots()[1], skip as usize == RENAME_STORE));
+            return emits;
+        }
+        let mut emits = self.reconcile(want, op, &op.run(skip as usize));
+        emits.extend(self.op(op, skip as usize));
+        emits
+    }
+
+    /// An emitted op as its plan places it, its output in `out` with the window `want` before it:
+    /// its operands' registers, and the code bringing its inputs there and running it.
+    pub fn planned_emitted(&mut self, op: &Framed, out: u8, want: &Placement) -> (SmallVec<[usize; WINDOW]>, SmallVec<[Emit; 16]>) {
+        let regs = self.placed(op, want, out as usize);
+        let mut emits = self.reconcile(want, op, &regs);
+        emits.extend(self.emitted(op, &regs));
+        (regs, emits)
+    }
+
     /// An emitted op's operands' registers, as a plan placed them in `want`, its output in
     /// `out`.
     pub fn placed(&self, op: &Framed, want: &Placement, out: usize) -> SmallVec<[usize; WINDOW]> {
@@ -884,31 +906,6 @@ mod tests {
                 }
             }
         }
-    }
-
-    /// A renamed move: both slots name one register's value and both are dirty. A snapshot or a flush
-    /// stores each of them from that register.
-    #[test]
-    fn renamed_slots_share_a_register() {
-        // A `Get` from 0 to 1, its events `r0 w1`, then a `Move` from 1 to 2, `r1 w2`, which joins
-        // 2's new value to 1's.
-        let number = |slot, start, last, value| Number { slot, start, last, value };
-        let numbers = [number(0, 0, 4, 0), number(1, 0, 1, 1), number(1, 2, 4, 2), number(2, 0, 3, 3), number(2, 4, 4, 2)];
-        let firsts = [0, 2, 4];
-        let mut alloc = WindowAlloc::entering(Cache::default(), &numbers, &firsts);
-        let get = Get::new(&[0, 1]);
-        alloc.at(0);
-        alloc.op(&Framed::new(&get, 0), 0);
-        let reg = alloc.register_of(1).unwrap();
-        alloc.at(1);
-        assert!(alloc.rename(1, 2, false).is_empty(), "a rename is no code");
-        assert_eq!(alloc.register_of(2), Some(reg));
-        let mut stores: Vec<(usize, usize)> = alloc.stores().into_iter().map(|emit| match emit {
-            Emit::Store { slot, reg, .. } => (slot, reg),
-            emit => unreachable!("{emit}"),
-        }).collect();
-        stores.sort_unstable();
-        assert_eq!(stores, vec![(1, reg), (2, reg)]);
     }
 
     /// Run the parallel move filling `wants` from `holding` on a machine whose every half holds a

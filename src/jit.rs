@@ -11,9 +11,9 @@ use crate::lboxed::NClosureCell;
 use crate::stack::ValueStack;
 use crate::specialize::{Block, CallEntry, CType, Context, Residual, Specializer, SubPc};
 use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, StencilError, Window, EXITS, WINDOW};
-use crate::window_alloc::{Framed, RENAME, RENAME_STORE};
-use crate::window_alloc::{Cache, Emit, Placement, WindowAlloc, SCRATCH};
-use crate::trace::{At, Block as TraceBlock, Event, Policy, Region, Slots};
+use crate::window_alloc::Framed;
+use crate::window_alloc::{Cache, Emit, WindowAlloc, SCRATCH};
+use crate::trace::{Block as TraceBlock, Event, Policy, Region, Slots};
 use crate::window_plan::{BlockPlan, Step};
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
@@ -2672,6 +2672,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // for `just trace-sql`.
         #[cfg(feature = "tracing")]
         {
+            use crate::trace::At;
+            use crate::window_alloc::Placement;
             let headers: Vec<usize> = region.loop_headers().collect();
             let crate::trace::HotPath { next, future, numbers, .. } = &hot;
             // Each register a placement gives a value, with the slots naming it at `event` of
@@ -3938,9 +3940,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 Residual::Emit(e) => {
                     let framed = Framed::emitted(&**e, offset.get());
                     let (out, want) = plan.placed[off].expect("a placed emitted op");
-                    let regs = alloc.placed(&framed, &want, out as usize);
-                    let mut emits = alloc.reconcile(&want, &framed, &regs);
-                    emits.extend(alloc.emitted(&framed, &regs));
+                    let (regs, emits) = alloc.planned_emitted(&framed, out, &want);
                     let counted = window_count!(self.jctx, ops, emits);
                     window_dump!(self.jctx, "      {}{counted}", emits_line(&emits));
                     let machine: SmallVec<[u8; WINDOW]> = regs.iter().enumerate()
@@ -4007,18 +4007,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             emit_window_move(ops, emit, offset.get());
                         }
                     }
-                    let emits = plan.placed[off].map(|(skip, want)| {
-                        let framed = Framed::new(&**w, offset.get());
-                        // A `Move` planned as a rename. See `WindowAlloc::rename`.
-                        if skip as usize >= RENAME {
-                            let mut emits = alloc.reconcile(&want, &framed, &[]);
-                            emits.extend(alloc.rename(framed.slots()[0], framed.slots()[1], skip as usize == RENAME_STORE));
-                            return emits;
-                        }
-                        let mut emits = alloc.reconcile(&want, &framed, &framed.run(skip as usize));
-                        emits.extend(alloc.op(&framed, skip as usize));
-                        emits
-                    });
+                    let emits = plan.placed[off].map(|(skip, want)| alloc.planned(&Framed::new(&**w, offset.get()), skip, &want));
                     // How its exits are laid out: a guard falls through to its failure
                     // edge, exit 1 jumping to its pass edge; before a `Select` it falls
                     // through to exit 1's way, as the test of `select` would, when its
