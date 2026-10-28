@@ -24,12 +24,13 @@ use crate::window_alloc::{Cache, Framed, Op, Placement, RENAME};
 // [Accumulator]). A run of one operand the op does not both read and write is wherever the
 // coloring puts its value, at any `SKIP` the op has a stencil at. Any other `SKIP` is chosen
 // before the coloring, along each line in order: the one with the most of its inputs where an
-// earlier window op left them, then the one whose run has the most registers earlier runs used,
-// which long-lived values lose fewest registers to, then the highest. The op overwrites its
-// operands' registers, so a value live across it interferes with each of them but its own
-// operand's, if it is an input and no output shares its register. Each input and output of the op
-// is a move to its operand's register, which coalescing removes when the value can have it. Each
-// copy an edge leaving its line makes is a move too, the most often run tried first.
+// earlier window op, or the window the region is entered with, left them, then the one whose run
+// has the most registers earlier runs used, which long-lived values lose fewest registers to, then
+// the highest. The op overwrites its operands' registers, so a value live across it interferes
+// with each of them but its own operand's, if it is an input and no output shares its register.
+// Each input and output of the op is a move to its operand's register, which coalescing removes
+// when the value can have it. Each copy an edge leaving its line makes is a move too, the most
+// often run tried first.
 //
 // A value the coloring spills has no register: its slot's stack home holds it, and a window op
 // loads it into its run. An emitted op needs its operands in registers, so it has a spilled value
@@ -38,7 +39,9 @@ use crate::window_alloc::{Cache, Framed, Op, Placement, RENAME};
 //
 // The placement before each op gives the register of each value live there, and a block's entry
 // window those of the values live at its start. A block's entry has dirty the slots it may be
-// entered with written since the last flush.
+// entered with written since the last flush. The region is entered from a window of its own, a
+// linked thunk's (Note [Thunk stitching]), whose registers are moves from the values its entry
+// starts with, as often run as the entry is.
 
 /// A residual as planning sees it.
 pub enum Step<'a> {
@@ -99,8 +102,9 @@ fn alone(op: &Framed) -> Option<usize> {
 /// of its inputs where an earlier window op along its line left them, then with the most registers
 /// earlier runs along its line used, then the highest. An op whose run is one operand alone has
 /// the highest, for if its value has no register. `hots` is how many of each block's residuals are
-/// on its trace's line. See Note [Window planning].
-fn runs(region: &Region, traces: &[Vec<usize>], hots: &[usize], hot: &HotPath, steps: &[Vec<Step>]) -> HashMap<(usize, usize), usize, FxBuildHasher> {
+/// on its trace's line, and the region is entered with `entered`, as `plan` is. See Note [Window
+/// planning].
+fn runs(region: &Region, traces: &[Vec<usize>], hots: &[usize], hot: &HotPath, steps: &[Vec<Step>], entered: [Option<usize>; WINDOW]) -> HashMap<(usize, usize), usize, FxBuildHasher> {
     #[derive(Clone, Default)]
     struct Runs {
         /// The register an earlier run left each value in.
@@ -141,6 +145,14 @@ fn runs(region: &Region, traces: &[Vec<usize>], hots: &[usize], hot: &HotPath, s
     };
     for trace in traces {
         let mut runs = Runs::default();
+        if trace[0] == 0 {
+            let start = At { numbers: &hot.numbers[0], event: 0 };
+            for (reg, slot) in entered.iter().enumerate() {
+                if let Some(value) = slot.and_then(|slot| start.value(slot)) {
+                    runs.left.insert(value, reg);
+                }
+            }
+        }
         for &b in trace {
             for off in 0..hots[b] {
                 choose(b, off, &mut runs);
@@ -154,8 +166,9 @@ fn runs(region: &Region, traces: &[Vec<usize>], hots: &[usize], hot: &HotPath, s
     chosen
 }
 
-/// Plan each block of `region`, whose residuals are `steps`.
-pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Step>]) -> Vec<BlockPlan> {
+/// Plan each block of `region`, whose residuals are `steps`, its entry entered with `entered`, a
+/// slot naming each register's value.
+pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Step>], entered: [Option<usize>; WINDOW]) -> Vec<BlockPlan> {
     let n = region.blocks.len();
     // Each block's trace and place in it, and how many of its residuals are on its trace's line,
     // up to its jump into the next block of its trace: the rest are its cold path's.
@@ -174,7 +187,7 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
         .collect();
     let line = |b: usize, off: usize| if off < hots[b] { places[b].0 } else { traces.len() + b };
     let at = |b: usize, event: usize| At { numbers: &hot.numbers[b], event };
-    let skips = runs(region, traces, &hots, hot, steps);
+    let skips = runs(region, traces, &hots, hot, steps, entered);
     let skip = |b: usize, off: usize| skips[&(b, off)];
     let contains = |range: &Range, line: usize, place: (usize, usize)| range.line == line && range.from <= place && place <= range.to;
     // The operand of a window op that is its run alone, and its value, if that has a register.
@@ -273,6 +286,11 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<
                         moves.push((weight, node, regs[i]));
                     }
                 }
+            }
+        }
+        for (reg, slot) in entered.iter().enumerate() {
+            if let Some(&node) = slot.and_then(|slot| at(0, 0).value(slot)).and_then(|value| id.get(&Node::Value(value))) {
+                moves.push((region.blocks[0].weight, node, reg));
             }
         }
         for &(from, to, weight) in &hot.pairs {
@@ -494,16 +512,35 @@ mod tests {
         (Region::new(built), steps)
     }
 
-    /// Plan `blocks`, as `region` builds them, and generate their code's window moves as code
-    /// generation does, which checks each op's plan and that no dirty value is dropped without a
-    /// store, that each plan has one register to a value, that each window op runs at a `SKIP` it
-    /// has a stencil at, and that edges between consecutive blocks of a trace keep the window. By edge, what its jump's transfer to its target's entry
-    /// window emits.
-    fn planned(blocks: &[Vec<Residual>], weights: &[((usize, usize), u64)], classes: &[Vec<Option<u32>>]) -> Vec<((usize, usize), SmallVec<[Emit; 16]>)> {
+    /// What a region's code moves in its window: by edge, what its jump's transfer to its target's
+    /// entry window emits, and what the transfer into its entry from the window it is entered with
+    /// does.
+    struct Moved {
+        edges: Vec<((usize, usize), SmallVec<[Emit; 16]>)>,
+        entered: SmallVec<[Emit; 16]>,
+    }
+
+    /// Plan `blocks`, as `region` builds them, entered with a window holding in each register of
+    /// `entered` its slot, dirty or not, and generate their code's window moves as code generation
+    /// does, which checks each op's plan and that no dirty value is dropped without a store, that
+    /// each plan has one register to a value, that each window op runs at a `SKIP` it has a stencil
+    /// at, and that edges between consecutive blocks of a trace keep the window.
+    fn planned(blocks: &[Vec<Residual>], weights: &[((usize, usize), u64)], classes: &[Vec<Option<u32>>], entered: &[(usize, usize, bool)]) -> Moved {
         let (region, steps) = region(blocks, weights, classes);
         let traces = region.traces(Policy::Unidirectional);
-        let hot = region.hot_path(&traces);
-        let plans = plan(&region, &traces, &hot, &steps);
+        let mut regs = [None; WINDOW];
+        let mut dirty = Slots::default();
+        for &(reg, slot, written) in entered {
+            regs[reg] = Some(slot);
+            if written {
+                dirty.insert(slot);
+            }
+        }
+        let hot = region.hot_path(&traces, &dirty);
+        let plans = plan(&region, &traces, &hot, &steps, regs);
+        let start = At { numbers: &hot.numbers[0], event: 0 };
+        let window = Cache::entry(regs.map(|slot| slot.and_then(|slot| start.value(slot))), &BitSet::default(), &dirty, start);
+        let entered = window.transfer(&plans[0].entry_window());
         let one_each = |placement: &Placement| {
             let values: Vec<u32> = placement.iter().flatten().copied().collect();
             values.iter().enumerate().all(|(i, value)| !values[..i].contains(value))
@@ -543,7 +580,7 @@ mod tests {
                 }
             }
         }
-        edges
+        Moved { edges, entered }
     }
 
     /// Whether `to` follows `from` in a trace.
@@ -582,8 +619,18 @@ mod tests {
             vec![test(2), Residual::Jump(vec![1, 3])],
             vec![],
         ];
-        let edges = planned(&blocks, &[((1, 2), 100), ((2, 1), 99), ((2, 3), 1)], &[]);
+        let edges = planned(&blocks, &[((1, 2), 100), ((2, 1), 99), ((2, 3), 1)], &[], &[]).edges;
         assert_eq!(edge(&edges, 2, 1), &[], "the back edge");
+    }
+
+    /// A region entered from a window holding its loop's values where the loop's ops can run on
+    /// them, dirty, is entered with no code: a thunk linked into it only jumps.
+    #[test]
+    fn a_linked_window_enters_with_no_code() {
+        // 0 heads the loop, adding 0 and 1 into 2; 1 tests 2 and goes back round to 0, else out.
+        let blocks = vec![vec![bin(0, 1, 2), Residual::Jump(vec![1])], vec![test(2), Residual::Jump(vec![0, 2])], vec![]];
+        let moved = planned(&blocks, &[((0, 1), 100), ((1, 0), 99), ((1, 2), 1)], &[], &[(3, 0, true), (4, 1, true), (5, 2, false)]);
+        assert_eq!(moved.entered.as_slice(), &[], "the entry");
     }
 
     /// A loop of emitted ops, which write their outputs in any register, keeps the values it
@@ -597,14 +644,15 @@ mod tests {
             vec![test(0), Residual::Jump(vec![1, 3])],
             vec![get(0, 4)],
         ];
-        let edges = planned(&blocks, &[((1, 2), 100), ((2, 1), 99), ((2, 3), 1)], &[]);
+        let edges = planned(&blocks, &[((1, 2), 100), ((2, 1), 99), ((2, 3), 1)], &[], &[]).edges;
         assert_eq!(edge(&edges, 2, 1), &[], "the back edge");
     }
 
     /// Random regions of up to 7 blocks over 6 slots, with window ops, emitted ops, copies, guards
-    /// and flushes, every block reachable from the first, and slots its context knows equal at a
-    /// block's start: code generation runs each plan, every plan has one register to a value, and
-    /// edges between consecutive blocks of a trace enter the next with the window the jump has.
+    /// and flushes, every block reachable from the first, slots its context knows equal at a
+    /// block's start, and entered with some slots in registers, dirty or not: code generation runs
+    /// each plan, every plan has one register to a value, and edges between consecutive blocks of a
+    /// trace enter the next with the window the jump has.
     #[test]
     fn random_regions_plan() {
         let mut rng = Rng(0x2545f4914f6cdd1d);
@@ -648,7 +696,17 @@ mod tests {
                 }
             }
             let classes: Vec<Vec<Option<u32>>> = (0..n).map(|_| (0..6).map(|_| (rng.below(3) == 0).then(|| rng.below(2) as u32)).collect()).collect();
-            planned(&blocks, &weights, &classes);
+            // Slots of one class are one value, which one register holds.
+            let mut entered: Vec<(usize, usize, bool)> = Vec::new();
+            for slot in 0..6 {
+                let class = classes[0][slot];
+                let same = |&(_, other, _): &(usize, usize, bool)| other == slot || class.is_some() && classes[0][other] == class;
+                let reg = rng.below(WINDOW);
+                if rng.below(2) == 0 && !entered.iter().any(same) && !entered.iter().any(|&(other, _, _)| other == reg) {
+                    entered.push((reg, slot, rng.below(2) == 0));
+                }
+            }
+            planned(&blocks, &weights, &classes, &entered);
         }
     }
 }

@@ -169,8 +169,9 @@ pub fn get_ptr_from_closure(f: &dyn for <'a, 'b, 'src, 'intern> Fn(&mut Owner, &
 // into the target: the path stays in JIT code from then on.
 //
 // A target compiled with a thunk waiting to be linked into it, the thunk whose
-// path got it hot, plans its region from that thunk's window: it is the hint
-// its entry window starts from (see Note [Trace allocation]).
+// path got it hot, plans its region entered with that thunk's window: its dirty
+// slots stay dirty, and its values stay in their registers where the region can
+// keep them there (Note [Window planning]).
 
 // Note [Snapshots]
 // ~~~~~~~~~~~~~~~~
@@ -1982,9 +1983,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         } else {
             // Load the window planned for the block, clean from the stack. See Note [Thunk
             // stitching].
-            plans = self.trace_region(id, policy, offset);
-            // TODO: Plan the block's entry window from the waiting thunk's, so that linking the
-            // thunk is a jump.
+            // A thunk waiting to be linked into the block is the one whose path got it hot, so
+            // the region is planned entered with its window. See Note [Thunk stitching].
+            let linked = self.jctx.waiting.get(&id).and_then(|sites| sites.last()).map(|site| site.window.clone()).unwrap_or_default();
+            plans = self.trace_region(id, policy, offset, &linked);
             let window = plans[&id].entry_window();
             let loads = Cache::default().transfer(&window);
             jit_note!(self.jctx, ops, "load the entry window");
@@ -2480,7 +2482,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     /// yet, partitioned into traces by `policy`, each block planned by its trace (Note [Window
     /// planning]), and traced with their edges' weights and the loops' headers. See Note [Trace
     /// register allocation].
-    fn trace_region(&mut self, entry: BlockId, policy: Policy, offset: usize) -> Plans {
+    fn trace_region(&mut self, entry: BlockId, policy: Policy, offset: usize, entered: &Cache) -> Plans {
         let mut ids = vec![entry];
         // Each block's frame offset (`offset_past`), the entry's `offset`.
         let mut offsets = vec![offset];
@@ -2652,7 +2654,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         self.jctx.region_headers = region.loop_headers().map(|header| ids[header]).collect();
         let traces = region.traces(policy);
         window_dump!(self.jctx, "traces {}", traces.iter().map(|trace| trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | "));
-        let hot = region.hot_path(&traces);
+        let hot = region.hot_path(&traces, &entered.dirty());
         // Each residual as planning sees it: a window op as the walk's events have it.
         let steps: Vec<Vec<Step>> = ids
             .iter()
@@ -2667,7 +2669,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 }).collect()
             })
             .collect();
-        let plans = crate::window_plan::plan(&region, &traces, &hot, &steps);
+        let plans = crate::window_plan::plan(&region, &traces, &hot, &steps, entered.regs());
         // The region's blocks, which of them head loops, its traces, their future uses and plans,
         // for `just trace-sql`.
         #[cfg(feature = "tracing")]

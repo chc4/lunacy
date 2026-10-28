@@ -273,7 +273,9 @@ impl Policy {
 // value; a store of the window, at an exit, a thunk or a flush, while a slot
 // naming it may be dirty, written since the last flush along some path, as the
 // store reads it from its register; an edge leaving its line into a block a slot
-// naming it is live into; and its line's jump into a cold path that uses it. A
+// naming it is live into; and its line's jump into a cold path that uses it. The
+// region's entry may be entered with slots dirty, as the window of a thunk linked
+// into it has them (Note [Thunk stitching]). A
 // loop's header uses the values its back edges bring written, so that they are
 // carried round dirty. A slot is live into a block if the value naming it at the
 // block's start is used there or after along its trace, so liveness crosses
@@ -671,6 +673,8 @@ ascent::ascent! {
     dirty_end(*b, *slots) <-- dirty_start(b, slots), !final_flush(b, _);
     lattice dirty_start(BlockId, Slots);
     dirty_start(*n, *slots) <-- edge(b, n, _), dirty_end(b, slots);
+    relation entering(BlockId, Slots);
+    dirty_start(*b, *slots) <-- entering(b, slots);
     // An event where the window is stored, and the slots that may be dirty there: written before it
     // in its block since a flush, or dirty at the block's start with no flush before it.
     relation stores(BlockId, usize);
@@ -840,8 +844,9 @@ impl Region {
         traces
     }
 
-    /// The hot path through `traces`, and each block's future use along it. See Note [Future use].
-    pub fn hot_path(&self, traces: &[Vec<usize>]) -> HotPath {
+    /// The hot path through `traces`, and each block's future use along it, the region entered with
+    /// the slots `entering` dirty. See Note [Future use].
+    pub fn hot_path(&self, traces: &[Vec<usize>], entering: &Slots) -> HotPath {
         let n = self.blocks.len();
         let id = |b: usize| BlockId(self.blocks[b].id);
         let index: HashMap<BlockId, usize, FxBuildHasher> = (0..n).map(|b| (id(b), b)).collect();
@@ -869,6 +874,7 @@ impl Region {
             program.trace.extend(trace.iter().enumerate().map(|(at, &b)| (t, at, id(b))));
         }
         program.header.extend(self.loop_headers().map(|b| (id(b),)));
+        program.entering.push((id(0), *entering));
         NEXT_VALUE.with(|next| next.set(0));
         program.run();
         assert_eq!(NEXT_VALUE.with(Cell::get) as usize, program.begins.len(), "a value numbered more than once");
@@ -1176,7 +1182,7 @@ pub(crate) mod tests {
         let r = region(&[&[R(1), E(1)], &[R(2), W(1), Event::Exit(slots(&[8])), F, R(3)]], &[]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0, 1]]);
-        let future = r.hot_path(&traces).future;
+        let future = r.hot_path(&traces, &Slots::default()).future;
         assert_eq!(future[1].uses, slots(&[1, 2, 8]));
         assert_eq!(future[1].reads, slots(&[2, 8]));
         assert_eq!(future[0].uses, slots(&[1, 2, 8]));
@@ -1197,12 +1203,12 @@ pub(crate) mod tests {
     fn a_value_written_round_a_loop_comes_in_written() {
         // 0 enters the loop 1 -> 2 -> 3 -> 1: 1 reads 3, 2 reads 5, and 3 writes 5.
         let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), E(1)]], &[]);
-        let future = r.hot_path(&r.traces(Policy::Unidirectional)).future;
+        let future = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).future;
         assert_eq!(future[1].uses, slots(&[3, 5]));
         assert!(hint(&future, 1, 5).written.get());
         assert!(!hint(&future, 1, 3).written.get());
         let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), F, E(1)]], &[]);
-        let future = r.hot_path(&r.traces(Policy::Unidirectional)).future;
+        let future = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).future;
         assert!(!hint(&future, 1, 5).written.get());
     }
 
@@ -1212,7 +1218,7 @@ pub(crate) mod tests {
     fn a_slot_overwritten_round_a_loop_comes_in_written() {
         // 0 enters the loop 1 -> 2 -> 1: 1 writes 5 then reads 2, 2 reads 5.
         let r = region(&[&[E(1)], &[W(5), R(2), E(2)], &[R(5), E(1)]], &[]);
-        let future = r.hot_path(&r.traces(Policy::Unidirectional)).future;
+        let future = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).future;
         assert_eq!(future[1].uses, slots(&[2, 5]));
         assert_eq!(future[1].reads, slots(&[2]));
         assert_eq!(future[2].reads, slots(&[2, 5]));
@@ -1229,7 +1235,7 @@ pub(crate) mod tests {
         let r = region(&[&[R(0), W(1), E(1)], &[R(0), R(1), R(2)]], &[]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0, 1]]);
-        let numbers = r.hot_path(&traces).numbers;
+        let numbers = r.hot_path(&traces, &Slots::default()).numbers;
         let value = |b: usize, slot: usize, start: usize| {
             numbers[b].iter().find(|number| number.slot == slot && number.start == start).expect("a value").value
         };
@@ -1239,7 +1245,7 @@ pub(crate) mod tests {
         assert_ne!(value(0, 1, 0), value(0, 1, 2));
         // A slot a block writes before going on enters the next with the written value alone.
         let r = region(&[&[R(0), W(0), E(1)], &[R(0)]], &[]);
-        let numbers = r.hot_path(&r.traces(Policy::Unidirectional)).numbers;
+        let numbers = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).numbers;
         let entry: Vec<u32> = numbers[1].iter().filter(|number| number.slot == 0 && number.start == 0).map(|number| number.value).collect();
         let written = numbers[0].iter().find(|number| number.slot == 0 && number.start == 2).expect("the written value").value;
         assert_eq!(entry, vec![written]);
@@ -1247,7 +1253,7 @@ pub(crate) mod tests {
         // write after a block's jump into the next renames its slot on its cold path alone.
         let r = region(&[&[R(0), E(1), W(1)], &[]], &[]);
         assert_eq!(r.traces(Policy::Unidirectional), vec![vec![0, 1]]);
-        let numbers = r.hot_path(&r.traces(Policy::Unidirectional)).numbers;
+        let numbers = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).numbers;
         let value = |b: usize, slot: usize, start: usize| {
             numbers[b].iter().find(|number| number.slot == slot && number.start == start).expect("a value").value
         };
@@ -1272,7 +1278,7 @@ pub(crate) mod tests {
     fn future_use_goes_round_a_split_loop() {
         // 0 -> 1 -> 2 -> 1, and 2 out to 3, colder.
         let r = region(&[&[E(1)], &[R(5), E(2)], &[R(6), E(1), E(3)], &[R(7)]], &[(3, 50)]);
-        let future = r.hot_path(&[vec![0, 1], vec![2], vec![3]]).future;
+        let future = r.hot_path(&[vec![0, 1], vec![2], vec![3]], &Slots::default()).future;
         assert_eq!(future[0].uses, slots(&[5, 6]));
         assert_eq!(future[2].uses, slots(&[5, 6]));
         // Each value has one hint all the way round the loop, across both traces.
@@ -1288,7 +1294,7 @@ pub(crate) mod tests {
         let r = region(&[&[E(1), R(9), E(2)], &[R(4)], &[]], &[(2, 50)]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces[0], vec![0, 1]);
-        assert_eq!(r.hot_path(&traces).future[0].uses, slots(&[4]));
+        assert_eq!(r.hot_path(&traces, &Slots::default()).future[0].uses, slots(&[4]));
     }
 
     /// An edge back that didn't run recently enters no loop's header.
@@ -1429,7 +1435,7 @@ pub(crate) mod tests {
                 black_box(r.loop_headers().count());
             });
             let future_time = time(&mut || {
-                black_box(r.hot_path(&traces));
+                black_box(r.hot_path(&traces, &Slots::default()));
             });
             let visiting_time = time(&mut || {
                 black_box(r.visiting_order(&traces).count());

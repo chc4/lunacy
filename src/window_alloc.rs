@@ -226,6 +226,15 @@ impl Cache {
         emits
     }
 
+    /// Its dirty slots.
+    pub fn dirty(&self) -> Slots {
+        let mut slots = Slots::default();
+        for slot in self.dirty_slots() {
+            slots.insert(slot);
+        }
+        slots
+    }
+
     /// The stores that bring every dirty slot's stack home up to date, for a path leaving the
     /// window (the cache itself is kept for the other paths).
     pub fn stores(&self) -> SmallVec<[Emit; WINDOW]> {
