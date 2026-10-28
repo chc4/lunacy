@@ -66,6 +66,11 @@ pub struct Block {
     pub clobbers: Vec<(usize, Slots)>,
     /// The class of each slot's value at the block's start, if its context knows one.
     pub classes: Vec<Option<u32>>,
+    /// The events whose ops take or give their slots' values unboxed, by index. See Note [Window
+    /// forms].
+    pub unboxed: Vec<usize>,
+    /// The events whose ops take or give their slots' values in either form, by index.
+    pub either: Vec<usize>,
     /// The index of each residual's first event, then the block's event count: a residual's events
     /// run up to the next one's first.
     pub firsts: Vec<usize>,
@@ -267,6 +272,15 @@ impl Policy {
 // block's start, a copy of the value the jump has. The JIT's window names values
 // the same way, from the same classes and copies.
 
+// Note [Window forms]
+// ~~~~~~~~~~~~~~~~~~~
+// A register holds its value boxed, or unboxed in its paired XMM register (Note
+// [Unboxed doubles]). Each op takes and gives its operands in forms of its own,
+// and a copy in either. A value is unboxed if an op takes or gives it unboxed and
+// none boxed, and boxed otherwise: a block's entry window holds its values in
+// those forms, and code generation converts a value where an op takes it in the
+// other.
+
 // Note [Window liveness]
 // ~~~~~~~~~~~~~~~~~~~~~~
 // A value is live where a register must hold it: along each line it is on,
@@ -344,6 +358,8 @@ pub struct HotPath {
     /// The slots whose stack homes each block may read from its start before it writes them. See
     /// Note [Window liveness].
     pub observed: Vec<Slots>,
+    /// The values held unboxed, by number. See Note [Window forms].
+    pub unboxed: HashSet<u32, FxBuildHasher>,
     /// Where each value is live, by its number: a range along each line it is on. See Note [Window
     /// liveness].
     pub ranges: HashMap<u32, SmallVec<[Range; 1]>, FxBuildHasher>,
@@ -691,6 +707,16 @@ ascent::ascent! {
     relation final_flush(BlockId, usize);
     final_flush(*b, f) <-- flush(b, _), agg f = max(i) in flush(b, i);
     // A spilled value is stored where it leaves the registers, so its slot is clean from its start.
+    // Each value's form, by its number. See Note [Window forms].
+    relation unboxed_event(BlockId, usize);
+    relation either_event(BlockId, usize);
+    relation access(BlockId, usize, u32);
+    access(*b, *i, *v) <-- read(b, i, slot), segment(b, slot, first, last, v), if first <= i && i <= last;
+    access(*b, *i, *v) <-- write(b, i, slot), let after = *i + 1, segment(b, slot, after, _, v);
+    relation boxed_value(u32);
+    boxed_value(*first) <-- access(b, i, v), !unboxed_event(b, i), !either_event(b, i), value(v, ?Dual(first));
+    relation unboxed_value(u32);
+    unboxed_value(*first) <-- access(b, i, v), unboxed_event(b, i), value(v, ?Dual(first)), !boxed_value(first);
     relation spill(u32);
     relation spilled(u32);
     spilled(*value) <-- value(value, ?Dual(first)), spill(first);
@@ -929,6 +955,8 @@ impl Region {
             program.copy.extend(block.copies.iter().map(|&(at, from, to)| (id(b), at, from, to)));
             program.clobber.extend(block.clobbers.iter().map(|&(at, slots)| (id(b), at, slots)));
             program.class.extend(block.classes.iter().enumerate().filter_map(|(slot, class)| Some((id(b), slot, (*class)?))));
+            program.unboxed_event.extend(block.unboxed.iter().map(|&i| (id(b), i)));
+            program.either_event.extend(block.either.iter().map(|&i| (id(b), i)));
         }
         for (t, trace) in traces.iter().enumerate() {
             program.trace.extend(trace.iter().enumerate().map(|(at, &b)| (t, at, id(b))));
@@ -1078,7 +1106,8 @@ impl Region {
         let pairs = program.pair.iter().map(|&(from, to, weight)| (first_of[&from], first_of[&to], weight)).collect();
         let stale = by_block(&program.dirty_start);
         let observed = by_block(&program.observed);
-        HotPath { next, ends, future, dirty, numbers, live, reads, stale, observed, ranges, pairs, spill_weights }
+        let unboxed = program.unboxed_value.iter().map(|&(value,)| value).collect();
+        HotPath { next, ends, future, dirty, numbers, live, reads, stale, observed, unboxed, ranges, pairs, spill_weights }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest

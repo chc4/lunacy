@@ -2553,9 +2553,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             ids.iter()
                 .zip(&skips)
                 .zip(&offsets)
-                .map(|((block, skips), &offset)| {
+                .zip(&windows)
+                .map(|(((block, skips), &offset), effective)| {
                     let classes = self.slot_classes(*block, offset);
                     let mut events = Vec::new();
+                    let (mut unboxed, mut either) = (Vec::new(), Vec::new());
                     let mut copies = Vec::new();
                     let mut clobbers = Vec::new();
                     let mut firsts = Vec::new();
@@ -2578,12 +2580,23 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                 if let Some(cells) = w.cells() {
                                     events.extend(cell_homes(&cells, at).iter().map(Event::Read));
                                 }
-                                let operands = w.operands().iter().zip(w.accesses());
-                                events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot.wrapping_add(at))));
-                                for (&slot, _) in operands.filter(|(_, a)| a.writes()) {
+                                // The forms the op copied in its place takes. See Note [Window forms].
+                                let doubles = effective[off].as_ref().map_or_else(BitSet::default, |w| w.doubles());
+                                let mut form = |i: usize, events: &[Event]| match () {
+                                    _ if w.copies() => either.push(events.len()),
+                                    _ if doubles.contains(i) => unboxed.push(events.len()),
+                                    _ => {}
+                                };
+                                let operands = w.operands().iter().zip(w.accesses()).enumerate();
+                                for (i, (&slot, _)) in operands.clone().filter(|(_, (_, a))| a.reads()) {
+                                    form(i, &events);
+                                    events.push(Event::Read(slot.wrapping_add(at)));
+                                }
+                                for (i, (&slot, _)) in operands.filter(|(_, (_, a))| a.writes()) {
                                     if w.copies() {
                                         copies.push((events.len(), w.operands()[0].wrapping_add(at), slot + at));
                                     }
+                                    form(i, &events);
                                     events.push(Event::Write(slot + at));
                                 }
                                 if let Some(cells) = w.cells().filter(|cells| cells.access == Access::Write) {
@@ -2594,9 +2607,20 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                 }
                             }
                             Residual::Emit(e) => {
-                                let operands = e.operands().iter().zip(e.accesses());
-                                events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot.wrapping_add(at))));
-                                events.extend(operands.filter(|(_, a)| a.writes()).map(|(&slot, _)| Event::Write(slot + at)));
+                                let doubles = e.doubles();
+                                let operands = e.operands().iter().zip(e.accesses()).enumerate();
+                                for (i, (&slot, _)) in operands.clone().filter(|(_, (_, a))| a.reads()) {
+                                    if doubles.contains(i) {
+                                        unboxed.push(events.len());
+                                    }
+                                    events.push(Event::Read(slot.wrapping_add(at)));
+                                }
+                                for (i, (&slot, _)) in operands.filter(|(_, (_, a))| a.writes()) {
+                                    if doubles.contains(i) {
+                                        unboxed.push(events.len());
+                                    }
+                                    events.push(Event::Write(slot + at));
+                                }
                             }
                             res if inline_guard(res) => events.push(Event::Read(guarded_slot(res) + at)),
                             Residual::Inline { a, .. } if !skips[off].is_empty() => {
@@ -2646,6 +2670,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         copies,
                         clobbers,
                         classes,
+                        unboxed,
+                        either,
                         firsts,
                     }
                 })

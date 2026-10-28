@@ -382,9 +382,10 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
                     }
                 })
                 .collect();
+            let entry = window(t, (k, 0), None);
             BlockPlan {
-                entry: window(t, (k, 0), None),
-                unboxed: BitSet::default(),
+                entry,
+                unboxed: (0..WINDOW).filter(|&reg| entry[reg].is_some_and(|value| hot.unboxed.contains(&value))).collect(),
                 dirty: hot.stale[b],
                 observed: hot.observed[b],
                 placed,
@@ -433,14 +434,14 @@ mod tests {
 
     /// A test emitted op, of a window op's operands and accesses.
     #[derive(Debug)]
-    struct TestEmitted(Box<dyn Window>);
+    struct TestEmitted(Box<dyn Window>, BitSet);
 
     impl Emitted for TestEmitted {
         fn name(&self) -> &'static str { self.0.name() }
         fn label(&self) -> String { self.0.name().into() }
         fn operands(&self) -> &[usize] { self.0.operands() }
         fn accesses(&self) -> &'static [Access] { self.0.accesses() }
-        fn doubles(&self) -> BitSet { BitSet::default() }
+        fn doubles(&self) -> BitSet { self.1.clone() }
         fn captures(&self) -> SmallVec<[u64; 2]> { SmallVec::new() }
         fn selects(&self) -> bool { false }
         fn emit(&self, _: &mut crate::emitted::Assembler, _: &[u8], _: &crate::emitted::Exits) {}
@@ -472,7 +473,9 @@ mod tests {
     }
     fn index(t: usize, k: usize, d: usize) -> Residual { Residual::Op(Box::new(Index::new(&[t, k, d]))) }
     fn store(t: usize, k: usize, v: usize) -> Residual { Residual::Op(Box::new(Store::new(&[t, k, v]))) }
-    fn emitted(a: usize, b: usize, d: usize) -> Residual { Residual::Emitted(Box::new(TestEmitted(Box::new(Bin::new(&[a, b, d]))))) }
+    fn emitted(a: usize, b: usize, d: usize) -> Residual { Residual::Emitted(Box::new(TestEmitted(Box::new(Bin::new(&[a, b, d])), BitSet::default()))) }
+    /// An emitted op taking and giving its operands unboxed.
+    fn double(a: usize, b: usize, d: usize) -> Residual { Residual::Emitted(Box::new(TestEmitted(Box::new(Bin::new(&[a, b, d])), (0..3).collect()))) }
 
     /// The region of `blocks`, entered at the first, each edge weighing as `weights` says and else
     /// 1, each block's slots of a class of `classes` one value at its start, with each block's
@@ -483,24 +486,34 @@ mod tests {
         let mut built = Vec::new();
         for (b, residuals) in blocks.iter().enumerate() {
             let (mut events, mut copies, mut firsts, mut edges) = (Vec::new(), Vec::new(), Vec::new(), SmallVec::new());
+            let (mut unboxed, mut either) = (Vec::new(), Vec::new());
             for res in residuals {
                 firsts.push(events.len());
+                // The op's events, the copy's slots if it copies, and each operand's form.
+                let (operands, accesses, doubles, copied) = match res {
+                    Residual::Op(w) => (w.operands(), w.accesses(), w.doubles(), w.copies().then(|| w.operands()[0])),
+                    Residual::Emitted(e) => (e.operands(), e.accesses(), e.doubles(), None),
+                    _ => (&[][..], &[][..], BitSet::default(), None),
+                };
+                let operands = operands.iter().zip(accesses).enumerate();
+                let mut form = |i: usize, at: usize| match () {
+                    _ if copied.is_some() => either.push(at),
+                    _ if doubles.contains(i) => unboxed.push(at),
+                    _ => {}
+                };
+                for (i, (&slot, _)) in operands.clone().filter(|(_, (_, a))| a.reads()) {
+                    form(i, events.len());
+                    events.push(Event::Read(slot));
+                }
+                for (i, (&slot, _)) in operands.filter(|(_, (_, a))| a.writes()) {
+                    if let Some(from) = copied {
+                        copies.push((events.len(), from, slot));
+                    }
+                    form(i, events.len());
+                    events.push(Event::Write(slot));
+                }
                 match res {
-                    Residual::Op(w) => {
-                        let operands = w.operands().iter().zip(w.accesses());
-                        events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot)));
-                        for (&slot, _) in operands.filter(|(_, a)| a.writes()) {
-                            if w.copies() {
-                                copies.push((events.len(), w.operands()[0], slot));
-                            }
-                            events.push(Event::Write(slot));
-                        }
-                    }
-                    Residual::Emitted(e) => {
-                        let operands = e.operands().iter().zip(e.accesses());
-                        events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot)));
-                        events.extend(operands.filter(|(_, a)| a.writes()).map(|(&slot, _)| Event::Write(slot)));
-                    }
+                    Residual::Op(_) | Residual::Emitted(_) => {}
                     &Residual::Guard(slot) => events.push(Event::Read(slot)),
                     Residual::Flush => events.push(Event::Flush),
                     Residual::Exit => events.push(Event::Leave),
@@ -515,7 +528,7 @@ mod tests {
             }
             firsts.push(events.len());
             let classes = classes.get(b).cloned().unwrap_or_default();
-            built.push(Block { events, weights: edges, id: b, ran: true, copies, firsts, classes, ..Block::default() });
+            built.push(Block { events, weights: edges, id: b, ran: true, copies, firsts, classes, unboxed, either, ..Block::default() });
         }
         for (b, block) in built.iter_mut().enumerate() {
             block.weight = ins[b].max(u64::from(b == 0));
@@ -805,7 +818,7 @@ mod tests {
                     let mut residuals: Vec<Residual> = Vec::new();
                     for _ in 0..rng.below(6) {
                         let (x, y, z) = (rng.below(6), rng.below(6), rng.below(6));
-                        residuals.push(match rng.below(10) {
+                        residuals.push(match rng.below(11) {
                             0 => bin(x, y, z),
                             1 => get(x, y),
                             2 => out(x),
@@ -814,7 +827,8 @@ mod tests {
                             5 => emitted(x, y, z),
                             6 => index(x, y, z),
                             7 => store(x, y, z),
-                            8 if rng.below(3) == 0 => Residual::Flush,
+                            8 => double(x, y, z),
+                            9 if rng.below(3) == 0 => Residual::Flush,
                             _ => Residual::Guard(x),
                         });
                     }
