@@ -2672,6 +2672,40 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // for `just trace-sql`.
         #[cfg(feature = "tracing")]
         {
+            // How often its window and emitted ops make a value only the next residual along its
+            // line reads.
+            let mut probe = crate::trace::AccumulatorProbe::default();
+            for (b, block) in region.blocks.iter().enumerate() {
+                let count = block.firsts.len() - 1;
+                let jump = hot.ends[b].map(|end| block.firsts[..count].partition_point(|&first| first <= end) - 1);
+                for (r, step) in steps[b].iter().enumerate() {
+                    match (jump, hot.next[b]) {
+                        (Some(jump), Some(next)) if r + 1 == jump => probe.follows.push((b, r, next, 0)),
+                        _ => probe.follows.push((b, r, b, r + 1)),
+                    }
+                    if matches!(step, Step::Window(..) | Step::Emitted(_)) {
+                        probe.op.push((b, r));
+                    }
+                    for i in block.firsts[r]..block.firsts[r + 1] {
+                        let at = |event: usize| crate::trace::At { numbers: &hot.numbers[b], event };
+                        match block.events[i] {
+                            Event::Read(slot) => probe.reads.extend(at(i).value(slot).map(|value| (b, r, value))),
+                            Event::Write(slot) => probe.writes.extend(at(i + 1).value(slot).map(|value| (b, r, value))),
+                            _ => {}
+                        }
+                    }
+                }
+            }
+            probe.run();
+            let weighed = |blocks: &mut dyn Iterator<Item = usize>| blocks.map(|b| region.blocks[b].weight).sum::<u64>();
+            crate::tracing::instant("jit", "accumulator", &[
+                ("region", entry.0.into()),
+                ("made", weighed(&mut probe.made.iter().map(|&(_, b, _)| b)).into()),
+                ("accumulated", weighed(&mut probe.accumulated.iter().map(|&(_, b)| b)).into()),
+            ]);
+        }
+        #[cfg(feature = "tracing")]
+        {
             use crate::trace::At;
             use crate::window_alloc::Placement;
             let headers: Vec<usize> = region.loop_headers().collect();
@@ -2729,7 +2763,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         let what = match &steps[b][off] {
                             Step::Emitted(op) if op.op.accesses().iter().any(|access| access.writes()) => format!("out w{at}"),
                             Step::Emitted(_) => "emitted".into(),
-                            Step::Move(_) => "rename".into(),
+                            Step::Move(..) => "rename".into(),
                             _ => format!("skip {at}"),
                         };
                         Some(format!("{off} {what}: {}", window(b, plans[b].firsts[off], &want, &Slots::default())))

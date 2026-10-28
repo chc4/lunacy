@@ -716,6 +716,27 @@ ascent::ascent! {
         segment(b, slot, first, last, from), if first <= i && i <= last, segment(t, slot, 0, _, to);
 }
 
+// The values a window or emitted op makes that only the residual after it along its line reads,
+// which an accumulator, a register the op writes and the next reads, could hold without a window
+// register, for `just trace-sql`. Blocks and residuals are by index, and values by their numbers.
+// `follows(b, r, c, s)` is that residual `s` of block `c` comes after residual `r` of block `b`.
+#[cfg(feature = "tracing")]
+ascent::ascent! {
+    pub struct AccumulatorProbe;
+    relation op(usize, usize);
+    relation writes(usize, usize, u32);
+    relation reads(usize, usize, u32);
+    relation follows(usize, usize, usize, usize);
+    relation made(u32, usize, usize);
+    made(*value, *b, *r) <-- op(b, r), writes(b, r, value);
+    relation read_next(u32);
+    read_next(*value) <-- made(value, b, r), follows(b, r, c, s), reads(c, s, value);
+    relation read_elsewhere(u32);
+    read_elsewhere(*value) <-- made(value, b, r), reads(c, s, value), !follows(b, r, c, s);
+    relation accumulated(u32, usize);
+    accumulated(*value, *b) <-- made(value, b, _), read_next(value), !read_elsewhere(value);
+}
+
 
 impl Region {
     /// The weight of the edge from block `from` to block `to`: none if it has none.

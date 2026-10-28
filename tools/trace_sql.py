@@ -83,6 +83,10 @@ The specializer's are also views, one column per argument:
       dirty marked `*`, and the window planned before each window op, one
       `offset what: window` a line, `what` its `SKIP`, a rename, or an
       emitted op's output register.
+  jit_accumulator(region, made, accumulated)
+      each region the JIT traces: how often its window and emitted ops make a
+      value, and how often one only the residual after it along its line reads,
+      each made value counted as often as its block ran recently.
   jit_trace(region, trace, blocks, future, reads, visit)
       each trace of each region, in the order they are built: its blocks, its
       future use and reads at its first, and where it comes in the order
@@ -168,6 +172,7 @@ VIEWS = {
     'block_summary': ['block', 'line', 'pc', 'residuals', 'code', 'context', 'hotness', 'jit_entry', 'compiled', 'returns', 'returned_from', 'unreachable'],
     'jit_region_block': ['region', 'block', 'pc', 'weight', 'edges', 'header', 'future', 'reads', 'hints', 'next', 'events', 'residuals', 'numbers', 'entry', 'plan'],
     'jit_trace': ['region', 'trace', 'blocks', 'future', 'reads', 'visit'],
+    'jit_accumulator': ['region', 'made', 'accumulated'],
     'jit_flush': ['region', 'block', 'offset', 'residual'],
     'contractible': ['line', 'pc', 'duplicates', 'origins', 'context', 'theirs'],
     'contract': ['line', 'origins', 'how', 'offsets', 'forgotten'],
@@ -196,7 +201,7 @@ VIEWS = {
     'field_layout': ['line', 'pc', 'lacks'],
 }
 EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 'block_summary': ('spec', 'block_summary'),
-          'jit_region_block': ('jit', 'region_block'), 'jit_trace': ('jit', 'trace'), 'jit_flush': ('jit', 'flush'),
+          'jit_region_block': ('jit', 'region_block'), 'jit_trace': ('jit', 'trace'), 'jit_accumulator': ('jit', 'accumulator'), 'jit_flush': ('jit', 'flush'),
           'contractible': ('spec', 'contractible'), 'contract': ('spec', 'contract'),
           'contract_deferred': ('spec', 'contract_deferred'), 'contract_refused': ('spec', 'contract_refused'),
           'unreachable': ('spec', 'unreachable'), 'encoding': ('spec', 'encoding'),
