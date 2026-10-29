@@ -311,7 +311,8 @@ impl Policy {
 // setting a cell that may be the home, or an edge into a block observing it. A
 // block entered with a dirty value of a slot it doesn't observe writes the slot
 // before anything sees the value, so the edge drops the value instead of storing
-// it.
+// it. Within a block, a slot it writes before anything may observe its home is
+// dead from the last thing that may, and the window drops it there too.
 
 /// What a value the hot path carries is known by, shared by its future uses. See Note [Future
 /// use].
@@ -362,6 +363,9 @@ pub struct HotPath {
     pub observed: Vec<Slots>,
     /// The values held unboxed, by number. See Note [Window forms].
     pub unboxed: HashSet<u32, FxBuildHasher>,
+    /// The slots dead at the start of each block's residuals: the block writes them before
+    /// anything may observe their stack homes. See Note [Window liveness].
+    pub kills: Vec<Vec<Slots>>,
     /// Where each value is live, by its number: a range along each line it is on. See Note [Window
     /// liveness].
     pub ranges: HashMap<u32, SmallVec<[Range; 1]>, FxBuildHasher>,
@@ -766,6 +770,24 @@ ascent::ascent! {
     written_by(*b, *i, Slots::default()) <-- stores(b, i);
     written_by(*b, *i, Slots::default()) <-- jump(b, i, _);
     written_by(*b, *i, Slots::of(*slot)) <-- written_by(b, i, _), write(b, k, slot), if k < i;
+    // The slots dead at the start of each residual: the block writes them later, and nothing before
+    // the write may observe their stack homes, a read of one, an op setting a cell that may be its
+    // home, a store of the window or a jump. See Note [Window liveness].
+    relation residual_start(BlockId, usize, usize);
+    relation stop(BlockId, usize, usize);
+    stop(*b, *i, *slot) <-- read(b, i, slot);
+    stop(*b, *i, slot) <-- clobber(b, i, slots), for slot in slots.iter();
+    relation barrier(BlockId, usize);
+    barrier(*b, *i) <-- stores(b, i);
+    barrier(*b, *i) <-- jump(b, i, _);
+    relation stopped(BlockId, usize, usize, usize);
+    stopped(*b, *j, *slot, *i) <-- write(b, j, slot), stop(b, i, slot), if i < j;
+    stopped(*b, *j, *slot, *i) <-- write(b, j, slot), barrier(b, i), if i < j;
+    relation last_stop(BlockId, usize, usize, usize);
+    last_stop(*b, *j, *slot, last) <-- write(b, j, slot), agg last = max(i) in stopped(b, j, slot, i);
+    lattice killed(BlockId, usize, Slots);
+    killed(*b, *r, Slots::of(*slot)) <-- residual_start(b, r, p), write(b, j, slot), if p <= j, last_stop(b, j, slot, last), if last < p;
+    killed(*b, *r, Slots::of(*slot)) <-- residual_start(b, r, p), write(b, j, slot), if p <= j, !stopped(b, j, slot, _);
     lattice observed(BlockId, Slots);
     observed(*b, Slots::of(*slot)) <-- read(b, _, slot), !writes_slot(b, slot);
     observed(*b, Slots::of(*slot)) <-- read(b, i, slot), first_write_at(b, slot, first), if i < first;
@@ -970,6 +992,7 @@ impl Region {
             program.clobber.extend(block.clobbers.iter().map(|&(at, slots)| (id(b), at, slots)));
             program.class.extend(block.classes.iter().enumerate().filter_map(|(slot, class)| Some((id(b), slot, (*class)?))));
             program.unboxed_event.extend(block.unboxed.iter().map(|&i| (id(b), i)));
+            program.residual_start.extend(block.firsts[..block.firsts.len() - 1].iter().enumerate().map(|(r, &first)| (id(b), r, first)));
             program.either_event.extend(block.either.iter().map(|&i| (id(b), i)));
         }
         for (t, trace) in traces.iter().enumerate() {
@@ -1127,7 +1150,11 @@ impl Region {
         let stale = by_block(&program.dirty_start);
         let observed = by_block(&program.observed);
         let unboxed = program.unboxed_value.iter().map(|&(value,)| value).collect();
-        HotPath { next, ends, future, dirty, numbers, live, reads, stale, observed, unboxed, ranges, pairs, spill_weights }
+        let mut kills: Vec<Vec<Slots>> = self.blocks.iter().map(|block| vec![Slots::default(); block.firsts.len() - 1]).collect();
+        for &(b, r, slots) in &program.killed {
+            kills[index[&b]][r] = slots;
+        }
+        HotPath { next, ends, future, dirty, numbers, live, reads, stale, observed, unboxed, kills, ranges, pairs, spill_weights }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest

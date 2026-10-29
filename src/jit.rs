@@ -3109,6 +3109,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let mut dies = None;
         for (off, res) in block.instructions[..end].iter().enumerate() {
             alloc.at(off);
+            alloc.forget(&plan.kills[off]);
             if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
                 alloc.forget(&slots_from(end, offset.get()));
             }

@@ -69,6 +69,8 @@ pub struct BlockPlan {
     pub dirty: Slots,
     /// The slots whose stack homes it may read from its start before it writes them.
     pub observed: Slots,
+    /// Per residual, the slots dead at its start, which the window drops without storing.
+    pub kills: Vec<Slots>,
     /// Per residual, for a window op with a stencil, its `SKIP`, or for an emitted op its output's
     /// register, and the placement planned before it.
     pub placed: Vec<Option<(u8, Placement)>>,
@@ -471,6 +473,7 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
                 unboxed: (0..WINDOW).filter(|&reg| entry[reg].is_some_and(|value| hot.unboxed.contains(&value))).collect(),
                 dirty: hot.stale[b],
                 observed: hot.observed[b],
+                kills: hot.kills[b].clone(),
                 placed,
                 numbers: hot.numbers[b].clone(),
                 firsts: firsts.clone(),
@@ -690,6 +693,7 @@ mod tests {
             let mut code = Vec::new();
             for (off, res) in blocks[b].iter().enumerate() {
                 alloc.at(off);
+                alloc.forget(&plan.kills[off]);
                 if let Some((_, want)) = plan.placed[off] {
                     assert!(one_each(&want), "block {b}'s placement {off} has a value in two registers");
                 }
