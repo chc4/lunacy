@@ -368,7 +368,7 @@ pub struct HotPath {
     /// Each copy an edge leaving its line makes: the values on either side, and how often the edge
     /// runs.
     pub pairs: Vec<(u32, u32, u64)>,
-    /// How often each value is used or made: each use and its start, as often as its block runs.
+    /// How often each value is read or made: each read and its start, as often as its block runs.
     pub spill_weights: HashMap<u32, u64, FxBuildHasher>,
 }
 
@@ -722,8 +722,10 @@ ascent::ascent! {
     // Each value's form, by its number. See Note [Window forms].
     relation unboxed_event(BlockId, usize);
     relation either_event(BlockId, usize);
+    relation read_access(BlockId, usize, u32);
+    read_access(*b, *i, *v) <-- read(b, i, slot), segment(b, slot, first, last, v), if first <= i && i <= last;
     relation access(BlockId, usize, u32);
-    access(*b, *i, *v) <-- read(b, i, slot), segment(b, slot, first, last, v), if first <= i && i <= last;
+    access(*b, *i, *v) <-- read_access(b, i, v);
     access(*b, *i, *v) <-- write(b, i, slot), let after = *i + 1, segment(b, slot, after, _, v);
     relation boxed_value(u32);
     boxed_value(*first) <-- access(b, i, v), !unboxed_event(b, i), !either_event(b, i), value(v, ?Dual(first));
@@ -1106,11 +1108,14 @@ impl Region {
         for &(value, line, (k, event)) in &program.used {
             let b = block_on(&line, k);
             let value = first_of[&value];
-            *spill_weights.entry(value).or_default() += self.blocks[b].weight;
             let at = (k, before(b, event));
             let span = spans.entry((value, line_of(&line))).or_default();
             span.first = Some(span.first.map_or(at, |first| first.min(at)));
             span.last = Some(span.last.map_or(at, |last| last.max(at)));
+        }
+        // A spilled value is loaded where it is read: a store of the window finds its slot clean.
+        for &(b, _, value) in &program.read_access {
+            *spill_weights.entry(first_of[&value]).or_default() += self.blocks[index[&b]].weight;
         }
         let mut ranges: HashMap<u32, SmallVec<[Range; 1]>, FxBuildHasher> = HashMap::default();
         for ((value, line), span) in spans {
