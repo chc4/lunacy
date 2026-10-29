@@ -440,7 +440,7 @@ pub fn emit_gettable(a: usize, b: usize, c: usize) -> impl Coroutine<ResumeArg, 
     // `hash`. `hint` is the address of a cell holding the index of the pair the field was last
     // found in. Exit 1, with the table in R(A), if the table's own field is nil. See Note
     // [Single-use hash keys].
-    windowed!(reads LoadField, [key: u64, hash: u64, hint: usize], [], |owner, state, base| (table, out dest) {
+    windowed!(reads LoadField, [key: u64, hash: u64, hint: usize], [], |owner, state, base| (table, acc out dest) {
         let LValue::Table(tab) = table.unbox() else { unreachable!() };
         let hint = unsafe { &*(hint as *const std::cell::Cell<usize>) };
         match tab.ro(owner).field_at(hint.get(), key) {
@@ -467,7 +467,7 @@ pub fn emit_gettable(a: usize, b: usize, c: usize) -> impl Coroutine<ResumeArg, 
     });
     // `LoadField` of a table expected to lack the key: exit 0, with the table in R(A), if its own
     // field is nil, and exit 1 with the field otherwise.
-    windowed!(reads select LoadLacking, [key: u64, hash: u64], [], |owner, state, base| (table, out dest) {
+    windowed!(reads select LoadLacking, [key: u64, hash: u64], [], |owner, state, base| (table, acc out dest) {
         let LValue::Table(tab) = table.unbox() else { unreachable!() };
         match tab.ro(owner).field(key, hash) {
             Some((_, value)) => {
@@ -484,7 +484,7 @@ pub fn emit_gettable(a: usize, b: usize, c: usize) -> impl Coroutine<ResumeArg, 
     // `k`. `index` is the address of a cell holding where `__index` was last found in the
     // metatable's hash part, and `field` of one holding where `k` was last found in that
     // `__index` table's.
-    windowed!(reads LoadIndexed, [key: u64, hash: u64, index: usize, field: usize], [], |owner, state, base| (table, out dest) {
+    windowed!(reads LoadIndexed, [key: u64, hash: u64, index: usize, field: usize], [], |owner, state, base| (table, acc out dest) {
         let LValue::Table(tab) = table.unbox() else { unreachable!() };
         let (index, field) = unsafe { (&*(index as *const std::cell::Cell<usize>), &*(field as *const std::cell::Cell<usize>)) };
         let found = tab.ro(owner).metatable.as_ref()
@@ -1397,7 +1397,7 @@ pub fn emit_numeric(opcode: Opcode, dest: usize, lhs: usize, rhs: usize) -> impl
                 None
             } else if lk {
                 let ResumeArg::Integer(k) = (yield YieldOp::IntegerK(lhs & 0xff)) else { unreachable!() };
-                crate::window::windowed!(IntegerKR, [k: i32], [OP: Opcode], |owner, state, base, tag| (rhs, out dest) {
+                crate::window::windowed!(IntegerKR, [k: i32], [OP: Opcode], |owner, state, base, tag| (rhs, acc out dest) {
                     match integer_op::<OP>(k, rhs.as_int()) {
                         Some(n) => { *dest = LBoxed::from_int_tagged(n, tag); false },
                         None => { core::intrinsics::cold_path(); true },
@@ -1411,7 +1411,7 @@ pub fn emit_numeric(opcode: Opcode, dest: usize, lhs: usize, rhs: usize) -> impl
                 Some((dispatch_integer_window!(opcode, IntegerKR, (k, &[rhs, dest])), true, Some(fits)))
             } else if rk {
                 let ResumeArg::Integer(k) = (yield YieldOp::IntegerK(rhs & 0xff)) else { unreachable!() };
-                crate::window::windowed!(IntegerRK, [k: i32], [OP: Opcode], |owner, state, base, tag| (lhs, out dest) {
+                crate::window::windowed!(IntegerRK, [k: i32], [OP: Opcode], |owner, state, base, tag| (lhs, acc out dest) {
                     match integer_op::<OP>(lhs.as_int(), k) {
                         Some(n) => { *dest = LBoxed::from_int_tagged(n, tag); false },
                         None => { core::intrinsics::cold_path(); true },
@@ -1421,12 +1421,12 @@ pub fn emit_numeric(opcode: Opcode, dest: usize, lhs: usize, rhs: usize) -> impl
                     1
                 });
                 // MOD by a constant other than zero always fits.
-                crate::window::windowed!(ModRK, [k: i32], [], |owner, state, base, tag| (lhs, out dest) {
+                crate::window::windowed!(ModRK, [k: i32], [], |owner, state, base, tag| (lhs, acc out dest) {
                     *dest = LBoxed::from_int_tagged(crate::unchecked_unwrap(integer_op::<{ Opcode::MOD }>(lhs.as_int(), k)), tag);
                 });
                 // MOD by a positive power of two is a mask: floored, the remainder of a
                 // two's complement integer by 2^n is its low n bits, negative or not.
-                crate::window::windowed!(MaskRK, [mask: i32], [], |owner, state, base, tag| (lhs, out dest) {
+                crate::window::windowed!(MaskRK, [mask: i32], [], |owner, state, base, tag| (lhs, acc out dest) {
                     *dest = LBoxed::from_int_tagged(lhs.as_int() & mask, tag);
                 });
                 Some(match opcode == Opcode::MOD && k != 0 {
@@ -1439,7 +1439,7 @@ pub fn emit_numeric(opcode: Opcode, dest: usize, lhs: usize, rhs: usize) -> impl
                     },
                 })
             } else {
-                crate::window::windowed!(IntegerRR, [], [OP: Opcode], |owner, state, base, tag| (lhs, rhs, out dest) {
+                crate::window::windowed!(IntegerRR, [], [OP: Opcode], |owner, state, base, tag| (lhs, acc rhs, acc out dest) {
                     match integer_op::<OP>(lhs.as_int(), rhs.as_int()) {
                         Some(n) => { *dest = LBoxed::from_int_tagged(n, tag); false },
                         None => { core::intrinsics::cold_path(); true },
@@ -2143,7 +2143,7 @@ pub fn emit_concat(a: usize, b: usize, c: usize) -> impl Coroutine<ResumeArg, Yi
 pub fn emit_not(a: usize, b: usize) -> impl Coroutine<ResumeArg, Yield = YieldOp, Return = ResumeArg> + Clone + Unpin {
     #[coroutine]
     move |mut arg: ResumeArg| {
-        windowed!(Not, [], [], |owner, state, base| (value, out dest) {
+        windowed!(Not, [], [], |owner, state, base| (value, acc out dest) {
             *dest = LBoxed::from_bool(value.bits() == LBoxed::VALUE_NIL || value.bits() == LBoxed::VALUE_FALSE);
         });
         yield YieldOp::ExecWindow(Rc::new(Not::new(&[b, a])));

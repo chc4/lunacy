@@ -487,7 +487,7 @@ fn math1_boxed<'s, 'i, const OP: u8>(x: f64) -> LBoxed<'s, 'i> {
     }
 }
 
-crate::window::windowed!(MathUnary, [], [OP: u8, X: bool], |owner, state, base| (x, out r) {
+crate::window::windowed!(MathUnary, [], [OP: u8, X: bool], |owner, state, base| (x, acc out r) {
     let x = if X { (unsafe { x.as_int() }) as f64 } else { unsafe { checked_number(x) } };
     *r = math1_boxed::<OP>(x);
 });
@@ -570,17 +570,17 @@ unsafe fn bit_arg<const INT: bool>(v: LBoxed, tag: u64) -> i32 {
 
 // A bit op's result is an i32, so it is in the integer encoding. See Note
 // [Integers].
-crate::window::windowed!(BitUnary, [], [OP: u8, X: bool], |owner, state, base, tag| (x, out r) {
+crate::window::windowed!(BitUnary, [], [OP: u8, X: bool], |owner, state, base, tag| (x, acc out r) {
     *r = LBoxed::from_int_tagged(bit1::<OP>(bit_arg::<X>(x, tag)), tag);
 });
-crate::window::windowed!(BitBinary, [], [OP: u8, X: bool, Y: bool], |owner, state, base, tag| (x, y, out r) {
+crate::window::windowed!(BitBinary, [], [OP: u8, X: bool, Y: bool], |owner, state, base, tag| (x, acc y, acc out r) {
     *r = LBoxed::from_int_tagged(bit2::<OP>(bit_arg::<X>(x, tag), bit_arg::<Y>(y, tag)), tag);
 });
 // A folding bit op of three and of four numbers, all in the integer encoding if `INTS`.
-crate::window::windowed!(BitTernary, [], [OP: u8, INTS: bool], |owner, state, base, tag| (x, y, z, out r) {
+crate::window::windowed!(BitTernary, [], [OP: u8, INTS: bool], |owner, state, base, tag| (x, y, acc z, acc out r) {
     *r = LBoxed::from_int_tagged(bit2::<OP>(bit2::<OP>(bit_arg::<INTS>(x, tag), bit_arg::<INTS>(y, tag)), bit_arg::<INTS>(z, tag)), tag);
 });
-crate::window::windowed!(BitQuaternary, [], [OP: u8, INTS: bool], |owner, state, base, tag| (x, y, z, w, out r) {
+crate::window::windowed!(BitQuaternary, [], [OP: u8, INTS: bool], |owner, state, base, tag| (x, y, z, acc w, acc out r) {
     let xy = bit2::<OP>(bit_arg::<INTS>(x, tag), bit_arg::<INTS>(y, tag));
     *r = LBoxed::from_int_tagged(bit2::<OP>(bit2::<OP>(xy, bit_arg::<INTS>(z, tag)), bit_arg::<INTS>(w, tag)), tag);
 });
@@ -676,20 +676,20 @@ crate::window::windowed!(ByteRange, [], [N: usize], |owner, state, base, tag| (s
 });
 
 // `math.floor` or `math.ceil` (`OP`) of a whole number in the integer encoding: the number itself.
-crate::window::windowed!(WholeOfInt, [], [], |owner, state, base| (x, out r) {
+crate::window::windowed!(WholeOfInt, [], [], |owner, state, base| (x, acc out r) {
     *r = x;
 });
 // `math.floor` of an integer's quotient by a positive constant `by`, from the integer: the floored
 // division, a shift for a power of two. See Note [Quotients].
-crate::window::windowed!(FloorDivK, [by: i32], [], |owner, state, base, tag| (x, out r) {
+crate::window::windowed!(FloorDivK, [by: i32], [], |owner, state, base, tag| (x, acc out r) {
     *r = LBoxed::from_int_tagged(x.as_int().div_euclid(by), tag);
 });
-crate::window::windowed!(FloorShiftK, [shift: u32], [], |owner, state, base, tag| (x, out r) {
+crate::window::windowed!(FloorShiftK, [shift: u32], [], |owner, state, base, tag| (x, acc out r) {
     *r = LBoxed::from_int_tagged(x.as_int() >> shift, tag);
 });
 // `OP` of a double, in the integer encoding where an i32 holds the result: a cold path for one it
 // doesn't, which is a double. As an integer op whose result doesn't fit. See Note [Optimistic ops].
-crate::window::windowed!(WholeOptimistic, [], [OP: u8], |owner, state, base, tag| (x, out r) {
+crate::window::windowed!(WholeOptimistic, [], [OP: u8], |owner, state, base, tag| (x, acc out r) {
     let whole = math1::<OP>(unsafe { x.as_number_tagged(tag) });
     if crate::lboxed::is_integer(whole) {
         *r = LBoxed::from_int_tagged(whole as i32, tag);
@@ -703,7 +703,7 @@ crate::window::windowed!(WholeOptimistic, [], [OP: u8], |owner, state, base, tag
     1
 });
 // `OP` of a double, in the double encoding.
-crate::window::windowed!(WholeDouble, [], [OP: u8], |owner, state, base| (x, out r) {
+crate::window::windowed!(WholeDouble, [], [OP: u8], |owner, state, base| (x, acc out r) {
     *r = LBoxed::from_double(math1::<OP>(unsafe { checked_number(x) }));
 });
 
@@ -719,7 +719,7 @@ fn abs_boxed<'s, 'i>(x: LBoxed<'s, 'i>) -> LBoxed<'s, 'i> {
 // `math.abs` of an integer, an integer: a cold path for the one whose absolute value an i32
 // doesn't hold, which is a double. As an integer op whose result doesn't fit. See Note
 // [Optimistic ops].
-crate::window::windowed!(AbsOptimistic, [], [], |owner, state, base, tag| (x, out r) {
+crate::window::windowed!(AbsOptimistic, [], [], |owner, state, base, tag| (x, acc out r) {
     match unsafe { x.as_int() }.checked_abs() {
         Some(n) => { *r = LBoxed::from_int_tagged(n, tag); false },
         None => { core::intrinsics::cold_path(); true },
@@ -729,7 +729,7 @@ crate::window::windowed!(AbsOptimistic, [], [], |owner, state, base, tag| (x, ou
     1
 });
 // `math.abs` of an integer, in the double encoding.
-crate::window::windowed!(AbsIntDouble, [], [], |owner, state, base| (x, out r) {
+crate::window::windowed!(AbsIntDouble, [], [], |owner, state, base| (x, acc out r) {
     *r = LBoxed::from_double((unsafe { x.as_int() } as f64).abs());
 });
 
