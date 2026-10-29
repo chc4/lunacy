@@ -4,7 +4,7 @@ use std::cell::Cell;
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::rc::Rc;
 
-use ascent::aggregators::{max, min};
+use ascent::aggregators::{count, max, min};
 use ascent::lattice::ord_lattice::OrdLattice;
 use ascent::lattice::Dual;
 use ascent::Lattice;
@@ -264,13 +264,15 @@ impl Policy {
 // value that lasts to the block's end.
 //
 // A copy's output names its input's value to its block's end, and at a block's
-// start the slots its context knows hold one value name one. The values a copy
-// or a class joins are one value, known by the lowest of their numbers. A block
-// may be entered by any edge, even one a later region links to it, so only its
-// context says which of its slots are one value: the block a copy's trace goes on
-// into starts a value of its own for the copy's output, in a register from the
-// block's start, a copy of the value the jump has. The JIT's window names values
-// the same way, from the same classes and copies.
+// start the slots its context knows hold one value name one. A block that isn't
+// exposed, which only its region's own jumps enter (Note [Exposed blocks]), and
+// which one jump enters, starts with the values its slots name at that jump. The
+// values a copy, a class or such a jump joins are one value, known by the lowest
+// of their numbers. Any other block may be entered by edges bringing its slots
+// apart, so only its context says which of them are one value: where a trace
+// goes on into such a block, each slot starts a value of its own there, in a
+// register from the block's start, a copy of the value the jump has. The JIT's
+// window names values the same way, from the same classes and copies.
 
 // Note [Window forms]
 // ~~~~~~~~~~~~~~~~~~~
@@ -651,10 +653,10 @@ ascent::ascent! {
     // A renaming on a line, at its position there.
     relation cut(Line, usize, (usize, usize));
     cut(*line, *slot, (*k, *i)) <-- span(line, b, k, lo, hi), renamed(b, slot, i), if lo <= i && i < hi;
-    // A copy's output, at its block's jump into the next block of its trace. See Note [Value
-    // numbering].
+    // Every slot, at a block's jump into the next block of its trace, unless that jump alone
+    // enters it. See Note [Value numbering].
     relation handed(Line, usize, (usize, usize));
-    handed(Line::Trace(*t), *to, (*k, *e)) <-- copy(b, i, _, to), trace(t, k, b), step(b, _), end(b, e), if i < e;
+    handed(Line::Trace(*t), *slot, (*k, *e)) <-- trace(t, k, b), step(b, n), !entered_by(n, b), end(b, e), lined(Line::Trace(*t), slot);
     cut(*line, *slot, *at) <-- handed(line, slot, at);
     // Where each value a slot names along a line starts, at the line's start or after a cut, and
     // its last position: the slot's next cut, else the line's end.
@@ -687,6 +689,16 @@ ascent::ascent! {
     value(*ours, *first) <-- class(b, slot, class), segment(b, slot, 0, _, ours), class(b, other, class), segment(b, other, 0, _, theirs), value(theirs, first);
     relation joined(u32, u32);
     joined(*output, *input) <-- copy(b, i, from, to), let after = *i + 1, segment(b, to, after, _, output), segment(b, from, start, last, input), if start <= i && i <= last;
+    // A block one jump enters, from inside the region alone, starts with the values its slots
+    // name at the jump.
+    relation entry(BlockId);
+    relation jumps_into(BlockId, usize);
+    jumps_into(*n, c) <-- events(n, _), agg c = count() in jump(_, _, n);
+    relation entered_once(BlockId, BlockId, usize);
+    entered_once(*n, *b, *i) <-- jumps_into(n, c), if *c == 1, jump(b, i, n), !header(n), !entry(n);
+    relation entered_by(BlockId, BlockId);
+    entered_by(*n, *b) <-- entered_once(n, b, _);
+    joined(*ours, *theirs) <-- entered_once(n, b, i), segment(n, slot, 0, _, ours), segment(b, slot, start, last, theirs), if start <= i && i <= last;
     value(*output, *first) <-- joined(output, input), value(input, first);
     value(*input, *first) <-- joined(output, input), value(output, first);
     // Where each value starts along its trace, and where it is read there: at a read of a slot
@@ -963,6 +975,7 @@ impl Region {
         }
         program.header.extend(self.loop_headers().map(|b| (id(b),)));
         program.entering.push((id(0), *entering));
+        program.entry.push((id(0),));
         program.spill.extend(spilled.iter().map(|&value| (value,)));
         NEXT_VALUE.with(|next| next.set(0));
         program.run();
