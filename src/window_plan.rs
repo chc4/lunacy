@@ -33,8 +33,11 @@ use crate::window_alloc::{Cache, Framed, Op, Placement, RENAME};
 // often run tried first.
 //
 // A value the coloring spills has no register: its slot's stack home holds it, stored where the
-// value leaves the registers, and a window op loads it into its run. Its slot is clean from there
-// on, so the coloring is run again on liveness that knows it (Note [Window liveness]). An emitted op needs its operands in registers, so it has a spilled value
+// value leaves the registers. Its slot is clean from there on, so the coloring is run again on
+// liveness that knows it (Note [Window liveness]). Where an op has it in a register, it is the
+// same value up to the next op reading it along its line, so each stretch between the two is a
+// node of its own, the gap, which saves the load the read would make, and which coalescing joins
+// with the op's registers at either end; a gap the coloring spills too is a load at the read. An emitted op needs its operands in registers, so it has a spilled value
 // in a register of its own just at the op, a value of its own the coloring is run again with. A
 // `Move` of a spilled value runs as a window op, and of one with a register is a rename.
 //
@@ -73,37 +76,12 @@ pub struct BlockPlan {
     pub numbers: Vec<Number>,
     /// The index of each of its residuals' first event, then its event count.
     pub firsts: Vec<usize>,
-    /// The id of the block before it in its trace, if it has one and isn't exposed. See Note
-    /// [Exposed blocks].
-    pub continues: Option<usize>,
 }
 
 impl BlockPlan {
     /// Its entry window.
     pub fn entry_window(&self) -> Cache {
         Cache::entry(self.entry, &self.unboxed, &self.dirty, &self.observed, At { numbers: &self.numbers, event: 0 })
-    }
-
-    /// Its entry window, for the block it continues to jump in with the window `from`: its planned
-    /// one, and the clean values `from` holds in registers that leaves free, which its code keeps
-    /// until it overwrites them. Every other edge into it fills them as any register of it, so
-    /// only slots it observes, whose stack homes every edge into it keeps current, are kept.
-    pub fn entry_window_from(&self, from: &Cache) -> Cache {
-        let at = At { numbers: &self.numbers, event: 0 };
-        let (mut entry, mut unboxed, mut dirty) = (self.entry, self.unboxed.clone(), self.dirty);
-        for reg in 0..WINDOW {
-            let slot = from.clean_slot(reg).filter(|&slot| entry[reg].is_none() && self.observed.contains(slot));
-            let Some(value) = slot.and_then(|slot| at.value(slot)) else { continue };
-            if entry.contains(&Some(value)) {
-                continue;
-            }
-            entry[reg] = Some(value);
-            unboxed.set(reg, from.unboxed().contains(reg));
-            for number in self.numbers.iter().filter(|number| number.start == 0 && number.value == value) {
-                dirty.remove(number.slot);
-            }
-        }
-        Cache::entry(entry, &unboxed, &dirty, &self.observed, at)
     }
 }
 
@@ -114,6 +92,9 @@ enum Node {
     Value(u32),
     /// A spilled value in a register just at an emitted op: its block, residual and value.
     At(usize, usize, u32),
+    /// A spilled value in a register from the op before that has it in one up to the op that reads
+    /// it at a residual: its value, and the reading op's block and residual.
+    Gap(u32, usize, usize),
 }
 
 /// The operand of a window op that is its run alone, if the op does not both read and write it:
@@ -200,6 +181,7 @@ fn runs(region: &Region, traces: &[Vec<usize>], hots: &[usize], hot: &HotPath, s
 /// stored where they leave registers. See Note [Window planning].
 pub fn plan(region: &Region, traces: &[Vec<usize>], entering: &Slots, steps: &[Vec<Step>], entered: [Option<usize>; WINDOW]) -> (Vec<BlockPlan>, HotPath) {
     let mut spilled: HashSet<u32, FxBuildHasher> = HashSet::default();
+    let mut gaps: HashSet<(u32, usize, usize), FxBuildHasher> = HashSet::default();
     let mut numbers = None;
     loop {
         let mut spills: Vec<u32> = spilled.iter().copied().collect();
@@ -207,15 +189,15 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], entering: &Slots, steps: &[V
         let hot = region.hot_path(traces, entering, &spills);
         let numbers = numbers.get_or_insert_with(|| hot.numbers.clone());
         assert_eq!(*numbers, hot.numbers, "spills renumbered the region");
-        if let Some(plans) = color(region, traces, &hot, steps, entered, &mut spilled) {
+        if let Some(plans) = color(region, traces, &hot, steps, entered, &mut spilled, &mut gaps) {
             return (plans, hot);
         }
     }
 }
 
-/// Color `region`'s values along `hot`, those of `spilled` spilled already: the plans, or none if
-/// the coloring spills more, which it adds to `spilled`.
-fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Step>], entered: [Option<usize>; WINDOW], spilled: &mut HashSet<u32, FxBuildHasher>) -> Option<Vec<BlockPlan>> {
+/// Color `region`'s values along `hot`, those of `spilled` and the gaps of `gaps` spilled already:
+/// the plans, or none if the coloring spills more, which it adds to them.
+fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Step>], entered: [Option<usize>; WINDOW], spilled: &mut HashSet<u32, FxBuildHasher>, gaps: &mut HashSet<(u32, usize, usize), FxBuildHasher>) -> Option<Vec<BlockPlan>> {
     let n = region.blocks.len();
     // Each block's trace and place in it, and how many of its residuals are on its trace's line,
     // up to its jump into the next block of its trace: the rest are its cold path's.
@@ -257,6 +239,52 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
         ranges.push(hot.ranges[&value].clone());
         cost.push(Some(hot.spill_weights.get(&value).copied().unwrap_or(0)));
     }
+    // Each spilled value's points along each line where an op has it in a register: before an op
+    // reading it, and after one writing it, as the place, the op's block and residual, the
+    // operand, and whether it reads it.
+    let mut points: HashMap<(u32, usize), Vec<((usize, usize), usize, usize, usize, bool)>, FxBuildHasher> = HashMap::default();
+    for b in 0..n {
+        let firsts = &region.blocks[b].firsts;
+        for (off, step) in steps[b].iter().enumerate() {
+            let op = match step {
+                Step::Window(op, _) | Step::Move(op, _) | Step::Emitted(op) => op,
+                Step::Other => continue,
+            };
+            for (i, (&slot, access)) in op.slots().iter().zip(op.op.accesses()).enumerate() {
+                let reads = [(access.reads(), firsts[off], 2 * off, true), (access.writes(), firsts[off + 1], 2 * off + 1, false)];
+                for (event, half, read) in reads.into_iter().filter_map(|(does, event, half, read)| does.then_some((event, half, read))) {
+                    if let Some(value) = at(b, event).value(slot).filter(|value| spilled.contains(value)) {
+                        points.entry((value, line(b, off))).or_default().push(((places[b].1, half), b, off, i, read));
+                    }
+                }
+            }
+        }
+    }
+    // Each gap: from the point before a read, by the gap's node, and the gap that starts after a
+    // write, by the write's value, block and residual.
+    let mut gap_before: HashMap<(u32, usize, usize), (usize, usize, usize, bool), FxBuildHasher> = HashMap::default();
+    let mut gap_after: HashMap<(u32, usize, usize), (u32, usize, usize), FxBuildHasher> = HashMap::default();
+    let mut keys: Vec<(u32, usize)> = points.keys().copied().collect();
+    keys.sort_unstable();
+    for (value, on) in keys {
+        let list = points.get_mut(&(value, on)).expect("a line's points");
+        list.sort_unstable();
+        list.dedup_by_key(|&mut (place, b, off, _, read)| (place, b, off, read));
+        for pair in list.windows(2) {
+            let ((from, pb, poff, pi, pread), (to, qb, qoff, _, qread)) = (pair[0], pair[1]);
+            let from = (from.0, from.1 | 1);
+            if !qread || from > to || gaps.contains(&(value, qb, qoff)) {
+                continue;
+            }
+            nodes.push(Node::Gap(value, qb, qoff));
+            ranges.push(SmallVec::from_elem(Range { line: on, from, to }, 1));
+            cost.push(Some(region.blocks[qb].weight));
+            gap_before.insert((value, qb, qoff), (pb, poff, pi, pread));
+            if !pread {
+                gap_after.insert((value, pb, poff), (value, qb, qoff));
+            }
+        }
+    }
     for b in 0..n {
         let firsts = &region.blocks[b].firsts;
         for (off, step) in steps[b].iter().enumerate() {
@@ -264,7 +292,9 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
             for (&slot, access) in op.slots().iter().zip(op.op.accesses()) {
                 let (event, half) = if access.writes() { (firsts[off + 1], 2 * off + 1) } else { (firsts[off], 2 * off) };
                 let Some(value) = at(b, event).value(slot) else { continue };
-                if spilled.contains(&value) && !nodes.contains(&Node::At(b, off, value)) {
+                // A gap ending at the read, or starting at the write, has the value in a register.
+                let gapped = if access.writes() { gap_after.contains_key(&(value, b, off)) } else { gap_before.contains_key(&(value, b, off)) };
+                if spilled.contains(&value) && !gapped && !nodes.contains(&Node::At(b, off, value)) {
                     let place = (places[b].1, half);
                     nodes.push(Node::At(b, off, value));
                     ranges.push(SmallVec::from_elem(Range { line: line(b, off), from: place, to: place }, 1));
@@ -338,6 +368,29 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
             moves.push((region.blocks[0].weight, node, reg));
         }
     }
+    // A gap is the copy of its value in the register the op before it has it in, and is copied into
+    // the register its reading op takes it in.
+    for (&(value, qb, qoff), &(pb, poff, pi, pread)) in &gap_before {
+        let gap = id[&Node::Gap(value, qb, qoff)];
+        let weight = region.blocks[qb].weight;
+        let register = |b: usize, off: usize, i: usize| match &steps[b][off] {
+            Step::Window(op, _) | Step::Move(op, _) => Some(op.run(skip(b, off))[i]),
+            _ => None,
+        };
+        let before = register(pb, poff, pi)
+            .or_else(|| id.get(&Node::At(pb, poff, value)).copied())
+            .or_else(|| pread.then(|| id.get(&Node::Gap(value, pb, poff)).copied()).flatten());
+        if let Some(before) = before {
+            moves.push((weight, gap, before));
+        }
+        let reads = match &steps[qb][qoff] {
+            Step::Window(op, _) | Step::Move(op, _) => op.slots().iter().enumerate().find(|&(i, &slot)| op.op.accesses()[i].reads() && at(qb, region.blocks[qb].firsts[qoff]).value(slot) == Some(value)).map(|(i, _)| i),
+            _ => None,
+        };
+        if let Some(reg) = reads.and_then(|i| register(qb, qoff, i)) {
+            moves.push((weight, gap, reg));
+        }
+    }
     for &(from, to, weight) in &hot.pairs {
         if let (Some(&u), Some(&v)) = (id.get(&Node::Value(from)), id.get(&Node::Value(to))) {
             moves.push((weight, u, v));
@@ -355,6 +408,10 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
                 spilled.insert(value);
                 again = true;
             }
+            Node::Gap(value, b, off) => {
+                gaps.insert((value, b, off));
+                again = true;
+            }
             node => panic!("{node:?}, at an op, with no register"),
         }
     }
@@ -367,7 +424,7 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
         let mut placement: Placement = [None; WINDOW];
         for (node, &kind) in nodes.iter().enumerate() {
             let value = match kind {
-                Node::Value(value) if ranges[node].iter().any(|range| contains(range, line, place)) => value,
+                Node::Value(value) | Node::Gap(value, ..) if ranges[node].iter().any(|range| contains(range, line, place)) => value,
                 Node::At(b, off, value) if Some((b, off)) == op && ranges[node][0].from == place => value,
                 _ => continue,
             };
@@ -377,7 +434,6 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
         }
         placement
     };
-    let headers: HashSet<usize, FxBuildHasher> = region.loop_headers().collect();
     let plans = (0..n)
         .map(|b| {
             let (t, k) = places[b];
@@ -399,7 +455,8 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
                         Step::Emitted(op) => {
                             let out = op.slots().iter().zip(op.op.accesses()).find(|(_, access)| access.writes()).map_or(0, |(&slot, _)| {
                                 let value = at(b, firsts[off + 1]).value(slot).expect("an output the value numbering names");
-                                let node = id.get(&Node::Value(value)).or_else(|| id.get(&Node::At(b, off, value))).expect("an output with a register");
+                                let gap = gap_after.get(&(value, b, off)).and_then(|&(value, b, off)| id.get(&Node::Gap(value, b, off)));
+                                let node = id.get(&Node::Value(value)).or(gap).or_else(|| id.get(&Node::At(b, off, value))).expect("an output with a register");
                                 coloring.colors[*node].expect("an output with a register")
                             });
                             Some((out as u8, before))
@@ -417,7 +474,6 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
                 placed,
                 numbers: hot.numbers[b].clone(),
                 firsts: firsts.clone(),
-                continues: (b != 0 && k > 0 && !headers.contains(&b)).then(|| region.blocks[traces[t][k - 1]].id),
             }
         })
         .collect();
@@ -627,15 +683,10 @@ mod tests {
             values.iter().enumerate().all(|(i, value)| !values[..i].contains(value))
         };
         let mut edges = Vec::new();
-        // Each block's code, generated along its trace after the block before it, entered with
-        // the window the first jump into it fixes, as the JIT's is.
-        let mut actions: Vec<Vec<Action>> = (0..plans.len()).map(|_| Vec::new()).collect();
-        let mut windows: Vec<Option<Cache>> = vec![None; plans.len()];
-        for &b in traces.iter().flatten() {
-            let plan = &plans[b];
+        let mut actions: Vec<Vec<Action>> = Vec::new();
+        for (b, plan) in plans.iter().enumerate() {
             assert!(one_each(&plan.entry), "block {b}'s entry window has a value in two registers");
-            let window = windows[b].get_or_insert_with(|| plan.entry_window()).clone();
-            let mut alloc = WindowAlloc::entering(window, &plan.numbers, &plan.firsts);
+            let mut alloc = WindowAlloc::entering(plan.entry_window(), &plan.numbers, &plan.firsts);
             let mut code = Vec::new();
             for (off, res) in blocks[b].iter().enumerate() {
                 alloc.at(off);
@@ -659,11 +710,7 @@ mod tests {
                     (_, Residual::Jump(targets)) => {
                         let mut jumps = Vec::new();
                         for &to in targets {
-                            let target = windows[to].get_or_insert_with(|| match plans[to].continues {
-                                Some(from) if from == b => plans[to].entry_window_from(alloc.cache()),
-                                _ => plans[to].entry_window(),
-                            });
-                            let emits = alloc.cache().transfer(target);
+                            let emits = alloc.cache().transfer(&plans[to].entry_window());
                             if follows(&traces, b, to) {
                                 straight(&alloc, b, to, &emits);
                             }
@@ -675,7 +722,7 @@ mod tests {
                     _ => {}
                 }
             }
-            actions[b] = code;
+            actions.push(code);
         }
         let slots = blocks.iter().flatten().filter_map(|res| match res {
             Residual::Op(w) => Some(w.operands()),
@@ -694,14 +741,14 @@ mod tests {
                 machine.current.insert(slot, value);
             }
             machine.holding(&window);
-            walk(&mut machine, &entered, &actions, &windows, &slots, &mut rng);
+            walk(&mut machine, &entered, &actions, &plans, &slots, &mut rng);
         }
         Moved { edges, entered }
     }
 
     /// Run `actions` from the entry, `entered` moving the window into it, along a random path of up
-    /// to 64 blocks, each entered with its window of `windows`. See `planned`.
-    fn walk(machine: &mut Machine, entered: &[Emit], actions: &[Vec<Action>], windows: &[Option<Cache>], slots: &[usize], rng: &mut Rng) {
+    /// to 64 blocks. See `planned`.
+    fn walk(machine: &mut Machine, entered: &[Emit], actions: &[Vec<Action>], plans: &[BlockPlan], slots: &[usize], rng: &mut Rng) {
         let current = |machine: &Machine, what: &str| {
             for &slot in slots {
                 assert_eq!(Machine::version(&machine.memory, slot), Machine::version(&machine.current, slot), "{what}: slot {slot} on the stack");
@@ -712,7 +759,7 @@ mod tests {
         }
         let mut b = 0;
         for _ in 0..64 {
-            machine.check(windows[b].as_ref().expect("an entered block's window"), &format!("entering block {b}"));
+            machine.check(&plans[b].entry_window(), &format!("entering block {b}"));
             let mut next = None;
             for (off, action) in actions[b].iter().enumerate() {
                 match action {

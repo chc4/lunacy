@@ -256,13 +256,6 @@ impl Cache {
         self.value(slot).map_or(Wanted::Memory(slot), Wanted::Held)
     }
 
-    /// A slot naming the value `reg` holds, if no slot naming it is dirty.
-    pub fn clean_slot(&self, reg: usize) -> Option<usize> {
-        let value = self.regs[reg]?;
-        let slot = self.named(value).next()?;
-        (!self.dirty.iter().any(|&(_, dirty)| dirty == value)).then_some(slot)
-    }
-
     /// For each register, a slot naming the value it holds.
     pub fn regs(&self) -> [Option<usize>; WINDOW] {
         self.regs.map(|value| value.and_then(|value| self.named(value).next()))
