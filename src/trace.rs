@@ -1089,7 +1089,9 @@ impl Region {
             let value = first_of[&value];
             let span = spans.entry((value, line_of(&line))).or_default();
             let held = if firsts[&line] == (k, event) {
-                (k, before(b, event))
+                // A trace's line starts before its first block's first residual, which may have
+                // no events.
+                (k, if matches!(line, Line::Trace(_)) { 0 } else { before(b, event) })
             } else if handed.contains(&(line, slot, (k, event))) {
                 (k + 1, 0)
             } else if self.blocks[b].events[event - 1] == Event::Write(slot) {
