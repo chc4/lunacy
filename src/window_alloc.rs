@@ -685,11 +685,11 @@ impl<'a> Framed<'a> {
 
     /// Its operands' registers at a run of the window at `skip`. See Note [Accumulator].
     pub fn run(&self, skip: usize) -> SmallVec<[usize; WINDOW]> {
-        let accumulated = match self.op {
-            Op::Window(w) => w.accumulated(),
-            Op::Emitted(_) => &[],
+        let pins = match self.op {
+            Op::Window(w) => w.pins(),
+            Op::Emitted(_) => crate::window::Pins::NONE,
         };
-        (0..self.slots.len()).map(|i| crate::window::register(accumulated, skip, i)).collect()
+        (0..self.slots.len()).map(|i| pins.register(skip, i)).collect()
     }
 }
 
