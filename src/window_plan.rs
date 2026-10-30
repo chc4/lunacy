@@ -9,7 +9,7 @@ use smallvec::SmallVec;
 use crate::bitset::BitSet;
 use crate::irc::Graph;
 use crate::trace::{At, HotPath, Number, Range, Region, Slots};
-use crate::window::WINDOW;
+use crate::window::{ACCUMULATOR, WINDOW};
 use crate::window_alloc::{Cache, Framed, Op, Placement, RENAME};
 
 // Note [Window planning]
@@ -37,7 +37,14 @@ use crate::window_alloc::{Cache, Framed, Op, Placement, RENAME};
 // liveness that knows it (Note [Window liveness]). Where an op has it in a register, it is the
 // same value up to the next op reading it along its line, so each stretch between the two is a
 // node of its own, the gap, which saves the load the read would make, and which coalescing joins
-// with the op's registers at either end; a gap the coloring spills too is a load at the read. An emitted op needs its operands in registers, so it has a spilled value
+// with the op's registers at either end; a gap the coloring spills too is a load at the read.
+//
+// A value one op takes in the accumulator (Note [Accumulator]) is a copy there afterwards, until
+// something writes the accumulator, so between two ops taking it there along its line the copy is
+// a node of its own, which only the accumulator can hold, saving the second op's move into it. A
+// value's copy holds the value, so the two don't interfere.
+// Anything writing the accumulator in between interferes with it, and the coloring spills it: the
+// value is then moved in again. An emitted op needs its operands in registers, so it has a spilled value
 // in a register of its own just at the op, a value of its own the coloring is run again with. A
 // `Move` of a spilled value runs as a window op, and of one with a register is a rename.
 //
@@ -97,6 +104,9 @@ enum Node {
     /// A spilled value in a register from the op before that has it in one up to the op that reads
     /// it at a residual: its value, and the reading op's block and residual.
     Gap(u32, usize, usize),
+    /// A value's copy in the accumulator, from an op taking it there to the next along its line
+    /// taking it there too: its value, and the second op's block and residual.
+    Copy(u32, usize, usize),
 }
 
 /// The operand of a window op that is its run alone, if the op does not both read and write it:
@@ -184,6 +194,7 @@ fn runs(region: &Region, traces: &[Vec<usize>], hots: &[usize], hot: &HotPath, s
 pub fn plan(region: &Region, traces: &[Vec<usize>], entering: &Slots, steps: &[Vec<Step>], entered: [Option<usize>; WINDOW]) -> (Vec<BlockPlan>, HotPath) {
     let mut spilled: HashSet<u32, FxBuildHasher> = HashSet::default();
     let mut gaps: HashSet<(u32, usize, usize), FxBuildHasher> = HashSet::default();
+    let mut copies: HashSet<(u32, usize, usize), FxBuildHasher> = HashSet::default();
     let mut numbers = None;
     loop {
         let mut spills: Vec<u32> = spilled.iter().copied().collect();
@@ -191,15 +202,24 @@ pub fn plan(region: &Region, traces: &[Vec<usize>], entering: &Slots, steps: &[V
         let hot = region.hot_path(traces, entering, &spills);
         let numbers = numbers.get_or_insert_with(|| hot.numbers.clone());
         assert_eq!(*numbers, hot.numbers, "spills renumbered the region");
-        if let Some(plans) = color(region, traces, &hot, steps, entered, &mut spilled, &mut gaps) {
+        if let Some(plans) = color(region, traces, &hot, steps, entered, &mut spilled, &mut gaps, &mut copies) {
             return (plans, hot);
         }
     }
 }
 
-/// Color `region`'s values along `hot`, those of `spilled` and the gaps of `gaps` spilled already:
-/// the plans, or none if the coloring spills more, which it adds to them.
-fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Step>], entered: [Option<usize>; WINDOW], spilled: &mut HashSet<u32, FxBuildHasher>, gaps: &mut HashSet<(u32, usize, usize), FxBuildHasher>) -> Option<Vec<BlockPlan>> {
+/// Color `region`'s values along `hot`, those of `spilled`, the gaps of `gaps` and the copies of
+/// `copies` spilled already: the plans, or none if the coloring spills more, which it adds to them.
+fn color(
+    region: &Region,
+    traces: &[Vec<usize>],
+    hot: &HotPath,
+    steps: &[Vec<Step>],
+    entered: [Option<usize>; WINDOW],
+    spilled: &mut HashSet<u32, FxBuildHasher>,
+    gaps: &mut HashSet<(u32, usize, usize), FxBuildHasher>,
+    copies: &mut HashSet<(u32, usize, usize), FxBuildHasher>,
+) -> Option<Vec<BlockPlan>> {
     let n = region.blocks.len();
     // Each block's trace and place in it, and how many of its residuals are on its trace's line,
     // up to its jump into the next block of its trace: the rest are its cold path's.
@@ -291,6 +311,43 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
             }
         }
     }
+    // Each value with a register, at each window op taking it in the accumulator, by line in
+    // order, and the copy from each such op to the next.
+    let mut takes: HashMap<(u32, usize), Vec<((usize, usize), usize, usize)>, FxBuildHasher> = HashMap::default();
+    for b in 0..n {
+        let firsts = &region.blocks[b].firsts;
+        for (off, step) in steps[b].iter().enumerate() {
+            let Step::Window(op, _) = step else { continue };
+            let Op::Window(w) = op.op else { continue };
+            for (i, &slot) in op.slots().iter().enumerate() {
+                if !op.op.accesses()[i].reads() || !w.pins().accumulated.contains(&i) {
+                    continue;
+                }
+                if let Some(value) = at(b, firsts[off]).value(slot).filter(|value| hot.ranges.contains_key(value) && !spilled.contains(value)) {
+                    takes.entry((value, line(b, off))).or_default().push(((places[b].1, 2 * off), b, off));
+                }
+            }
+        }
+    }
+    let mut keys: Vec<(u32, usize)> = takes.keys().copied().collect();
+    keys.sort_unstable();
+    let mut copied: Vec<usize> = Vec::new();
+    for (value, on) in keys {
+        let list = takes.get_mut(&(value, on)).expect("a line's takes");
+        list.sort_unstable();
+        list.dedup();
+        for pair in list.windows(2) {
+            let ((from, _, _), (to, qb, qoff)) = (pair[0], pair[1]);
+            if copies.contains(&(value, qb, qoff)) {
+                continue;
+            }
+            let from = (from.0, from.1 + 1);
+            copied.push(nodes.len());
+            nodes.push(Node::Copy(value, qb, qoff));
+            ranges.push(SmallVec::from_elem(Range { line: on, from, to }, 1));
+            cost.push(Some(region.blocks[qb].weight / 4));
+        }
+    }
     for b in 0..n {
         let firsts = &region.blocks[b].firsts;
         for (off, step) in steps[b].iter().enumerate() {
@@ -311,6 +368,12 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
     }
     let id: HashMap<Node, usize, FxBuildHasher> = nodes.iter().enumerate().map(|(i, &node)| (node, i)).collect();
     let mut graph = Graph::new(WINDOW, cost);
+    // A copy is only of use in the accumulator.
+    for &copy in &copied {
+        for reg in 0..ACCUMULATOR {
+            graph.add_edge(copy, reg);
+        }
+    }
     // Each line's ranges, by node.
     let mut lines: HashMap<usize, Vec<(usize, Range)>, FxBuildHasher> = HashMap::default();
     for (node, of) in ranges.iter().enumerate() {
@@ -318,10 +381,12 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
             lines.entry(range.line).or_default().push((node, range));
         }
     }
+    // A value's copy in the accumulator holds the value, so it doesn't interfere with it.
+    let copy_of = |u: usize, v: usize| matches!((nodes[u], nodes[v]), (Node::Copy(x, ..), Node::Value(y)) | (Node::Value(x), Node::Copy(y, ..)) if x == y);
     for on in lines.values() {
         for (i, &(u, a)) in on.iter().enumerate() {
             for &(v, b) in &on[..i] {
-                if u != v && a.overlaps(b) {
+                if u != v && a.overlaps(b) && !copy_of(u, v) {
                     graph.add_edge(u, v);
                 }
             }
@@ -427,6 +492,10 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
                 gaps.insert((value, b, off));
                 again = true;
             }
+            Node::Copy(value, b, off) => {
+                copies.insert((value, b, off));
+                again = true;
+            }
             node => panic!("{node:?}, at an op, with no register"),
         }
     }
@@ -439,12 +508,12 @@ fn color(region: &Region, traces: &[Vec<usize>], hot: &HotPath, steps: &[Vec<Ste
         let mut placement: Placement = [None; WINDOW];
         for (node, &kind) in nodes.iter().enumerate() {
             let value = match kind {
-                Node::Value(value) | Node::Gap(value, ..) if ranges[node].iter().any(|range| contains(range, line, place)) => value,
+                Node::Value(value) | Node::Gap(value, ..) | Node::Copy(value, ..) if ranges[node].iter().any(|range| contains(range, line, place)) => value,
                 Node::At(b, off, value) if Some((b, off)) == op && ranges[node][0].from == place => value,
                 _ => continue,
             };
             let reg = coloring.colors[node].expect("a value with a register");
-            assert!(placement[reg].is_none(), "two values live at once in register {reg}");
+            assert!(placement[reg].is_none_or(|held| held == value), "two values live at once in register {reg}");
             placement[reg] = Some(value);
         }
         placement
@@ -698,8 +767,9 @@ mod tests {
         let start = At { numbers: &numbers, event: 0 };
         let window = Cache::entry(regs.map(|slot| slot.map(|slot| slot as u32)), &BitSet::default(), &dirty, &Slots::every(), start);
         let entered = window.transfer(&plans[0].entry_window());
+        // One register to a value, but for its copy in the accumulator.
         let one_each = |placement: &Placement| {
-            let values: Vec<u32> = placement.iter().flatten().copied().collect();
+            let values: Vec<u32> = placement[..ACCUMULATOR].iter().flatten().copied().collect();
             values.iter().enumerate().all(|(i, value)| !values[..i].contains(value))
         };
         let mut edges = Vec::new();
