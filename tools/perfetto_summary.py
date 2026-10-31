@@ -52,6 +52,12 @@ def verify_trace(filename):
             for row in qr:
                 print(f"{row.category:<15} | {row.name:<20} | {row.cnt:<10}")
 
+            print("\n--- Time ---")
+            run = next(iter(tp.query("SELECT COALESCE(SUM(dur), 0) AS ns FROM slice WHERE category = 'interpreter' AND name = 'run'"))).ns
+            compile = next(iter(tp.query("SELECT COALESCE(SUM(dur), 0) AS ns, COUNT(*) AS n FROM slice WHERE category = 'jit' AND name = 'compile'")))
+            print(f"run {run / 1e6:.1f} ms, JIT compiling {compile.ns / 1e6:.1f} ms in {compile.n} regions, "
+                  f"run less compiling {(run - compile.ns) / 1e6:.1f} ms")
+
             print("\n--- JIT Bailout Reasons ---")
             qr = tp.query("""
                 SELECT

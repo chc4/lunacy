@@ -124,6 +124,9 @@ impl Pins {
     /// An op whose operands are all its run.
     pub const NONE: Pins = Pins { accumulated: &[], tied: &[] };
 
+    // A stencil maps its operands through these at its `SKIP`, which only folds to constants if
+    // they are inlined into it: called, they make it spill the window around each call.
+    #[inline(always)]
     const fn holds(list: &[usize], i: usize) -> bool {
         let mut j = 0;
         while j < list.len() {
@@ -136,11 +139,13 @@ impl Pins {
     }
 
     /// Whether operand `i` is in the op's run.
+    #[inline(always)]
     pub const fn in_run(self, i: usize) -> bool {
         !Pins::holds(self.accumulated, i) && !Pins::holds(self.tied, i)
     }
 
     /// The window register operand `i` is in at `skip`.
+    #[inline(always)]
     pub const fn register(self, skip: usize, i: usize) -> usize {
         if Pins::holds(self.accumulated, i) {
             return ACCUMULATOR;
@@ -161,6 +166,7 @@ impl Pins {
 
     /// Whether an op with `arity` operands can run at `skip`: its run ends below the accumulator if
     /// it has any operands there, else in the window.
+    #[inline(always)]
     pub const fn fits(self, arity: usize, skip: usize) -> bool {
         skip + arity - self.accumulated.len() - self.tied.len() <= if self.accumulated.is_empty() { WINDOW } else { ACCUMULATOR }
     }
