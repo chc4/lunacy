@@ -395,7 +395,7 @@ pub struct HashKey<'src, 'intern> {
     pub idx: usize,
     pub key: LConstant<'src, 'intern>,
     /// Its field's type: a representation, `Number`, or `Unknown` if it isn't
-    /// stable; `None` if the index is free. A shape or a function's identity
+    /// stable; `None` if the index is free. A witnessed type or a function's identity
     /// describes a register, not a field. See Note [Field types].
     pub known_type: Option<CType>,
     /// The slots access through which is already checked for aliasing, so it needs no epoch
@@ -1481,8 +1481,8 @@ pub enum CallEntry {
 //
 // The callee's hash keys are the caller's (Note [Hash witnesses]): its frame has its
 // caller's witnesses, and its entry context the caller's hash keys at their indexes, an argument's
-// its parameter's, with its shape, and every other's the caller's own, which the callee's code
-// keeps, naming no slot of it (`OUTER`). So the callee's code finds a field of a table it was
+// its parameter's, with its witnessed type, and every other's the caller's own, which the
+// callee's code keeps, naming no slot of it (`OUTER`). So the callee's code finds a field of a table it was
 // passed as its caller's code would, and does to the caller's hash keys what its caller's code
 // would. Each of its returns gives the caller the hash keys it leaves: the caller's own it kept,
 // and the rest free.
@@ -1695,10 +1695,10 @@ impl InlineFrame {
     }
 
     /// The caller's slot holding the table parameter `param` was passed, if it still holds it in
-    /// `ctx`: a write to it forgets the shape it entered with.
+    /// `ctx`: a write to it forgets the witnessed type it entered with.
     fn owner(&self, ctx: &Context, param: usize) -> Option<usize> {
         let (_, owner) = self.passed.iter().find(|&&(p, _)| p as usize == param)?;
-        matches!(ctx.slot(param), CType::Shape(..)).then_some(*owner as usize)
+        matches!(ctx.slot(param), CType::Witnessed(..)).then_some(*owner as usize)
     }
 }
 
@@ -1855,8 +1855,8 @@ fn matched(wanted: &[HashKey<'static, 'static>], known: &[HashKey<'static, 'stat
 
 /// What the code of `ctx`, an inlined call's, knows as its own function's, with `upvalues`
 /// upvalues: of what its own code names, its frame, its upvalues and the globals. Its hash keys
-/// are left to be renumbered, so its shapes still name the inlined code's. See Note [Sealed inlined
-/// calls].
+/// are left to be renumbered, so its witnessed types still name the inlined code's. See Note
+/// [Sealed inlined calls].
 fn standalone(ctx: &Context, upvalues: u8) -> Context {
     let slots = ctx.types.len();
     let mut own = Context::new(slots);
@@ -1872,8 +1872,8 @@ fn standalone(ctx: &Context, upvalues: u8) -> Context {
 }
 
 /// `own` knowing the hash keys `known` as `map` moves them, to `len` indexes: their tables and
-/// chains, and its shapes, renamed to match, and what isn't moved forgotten. See Note [Sealed
-/// inlined calls].
+/// chains, and its witnessed types, renamed to match, and what isn't moved forgotten. See Note
+/// [Sealed inlined calls].
 fn renumbered(own: &Context, known: &[HashKey<'static, 'static>], map: &[(u8, u8)], len: usize) -> Context {
     let to = |href: HashRef| map.iter().find(|&&(from, _)| from == href.0).map(|&(_, to)| HashRef(to));
     let mut mine = own.clone();
@@ -1890,9 +1890,9 @@ fn renumbered(own: &Context, known: &[HashKey<'static, 'static>], map: &[(u8, u8
         Rc::make_mut(&mut mine.hkeys)[at as usize] = hkey;
     }
     for ctype in mine.types.iter_mut() {
-        if let CType::Shape(of, hrefs) = ctype {
+        if let CType::Witnessed(of, hrefs) = ctype {
             let kept: SmallVec<[HashRef; 4]> = hrefs.iter().filter_map(|&href| to(href)).collect();
-            *ctype = if kept.is_empty() { CType::Type(*of) } else { CType::Shape(*of, kept) };
+            *ctype = if kept.is_empty() { CType::Type(*of) } else { CType::Witnessed(*of, kept) };
         }
     }
     mine
@@ -2010,8 +2010,8 @@ fn inline_entry<C>(caller: &Context, proto: &crate::chunk::FunctionBlock<'_, C>,
     let args = a + 1..a + 1 + (proto.param_count as usize).min(entry.types.len());
     let shifted = |slot: usize| args.contains(&slot).then(|| slot - a - 1);
     // The caller's hash keys, at their indexes, in the caller's witnesses: a parameter's are its
-    // argument's, with its shape, and any other's are the caller's own, which no slot of the
-    // callee names. See Note [Inlined calls].
+    // argument's, with its witnessed type, and any other's are the caller's own, which no slot
+    // of the callee names. See Note [Inlined calls].
     let slots = entry.types.len();
     entry.hkeys = caller.hkeys.iter().map(|hkey| {
         let mut hkey = hkey.clone();
@@ -2022,8 +2022,8 @@ fn inline_entry<C>(caller: &Context, proto: &crate::chunk::FunctionBlock<'_, C>,
         hkey
     }).collect::<Vec<_>>().into();
     for slot in args.clone() {
-        if let CType::Shape(of, hrefs) = caller.slot(slot) && entry.types[slot - a - 1] == CType::Type(of) {
-            entry.types[slot - a - 1] = CType::Shape(of, hrefs);
+        if let CType::Witnessed(of, hrefs) = caller.slot(slot) && entry.types[slot - a - 1] == CType::Type(of) {
+            entry.types[slot - a - 1] = CType::Witnessed(of, hrefs);
         }
     }
     let params = 0..(proto.param_count as usize).min(entry.types.len());
@@ -2080,7 +2080,7 @@ fn entry_context<C>(caller: &Context, proto: &crate::chunk::FunctionBlock<'_, C>
             CType::Type(LType::Nil)
         } else {
             match caller.slot(a + 1 + param) {
-                CType::Shape(of, _) => CType::Type(of),
+                CType::Witnessed(of, _) => CType::Type(of),
                 ctype => ctype,
             }
         };
@@ -2090,13 +2090,13 @@ fn entry_context<C>(caller: &Context, proto: &crate::chunk::FunctionBlock<'_, C>
 }
 
 /// The type of the only result a call in `ctx` of native `nf` in R(A) with operand B gives, if the
-/// native declares it one of its arguments and the call passes that one. A shape is widened, as a
-/// return's is. See Note [Library natives].
+/// native declares it one of its arguments and the call passes that one. A witnessed type is
+/// widened, as a return's is. See Note [Library natives].
 fn declared_result(nf: &crate::vm::NClosure, ctx: &Context, a: usize, b: usize) -> Option<CType> {
     let arg = nf.returns()?;
     let passed = if b != 0 { Some(b - 1) } else { ctx.top.map(|top| top.saturating_sub(a + 1)) };
     passed.filter(|&passed| arg < passed).map(|_| match ctx.slot(a + 1 + arg) {
-        CType::Shape(of, _) => CType::Type(of),
+        CType::Witnessed(of, _) => CType::Type(of),
         ctype => ctype,
     })
 }
@@ -2109,7 +2109,7 @@ pub enum CType {
     /// A number in either encoding, `Integer` or `Double`.
     Number,
     /// A table, or a userdata (Note [Userdata fields]), with these hash keys.
-    Shape(LType, SmallVec<[HashRef; 4]>),
+    Witnessed(LType, SmallVec<[HashRef; 4]>),
     NativeFunction(NClosure),
     /// A Lua function of this prototype: what its guards test, so not a GC reference.
     LuaFunction(LProto<'static, 'static>),
@@ -2124,10 +2124,11 @@ impl CType {
             (a, b) if a == b => true,
             (CType::Unknown, _) => true,
             (CType::Number, CType::Type(LType::Integer | LType::Double)) => true,
-            // A shape is above one with more hash keys: code knowing fewer of a table's keys is
-            // correct where more are known, the context's hash keys accepting index by index.
-            (CType::Shape(a, mine), CType::Shape(b, theirs)) => a == b && mine.iter().all(|href| theirs.contains(href)),
-            // A shape or a function's identity is below its table or closure.
+            // A witnessed type is above one with more hash keys: code knowing fewer of a table's
+            // keys is correct where more are known, the context's hash keys accepting index by
+            // index.
+            (CType::Witnessed(a, mine), CType::Witnessed(b, theirs)) => a == b && mine.iter().all(|href| theirs.contains(href)),
+            // A witnessed type or a function's identity is below its table or closure.
             (CType::Type(a), b) => b.as_ltype() == Some(*a),
             _ => false,
         }
@@ -2161,12 +2162,12 @@ impl CType {
     }
 
     /// The representation every value of this type has, if one does: what a
-    /// shape or a function's identity is of, losing it.
+    /// witnessed type or a function's identity is of, losing it.
     pub(crate) fn as_ltype(&self) -> Option<LType> {
         match self {
             CType::Unknown | CType::Number => None,
             CType::Type(ty) => Some(*ty),
-            CType::Shape(of, _) => Some(*of),
+            CType::Witnessed(of, _) => Some(*of),
             CType::NativeFunction(_) | CType::LuaFunction(_) => Some(LType::Closure),
         }
     }
@@ -2178,7 +2179,7 @@ impl std::fmt::Display for CType {
             CType::Unknown => write!(f, "?"),
             CType::Type(ltype) => ltype.fmt(f),
             CType::Number => write!(f, "number"),
-            CType::Shape(of, shape) => write!(f, "{}shape({})", if *of == LType::Table { "" } else { "userdata " }, shape.iter().map(|hr| hr.0.to_string()).intersperse(",".to_string()).collect::<String>()),
+            CType::Witnessed(of, hrefs) => write!(f, "{}witnessed({})", if *of == LType::Table { "" } else { "userdata " }, hrefs.iter().map(|hr| hr.0.to_string()).intersperse(",".to_string()).collect::<String>()),
             CType::NativeFunction(func) => write!(f, "native_fn({:?})", func),
             CType::LuaFunction(proto) => write!(f, "fn({:?})", proto),
         }
@@ -2270,7 +2271,7 @@ pub(crate) fn navigate(pc: SubPc, expected: &CType, found: &CType) -> (SubPc, Re
 // ~~~~~~~~~~~~~~~~~~
 // A hash key's `known_type` is the type of its field's value, including a
 // number's encoding. It has to be checked per table: `href_init` finds the key in
-// whatever table reaches the code, and tables of the same shape can hold
+// whatever table reaches the code, and tables with the same keys can hold
 // different types there (one table's field an integer, another's a double).
 //
 // So `href_init` is followed by a guard of the field's type, read through its
@@ -2296,8 +2297,8 @@ pub(crate) fn navigate(pc: SubPc, expected: &CType, found: &CType) -> (SubPc, Re
 // becoming the hash key's again. A hash key's type is `None` only while its
 // index is free.
 //
-// A field's type is a representation, `Number` or `Unknown`, never a shape or a
-// function's identity: those describe a register, not a field.
+// A field's type is a representation, `Number` or `Unknown`, never a witnessed type
+// or a function's identity: those describe a register, not a field.
 //
 // A guard finding a field an integer is an origin of the integer type (Note
 // [Contraction]), which the hash key carries, through joins of contexts agreeing on
@@ -2373,8 +2374,8 @@ pub(crate) fn navigate(pc: SubPc, expected: &CType, found: &CType) -> (SubPc, Re
 // A userdata's hash keys are into its `__index` table (Note [Userdata fields]), whose metatable
 // isn't the userdata's. Its handler's hash key is at the userdata's metatable instead, found from
 // its register: the metatable is fixed when the userdata is made, so nothing else needs to find
-// it. That hash key lives with the register, in its shape beside its fields, which a field's
-// lookup tells apart by place.
+// it. That hash key lives with the register, in its witnessed type beside its fields, which a
+// field's lookup tells apart by place.
 //
 // The call needs the handler and its operands in consecutive slots, which no instruction reserves.
 // They go past the running function's registers, as Lua's own stack top is past its frame. The
@@ -2400,8 +2401,8 @@ pub(crate) fn navigate(pc: SubPc, expected: &CType, found: &CType) -> (SubPc, Re
 // ~~~~~~~~~~~~~~~~~~~~~~
 // A userdata has no fields of its own: a field read from one is its metatable's `__index`
 // table's, read raw, with no chain past it. So a register holding a userdata has hash keys as a
-// table's register does, in that table's hash part, and a shape of its own representation
-// (`CType::Shape`), which no table guard accepts. A userdata's metatable is fixed when it's
+// table's register does, in that table's hash part, and a witnessed type of its own representation
+// (`CType::Witnessed`), which no table guard accepts. A userdata's metatable is fixed when it's
 // made, but its metatable's `__index` is an ordinary field: what reaches the table, from
 // `href_init` and from every epoch check, reads it again, and a userdata without an `__index`
 // table has no hash keys, as a table without the key.
@@ -2663,14 +2664,15 @@ fn constant_ctype_for<S: PartialEq + Eq>(k: &crate::chunk::Constant<S>, expected
 // slot by slot the same type or one above it in the lattice
 //
 //   Unknown  >  Number  >  Integer or Double
-//   Unknown  >  each other LType,  Table > a shape,  Closure > a known function
+//   Unknown  >  each other LType,  Table > a witnessed type,  Closure > a known function
 //
-// (and a shape is above one with more hash keys). A version for a table in a slot
-// is correct for a shape there, and one for a shape for a shape with more hash
-// keys: the jump's hash keys on it past the version's are extra keys the version
-// doesn't know, as below. The join relies on this, widening shapes to tables. So
-// a caller learning a new field of a table, as an inlined callee's hash keys come
-// back to it, reaches the versions compiled knowing fewer of its fields.
+// (and a witnessed type is above one with more hash keys). A version for a table in
+// a slot is correct for a witnessed type there, and one for a witnessed type for one
+// with more hash keys: the jump's hash keys on it past the version's are extra keys
+// the version doesn't know, as below. The join relies on this, widening witnessed
+// types to tables. So a caller learning a new field of a table, as an inlined
+// callee's hash keys come back to it, reaches the versions compiled knowing fewer of
+// its fields.
 //
 // Hash keys are compared index by index, since the version's blocks read
 // witnesses at those indexes. At each index the version's hash key must be the
@@ -2682,8 +2684,8 @@ fn constant_ctype_for<S: PartialEq + Eq>(k: &crate::chunk::Constant<S>, expected
 // A bytecode pc's first `MAX_VERSIONS` contexts each get a version. A jump past
 // that enters the accepting version that loses the least lattice height; if none
 // accepts, it gets a version for the join of its context and every existing
-// one's. Where their hash keys differ, the join forgets all shapes and hash
-// keys.
+// one's. Where their hash keys differ, the join forgets all witnessed types and
+// hash keys.
 //
 // Only jumps to a pc go through this. A block continuing a generator inside an
 // instruction (a subblock) depends on that generator's own state as well as on
@@ -3054,7 +3056,7 @@ pub struct OriginState {
 //
 // So a hash key that a load makes has an origin, from which the load can be rebuilt without it
 // (Note [Contraction]). Each later access through the hash key marks the origin used. When a
-// context forgets the hash key with its slot's shape, or the hash key's frame ends, and no
+// context forgets the hash key with its slot's witnessed type, or the hash key's frame ends, and no
 // access but the load used it, the load is contracted. A hash key that an inlined callee's return
 // hands to its caller lives on in the caller's code, and isn't forgotten. Rebuilt, the load
 // makes no hash key. It reads the table's own field from the pair it last found the field in, and
@@ -3509,14 +3511,14 @@ impl Context {
 
     /// The slot of the table, and the name, of the field hash key `href` names: a string key of a
     /// table's own hash part. In an inlined callee, a caller's table is the parameter it was passed
-    /// as, whose shape has its keys. See Note [Field facts].
+    /// as, whose witnessed type has its keys. See Note [Field facts].
     fn field_of(&self, href: HashRef) -> Option<(u16, u64)> {
         let hkey = self.hkeys.get(href.0 as usize).filter(|hkey| !hkey.orphan() && hkey.place == Place::Register)?;
         let crate::chunk::Constant::String(name) = &hkey.key else { return None };
         let table = if hkey.idx != OUTER {
             hkey.idx
         } else {
-            (0..self.types.len()).find(|&slot| matches!(&self.types[slot], CType::Shape(_, hrefs) if hrefs.contains(&href)))?
+            (0..self.types.len()).find(|&slot| matches!(&self.types[slot], CType::Witnessed(_, hrefs) if hrefs.contains(&href)))?
         };
         Some((table as u16, name_hash(name.as_bytes())))
     }
@@ -3555,7 +3557,7 @@ impl Context {
         if !held {
             return;
         }
-        if !matches!(ctype, CType::Type(LType::Table | LType::Userdata) | CType::LuaFunction(_) | CType::NativeFunction(_) | CType::Shape(..)) {
+        if !matches!(ctype, CType::Type(LType::Table | LType::Userdata) | CType::LuaFunction(_) | CType::NativeFunction(_) | CType::Witnessed(..)) {
             self.values.write(Root::Slot(slot as u16));
             return;
         }
@@ -3746,12 +3748,12 @@ impl Context {
         values
     }
 
-    /// What slot `slot`'s type says of its value wherever else it is, if anything: a shape's hash
-    /// keys are the frame's, so a table's is only that it is one.
+    /// What slot `slot`'s type says of its value wherever else it is, if anything: a witnessed
+    /// type's hash keys are the frame's, so a table's is only that it is one.
     fn value_type(&self, slot: usize) -> Option<CType> {
         match self.slot(slot) {
             CType::Unknown => None,
-            CType::Shape(of, _) => Some(CType::Type(of)),
+            CType::Witnessed(of, _) => Some(CType::Type(of)),
             ctype => Some(ctype),
         }
     }
@@ -3823,7 +3825,7 @@ impl Context {
     /// key both have at the same `HashRef`, of the same slot, stays, its field's
     /// type widened to both and checked only for the slots both check (a hazard
     /// either has, the join has). Any other is dropped: left an orphan, which
-    /// `accepts` ignores, and forgotten by every shape listing it.
+    /// `accepts` ignores, and forgotten by every witnessed type listing it.
     fn join(&mut self, owner: &mut Owner, other: &Context, contract: &Contract) {
         let mut dropped: SmallVec<[HashRef; 8]> = SmallVec::new();
         let mut widened: Vec<(usize, CType)> = Vec::new();
@@ -3831,9 +3833,9 @@ impl Context {
             let joined = self.types[idx].join(&other.slot(idx));
             match (&self.types[idx], &joined) {
                 (a, b) if a == b => {},
-                // The same table, of which less is known: its hash keys the join's shape lacks go,
-                // and the rest stay its own. See Note [Version compatibility].
-                (CType::Shape(_, mine), CType::Shape(_, kept)) => {
+                // The same table, of which less is known: its hash keys the join's witnessed type
+                // lacks go, and the rest stay its own. See Note [Version compatibility].
+                (CType::Witnessed(_, mine), CType::Witnessed(_, kept)) => {
                     dropped.extend(mine.iter().filter(|href| !kept.contains(href)).cloned());
                     self.types[idx] = joined;
                 },
@@ -3884,45 +3886,45 @@ impl Context {
             }
         }
         dropped.extend(self.fix_chains());
-        let shapes: Vec<(usize, CType)> = (0..self.types.len())
+        let witnessed: Vec<(usize, CType)> = (0..self.types.len())
             .filter_map(|idx| match &self.types[idx] {
-                CType::Shape(of, hrefs) if hrefs.iter().any(|href| dropped.contains(href)) => {
+                CType::Witnessed(of, hrefs) if hrefs.iter().any(|href| dropped.contains(href)) => {
                     let kept: SmallVec<[HashRef; 4]> = hrefs.iter().filter(|href| !dropped.contains(href)).cloned().collect();
-                    Some((idx, if kept.is_empty() { CType::Type(*of) } else { CType::Shape(*of, kept) }))
+                    Some((idx, if kept.is_empty() { CType::Type(*of) } else { CType::Witnessed(*of, kept) }))
                 },
                 _ => None,
             })
             .collect();
-        self.set_types(owner, shapes, contract);
+        self.set_types(owner, witnessed, contract);
     }
 
-    /// Set the types of slots. A hash key forgotten with its slot's shape that no access but the one
-    /// making it used is reported to `contract`. See Note [Single-use hash keys].
+    /// Set the types of slots. A hash key forgotten with its slot's witnessed type that no access
+    /// but the one making it used is reported to `contract`. See Note [Single-use hash keys].
     fn set_types(&mut self, owner: &mut Owner, ty_effects: Vec<(usize, CType)>, contract: &Contract) {
         for (idx, ty) in ty_effects {
             if idx > self.types.len() {
                 self.types.resize(idx + 1, CType::Unknown);
             }
-            // We may have shape(1) [hkey(1)], and then transiton a type back to an
-            // ltable. Discovering the type again would transition to shape(2)
+            // We may have witnessed(1) [hkey(1)], and then transition a type back to an
+            // ltable. Discovering the type again would transition to witnessed(2)
             // [hkey(1), hkey(2)] for no reason. We make sure to also forget about any
             // hkeys that are from the index we're forgetting about, first trying to
-            // transition them to be owned by another shape that may be using the same
+            // transition them to be owned by another witnessed type that may be using the same
             // hkey instead (consider `local x = t; use(x.a); local y = x; x = nil;`,
             // where our move operator maintains types).
             // This does give us some slight block proliferation, since hkeys are still
             // path-dependent and you could end up with different indexes for hkeys,
-            // and thus shape hrefs, depending on what other local variables you have
+            // and thus witnessed hrefs, depending on what other local variables you have
             // gotten rid of in your stack. It's probably possible to instead
             // de-duplicate structurally equivalent types in Specializer::find, however
             // that has the issue of runtime hash_witness entries referring to the same
             // path-dependent index and having to emit shuffles if you take a
             // de-duplicated branch but with different indexes.
             let mut dropped = SmallVec::new();
-            if let CType::Shape(_, shape) = &self.types[idx] {
-                // A shape it still has keeps its hash keys.
+            if let CType::Witnessed(..) = &self.types[idx] {
+                // A witnessed type it still has keeps its hash keys.
                 let kept: SmallVec<[HashRef; 4]> = match &ty {
-                    CType::Shape(_, kept) => kept.clone(),
+                    CType::Witnessed(_, kept) => kept.clone(),
                     _ => SmallVec::new(),
                 };
                 for (kidx, key) in Rc::make_mut(&mut self.hkeys).iter_mut().enumerate() {
@@ -3931,9 +3933,9 @@ impl Context {
                     let mut migrated = false;
                     for (new_idx, other_type) in self.types.iter().enumerate() {
                         if new_idx == idx { continue; }
-                        let CType::Shape(_, other_shape) = other_type else { continue };
+                        let CType::Witnessed(_, other_hrefs) = other_type else { continue };
                         let hr: u8 = kidx.try_into().expect("too many hkeys");
-                        if other_shape.contains(&HashRef(hr)) {
+                        if other_hrefs.contains(&HashRef(hr)) {
                             warn!("migrating {} to stack slot {}", kidx, new_idx);
                             key.idx = new_idx;
                             migrated = true;
@@ -3942,7 +3944,7 @@ impl Context {
                     }
                     if !migrated {
                         key.known_type = None;
-                        contract.forgotten(owner, key, "shape");
+                        contract.forgotten(owner, key, "witnessed");
                     }
                 }
                 // We can only remove hkeys at the end of the array for the same
@@ -3957,24 +3959,24 @@ impl Context {
                 }
             }
             self.types[idx] = ty;
-            self.strip_shapes(&dropped);
+            self.strip_witnessed(&dropped);
             warn!("set types to {:?}", &self.types);
         }
     }
 
-    /// `fix_chains`, and the heads that go out of every shape holding them.
-    fn fix_shaped_chains(&mut self) {
+    /// `fix_chains`, and the heads that go out of every witnessed type holding them.
+    fn fix_witnessed_chains(&mut self) {
         let dropped = self.fix_chains();
-        self.strip_shapes(&dropped);
+        self.strip_witnessed(&dropped);
     }
 
-    /// Hash keys `dropped` out of every shape holding them.
-    fn strip_shapes(&mut self, dropped: &[HashRef]) {
+    /// Hash keys `dropped` out of every witnessed type holding them.
+    fn strip_witnessed(&mut self, dropped: &[HashRef]) {
         if dropped.is_empty() {
             return;
         }
         for ty in &mut self.types {
-            if let CType::Shape(of, hrefs) = ty && hrefs.iter().any(|href| dropped.contains(href)) {
+            if let CType::Witnessed(of, hrefs) = ty && hrefs.iter().any(|href| dropped.contains(href)) {
                 hrefs.retain(|href| !dropped.contains(href));
                 if hrefs.is_empty() {
                     *ty = CType::Type(*of);
@@ -3985,7 +3987,7 @@ impl Context {
 
     /// Keep the hash keys of `__index` chains whole: a chain's hash keys share
     /// its head's register, and go when any of them does. The heads that go,
-    /// which shapes may hold. See Note [Table metatables].
+    /// which witnessed types may hold. See Note [Table metatables].
     fn fix_chains(&mut self) -> SmallVec<[HashRef; 4]> {
         let mut dropped = SmallVec::new();
         loop {
@@ -4158,7 +4160,7 @@ impl Context {
 
         let hkey = &self.hkeys[href.0 as usize];
         let (key, hash) = key_hash(&hkey.key);
-        let userdata = matches!(self.types[tab], CType::Type(LType::Userdata) | CType::Shape(LType::Userdata, _));
+        let userdata = matches!(self.types[tab], CType::Type(LType::Userdata) | CType::Witnessed(LType::Userdata, _));
         let (at, link) = self.table_at(hkey.place, userdata);
         Residual::GuardDynamic(with_at!(at, check(hkey.missing, href, key, hash, tab, link)))
     }
@@ -4190,7 +4192,7 @@ impl Context {
             let index = matches!(hkey, crate::chunk::Constant::String(s) if s.as_bytes() == b"__index");
             let types = &self.types;
             invalidate = self.hkeys.iter().enumerate()
-                .filter(|(i, hk)| hk.key == *hkey || (index && matches!(types.get(hk.idx), Some(CType::Shape(LType::Userdata, _)))))
+                .filter(|(i, hk)| hk.key == *hkey || (index && matches!(types.get(hk.idx), Some(CType::Witnessed(LType::Userdata, _)))))
                 .map(|(i, _)| i).collect();
         }
         if let Some(keep) = keep {
@@ -5107,14 +5109,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
 
     /// `version`'s choice, for the trace (`spec`/`version`, see
     /// `tools/trace_sql.py`): with how many versions `pc` has after it, and
-    /// how many of the requested context's shapes the join lost.
+    /// how many of the requested context's witnessed types the join lost.
     #[cfg(feature = "tracing")]
     fn trace_version(&self, owner: &Owner, pc: Pc, requested: &Context, block: BlockId, outcome: &str, joined: Option<&Context>) {
         let versions = self.versions_at(owner, SubPc::new(pc), requested);
         let context = requested.tostring(owner);
         let joined_context = joined.map(|j| j.tostring(owner)).unwrap_or_default();
-        let shapes_dropped = joined.map_or(0, |j| {
-            (0..requested.types.len()).filter(|&i| matches!(requested.types[i], CType::Shape(..)) && !matches!(j.slot(i), CType::Shape(..))).count()
+        let witnessed_dropped = joined.map_or(0, |j| {
+            (0..requested.types.len()).filter(|&i| matches!(requested.types[i], CType::Witnessed(..)) && !matches!(j.slot(i), CType::Witnessed(..))).count()
         });
         let origins = requested.values.rooted().map(|(root, fact)| {
             let from = fact.origins().map(|set| owner.ro(set).iter().map(|origin| format!("{}@{}", owner.ro(origin).block.0, owner.ro(origin).offset)).collect::<Vec<_>>().join(","));
@@ -5128,7 +5130,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             ("versions", versions.into()),
             ("context", context.as_str().into()),
             ("joined", joined_context.as_str().into()),
-            ("shapes_dropped", shapes_dropped.into()),
+            ("witnessed_dropped", witnessed_dropped.into()),
             ("origins", origins.as_str().into()),
         ]);
     }
@@ -5319,13 +5321,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     let proto = unsafe { &*self.proto };
                     let closes = !captured_slots(proto).is_empty();
                     // What it returns, for the continuations of the calls it returns to. Of the
-                    // callee's frame, a table's shape means nothing to them. See Note [Call
-                    // continuations].
+                    // callee's frame, a table's witnessed type means nothing to them. See Note
+                    // [Call continuations].
                     let returns = match b {
                         0 => UNKNOWN_RETURN,
                         b => {
                             let results = (a as usize..a as usize + b as usize - 1).map(|slot| match ctx.slot(slot) {
-                                CType::Shape(of, _) => CType::Type(of),
+                                CType::Witnessed(of, _) => CType::Type(of),
                                 ctype => ctype,
                             });
                             self.return_id(results.collect())
@@ -6350,23 +6352,24 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             free.clear_checks();
             Rc::make_mut(&mut known.hkeys).push(free);
         }
-        // A shape keeps the caller's hash keys that came back as they were, and gains its slot's.
+        // A witnessed type keeps the caller's hash keys that came back as they were, and gains its
+        // slot's.
         let unchanged = |href: &HashRef| {
             let (mine, back) = (caller.hkeys.get(href.0 as usize), known.hkeys.get(href.0 as usize));
             mine.zip(back).is_some_and(|(mine, back)| !back.orphan() && mine.idx == back.idx && mine.key == back.key && mine.place == back.place && mine.chain == back.chain)
         };
         for slot in 0..known.types.len() {
-            let CType::Shape(of, hrefs) = &known.types[slot] else { continue };
+            let CType::Witnessed(of, hrefs) = &known.types[slot] else { continue };
             let mut kept: SmallVec<[HashRef; 4]> = hrefs.iter().filter(|href| unchanged(href)).cloned().collect();
             for &(owner, href) in &gained {
                 if owner == slot && !kept.contains(&href) {
                     kept.push(href);
                 }
             }
-            known.types[slot] = if kept.is_empty() { CType::Type(*of) } else { CType::Shape(*of, kept) };
+            known.types[slot] = if kept.is_empty() { CType::Type(*of) } else { CType::Witnessed(*of, kept) };
         }
         // A chain of the caller's whose hash keys didn't all come back goes.
-        known.fix_shaped_chains();
+        known.fix_witnessed_chains();
         // The fields of the closure called that are sealed cells stay so. See Note [Upvalue paths].
         let fields: Vec<[Label; 1]> = (0..unsafe { (*self.proto).upval_count }).map(|n| [Label::Upvalue(n)]).collect();
         let values = &known.values;
@@ -6414,7 +6417,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         for i in (0..count).filter(|i| call + i < slots) {
             known.types[call + i] = match returned {
                 Some(returned) if i < returned => match ctx.slot(a + i) {
-                    CType::Shape(of, _) => CType::Type(of),
+                    CType::Witnessed(of, _) => CType::Type(of),
                     ctype => ctype,
                 },
                 Some(_) => CType::Type(LType::Nil),
@@ -6429,7 +6432,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             if slot >= call + count && slot < slots && ctx.values.members(Loc::root(Root::Arg(n))).contains(&Root::Slot(n as u16)) {
                 known.values.assign(Root::Slot(slot as u16), Loc::root(root));
                 known.types[slot] = match ctx.slot(n as usize) {
-                    CType::Shape(of, _) => CType::Type(of),
+                    CType::Witnessed(of, _) => CType::Type(of),
                     ctype => ctype,
                 };
             }
@@ -6809,7 +6812,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // A table parameter's hash keys are its caller's slot's. See Note [Inlined calls].
         let params = unsafe { (*callee).param_count } as usize;
         let passed = (0..params).filter_map(|param| match calling.slot(a + 1 + param) {
-            CType::Shape(_, hrefs) => hrefs.first().map(|href| calling.hkeys[href.0 as usize].idx).filter(|&owner| owner < a)
+            CType::Witnessed(_, hrefs) => hrefs.first().map(|href| calling.hkeys[href.0 as usize].idx).filter(|&owner| owner < a)
                 .map(|owner| (param as u16, owner as u16)),
             _ => None,
         }).collect();
@@ -7310,16 +7313,16 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 hkey.check(idx);
             }
             // A chain it had before goes.
-            ctx_mut.fix_shaped_chains();
+            ctx_mut.fix_witnessed_chains();
             let kbits = LCanon::constant(&ctx_mut.hkeys[href.0 as usize].key).boxed().bits();
-            // The receiver's shape now has this hash key.
+            // The receiver's witnessed type now has this hash key.
             if place.own_register() {
-                if let CType::Shape(_, existing) = &mut ctx_mut.types[idx] {
+                if let CType::Witnessed(_, existing) = &mut ctx_mut.types[idx] {
                     if !existing.contains(&href) {
                         existing.push(href)
                     }
                 } else {
-                    ctx_mut.types[idx] = CType::Shape(receiver, vec![href].into());
+                    ctx_mut.types[idx] = CType::Witnessed(receiver, vec![href].into());
                 }
             }
             let at = PackedHref::pack(href, index);
@@ -7566,15 +7569,15 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // As the generator's constants, the intern arena outlives the code.
             let name: LConstant<'static, 'static> = unsafe { core::mem::transmute(name) };
             let mut ctx = thunk_ctx.clone();
-            let shape: SmallVec<[HashRef; 4]> = match &ctx.types[slot] {
-                CType::Shape(_, hrefs) => hrefs.clone(),
+            let witnessed: SmallVec<[HashRef; 4]> = match &ctx.types[slot] {
+                CType::Witnessed(_, hrefs) => hrefs.clone(),
                 _ => SmallVec::new(),
             };
             let live = |ctx: &Context, h: HashRef| !ctx.hkeys[h.0 as usize].orphan();
             // A userdata's: at its metatable, found from the register. Found before, it is checked.
-            if matches!(ctx.types[slot], CType::Type(LType::Userdata) | CType::Shape(LType::Userdata, _)) {
+            if matches!(ctx.types[slot], CType::Type(LType::Userdata) | CType::Witnessed(LType::Userdata, _)) {
                 let at = |h: &&HashRef| ctx.hkeys[h.0 as usize].place == Place::UserdataMetatable && ctx.hkeys[h.0 as usize].key == name;
-                if let Some(&handler) = shape.iter().find(at).filter(|_| !fresh) {
+                if let Some(&handler) = witnessed.iter().find(at).filter(|_| !fresh) {
                     let known = ctx.hkeys[handler.0 as usize].known_type.clone().expect("a live hash key");
                     let mut holds = ctx.clone();
                     Rc::make_mut(&mut Rc::make_mut(&mut holds).hkeys)[handler.0 as usize].check(slot);
@@ -7588,7 +7591,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     return;
                 }
                 // Reserved until its thunk finds it, as any hash key: a miss leaves the index free.
-                let handler = match shape.iter().find(at) {
+                let handler = match witnessed.iter().find(at) {
                     Some(&handler) => handler,
                     None => Rc::make_mut(&mut ctx).alloc_hkey(HashKey { place: Place::UserdataMetatable, ..HashKey::new(slot, name) }),
                 };
@@ -7600,7 +7603,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 .find(|&h| live(ctx, h) && ctx.hkeys[h.0 as usize].place == Place::Metatable(base) && key.is_none_or(|key| &ctx.hkeys[h.0 as usize].key == key));
             let refind = |vm: &Specializer, ctx: &Rc<Context>| Residual::Thunk(vm.make_metamethod_thunk(block, thunk_coro.clone(), slot, event, pc, ctx.clone(), false, true));
             // Found before: its hash keys checked, each one's table found through the one before.
-            let cached = (!fresh).then(|| shape.iter().find_map(|&base| in_metatable(&ctx, base, Some(&name)).map(|h| (base, h)))).flatten();
+            let cached = (!fresh).then(|| witnessed.iter().find_map(|&base| in_metatable(&ctx, base, Some(&name)).map(|h| (base, h)))).flatten();
             if let Some((base, handler)) = cached {
                 let known = ctx.hkeys[handler.0 as usize].known_type.clone().expect("a live hash key");
                 let mut holds = ctx.clone();
@@ -7618,7 +7621,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             }
             // Through a hash key already reaching the metatable, the place its other hash keys
             // are at, checked; else through the table's keyless hash key, its witness made here.
-            let reaching = (!fresh).then(|| shape.iter().copied().find(|&base| in_metatable(&ctx, base, None).is_some())).flatten();
+            let reaching = (!fresh).then(|| witnessed.iter().copied().find(|&base| in_metatable(&ctx, base, None).is_some())).flatten();
             let base = match reaching {
                 Some(base) => {
                     if !ctx.hkeys[base.0 as usize].checked(slot) {
@@ -7629,13 +7632,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     base
                 },
                 None => {
-                    let keyless = shape.iter().copied().find(|&h| ctx.hkeys[h.0 as usize].key == crate::chunk::Constant::Nil);
+                    let keyless = witnessed.iter().copied().find(|&h| ctx.hkeys[h.0 as usize].key == crate::chunk::Constant::Nil);
                     let ctx = Rc::make_mut(&mut ctx);
                     let base = keyless.unwrap_or_else(|| {
                         let base = ctx.alloc_hkey(HashKey { known_type: Some(CType::Unknown), ..HashKey::new(slot, crate::chunk::Constant::Nil) });
                         match &mut ctx.types[slot] {
-                            CType::Shape(_, hrefs) => hrefs.push(base),
-                            ty => *ty = CType::Shape(LType::Table, vec![base].into()),
+                            CType::Witnessed(_, hrefs) => hrefs.push(base),
+                            ty => *ty = CType::Witnessed(LType::Table, vec![base].into()),
                         }
                         base
                     });
@@ -7768,14 +7771,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         arg = ResumeArg::Failed;
                         break 'machine;
                     };
-                    // The table's existing hash keys: its shape's.
+                    // The table's existing hash keys: its witnessed type's.
                     let existing: SmallVec<[HashRef; 4]> = match &ctx.types[place] {
                         CType::Type(LType::Table | LType::Userdata) => SmallVec::new(),
-                        CType::Shape(_, existing) => existing.clone(),
+                        CType::Witnessed(_, existing) => existing.clone(),
                         _ => panic!("HashKey should only be used on a table or a userdata"),
                     };
                     debug!("hashkey on existing {existing:?}");
-                    // A field's: a shape also holds the hash keys of its userdata's metatable.
+                    // A field's: a witnessed type also holds the hash keys of its userdata's metatable.
                     if let Some(cached) = existing.into_iter().find(|cached| ctx.hkeys[cached.0 as usize].place == Place::Register && &ctx.hkeys[cached.0 as usize].key == k_val) {
                         debug!("using cached href {:?}", cached);
                         // See Note [Single-use hash keys].
@@ -7845,7 +7848,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     }
                     // A load of a table's field makes a hash key unless a contraction found it
                     // unprofitable here. See Note [Single-use hash keys].
-                    let field = chains && matches!(ctx.types[place], CType::Type(LType::Table) | CType::Shape(LType::Table, _));
+                    let field = chains && matches!(ctx.types[place], CType::Type(LType::Table) | CType::Witnessed(LType::Table, _));
                     if field && self.decision(owner, pc) == Some(ResumeArg::FieldLoad) {
                         arg = ResumeArg::FieldLoad;
                         break 'machine;
@@ -8377,7 +8380,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     } else {
                         // Record the type on the hash key too, unless the load overwrote
                         // the table's register and dropped its hash keys.
-                        let live = ctx.types.iter().any(|ctype| matches!(ctype, CType::Shape(_, hrefs) if hrefs.contains(&href)));
+                        let live = ctx.types.iter().any(|ctype| matches!(ctype, CType::Witnessed(_, hrefs) if hrefs.contains(&href)));
                         let thunk = Residual::Thunk(self.make_discovery_thunk(block_id, coro.clone(), slot, CType::Unknown, live.then_some(href), pc, ctx.clone(), true, 0));
                         self.end_block(block_id);
                         self.blocks[block_id.0].instructions.push(thunk);
@@ -9495,14 +9498,14 @@ mod sealed_tests {
     }
 
     #[test]
-    fn the_callees_own_context_keeps_its_eclasses_and_moves_its_shapes() {
-        // An inlined callee's code: two tables with shapes over its keys, an integer slot equal to
+    fn the_callees_own_context_keeps_its_eclasses_and_moves_its_witnessed_types() {
+        // An inlined callee's code: two tables with witnessed types over its keys, an integer slot equal to
         // another and to its upvalue, an argument, its closure below its frame, and a global.
         let mut ctx = Context::new(4);
         ctx.hkeys = Rc::new(vec![hkey(0, 1.0), hkey(2, 2.0), hkey(0, 3.0), HashKey { idx: OUTER, ..hkey(0, 4.0) }]);
-        ctx.types[0] = CType::Shape(LType::Table, smallvec::smallvec![HashRef(0), HashRef(2)]);
+        ctx.types[0] = CType::Witnessed(LType::Table, smallvec::smallvec![HashRef(0), HashRef(2)]);
         ctx.types[1] = CType::Type(LType::Integer);
-        ctx.types[2] = CType::Shape(LType::Table, smallvec::smallvec![HashRef(1)]);
+        ctx.types[2] = CType::Witnessed(LType::Table, smallvec::smallvec![HashRef(1)]);
         ctx.types[3] = CType::Type(LType::Integer);
         ctx.values.learn(slot(1), Known::Type(CType::Type(LType::Integer)));
         ctx.values.assign(Root::Slot(3), slot(1));
@@ -9518,8 +9521,8 @@ mod sealed_tests {
         let mine = renumbered(&standalone(&ctx, 1), &ctx.hkeys, &map, wanted.len());
 
         assert_eq!(mine.hkeys.iter().map(|hkey| hkey.key.clone()).collect::<Vec<_>>(), [3.0, 1.0].map(|key| crate::chunk::Constant::Number(crate::vm::Number(key))));
-        assert_eq!(mine.types[0], CType::Shape(LType::Table, smallvec::smallvec![HashRef(1), HashRef(0)]));
-        // A shape over only the key not wanted is the table's type.
+        assert_eq!(mine.types[0], CType::Witnessed(LType::Table, smallvec::smallvec![HashRef(1), HashRef(0)]));
+        // A witnessed type over only the key not wanted is the table's type.
         assert_eq!(mine.types[2], CType::Type(LType::Table));
         assert_eq!(mine.types[1], CType::Type(LType::Integer));
         // The slots and the upvalue holding one value still do, and know it.

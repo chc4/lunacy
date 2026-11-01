@@ -5,11 +5,11 @@ working/lunacy.fxt) in Perfetto's trace processor, and print the rows.
 Events are slices; an event's arguments are `EXTRACT_ARG(arg_set_id, 'name')`.
 The specializer's are also views, one column per argument:
 
-  spec_version(ts, line, pc, outcome, block, versions, context, joined, shapes_dropped, origins)
+  spec_version(ts, line, pc, outcome, block, versions, context, joined, witnessed_dropped, origins)
       each `Specializer::version`: the function's line, the pc, how the block
       was chosen (exact, fragile, new, accepting, joined, joined-new), the
       block, the versions at the pc after it, the context requested, the join
-      (if one was made), how many of the context's shapes it lost, and where
+      (if one was made), how many of the context's witnessed types it lost, and where
       each of its fragile facts was introduced (`fact <- block@offset,...`).
   spec_subblock(ts, block, line, pc, context, inline)
       each subblock created, compiling an instruction on from inside it: as
@@ -137,7 +137,7 @@ The specializer's are also views, one column per argument:
       a field load with no hash key laid out, expecting its table to lack the
       field if `lacks` (1). See Note [Single-use hash keys].
   hkey_forget(ts, origin, unused, at)
-      a load's hash key `origin` forgotten `at` its slot's shape changing or
+      a load's hash key `origin` forgotten `at` its slot's witnessed type changing or
       its frame's end, `unused` (1) if no access but the load used it,
       which contracts the load.
 
@@ -149,7 +149,7 @@ import shutil
 from perfetto.trace_processor import TraceProcessor, TraceProcessorConfig
 
 VIEWS = {
-    'spec_version': ['line', 'pc', 'outcome', 'block', 'versions', 'context', 'joined', 'shapes_dropped', 'origins'],
+    'spec_version': ['line', 'pc', 'outcome', 'block', 'versions', 'context', 'joined', 'witnessed_dropped', 'origins'],
     'spec_block': ['block', 'line', 'pc', 'context', 'inline'],
     'block_summary': ['block', 'line', 'pc', 'residuals', 'code', 'context', 'hotness', 'jit_entry', 'compiled', 'returns', 'returned_from', 'unreachable'],
     'alloc_step': ['trace', 'step', 'line', 'block', 'pc', 'off'],
