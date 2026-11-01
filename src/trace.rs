@@ -336,11 +336,17 @@ pub struct HotPath {
     /// The slots dead at the start of each block's residuals: the block writes them before
     /// anything may observe their stack homes. See Note [Window liveness].
     pub kills: Vec<Vec<Slots>>,
+    /// The slots the hot path brings each block written since the last flush: for a loop's header,
+    /// those its back edges bring, what the loop writes.
+    pub brought: Vec<Slots>,
     /// Each value's uses along each line it is on, by its number and the line, in order, as places
     /// on the line: a block's place on it, and a half residual, `2 * r` before residual `r` and
     /// `2 * r + 1` after it. A trace's line is the trace's index, and a block's cold path the count
     /// of traces and the block's index. See Note [Window liveness].
     pub uses: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
+    /// Each value's uses at edges leaving each line it is on, as `uses` has them: into a block that
+    /// wants it, or into a block compiled already whose window holds it.
+    pub leaving: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
 }
 
 /// A run of events along which slots name values, one after another. See Note [Value numbering].
@@ -705,18 +711,22 @@ ascent::ascent! {
     crossing(*b, *i, *t) <-- jump(b, i, t), !step(b, t);
     crossing(*b, *i, *t) <-- jump(b, i, t), step(b, t), end(b, e), if i != e;
     // Where each value is used along a line it is on: where a slot naming it is read; where the
-    // window is stored while a slot naming it may be dirty; where an edge leaves the line into a
-    // block a slot naming it is live into; and where its line jumps into a cold path that uses it.
-    // A slot is live into a block if the value naming it at the block's start is used there or
-    // after along the block's trace.
+    // window is stored while a slot naming it may be dirty; and where its line jumps into a cold
+    // path that uses it. Apart from those, where an edge leaves the line into a block that wants
+    // it, or into a block compiled already whose window holds a slot naming it. A block wants the
+    // value a slot names at its start if it is used there or after along the block's trace.
     relation used(u32, Line, (usize, usize));
+    relation used_off(u32, Line, (usize, usize));
     used(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         segment(b, slot, first, last, value), if first <= i && i <= last;
     used(*value, *line, (*k, *i)) <-- dirty_at(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         segment(b, slot, first, last, value), if first <= i && i <= last;
     relation live_into(BlockId, usize);
     live_into(*t, *slot) <-- trace(tr, k, t), let line = Line::Trace(*tr), segment(t, slot, 0, _, value), used(value, line, at), if *at >= (*k, 0);
-    used(*value, *line, (*k, *i)) <-- crossing(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+    live_into(*t, *slot) <-- trace(tr, k, t), let line = Line::Trace(*tr), segment(t, slot, 0, _, value), used_off(value, line, at), if *at >= (*k, 0);
+    used_off(*value, *line, (*k, *i)) <-- crossing(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+        segment(b, slot, first, last, value), if first <= i && i <= last;
+    used_off(*value, *line, (*k, *i)) <-- exit(b, i, slots), for slot in slots.iter(), span(line, b, k, lo, hi), if lo <= i && i < hi,
         segment(b, slot, first, last, value), if first <= i && i <= last;
     used(*value, line, (*k, *e)) <-- valued(cold, _, from, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
         used(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
@@ -950,21 +960,26 @@ impl Region {
             let count = firsts.len() - 1;
             2 * if event >= self.blocks[b].events.len() { count } else { firsts[..count].partition_point(|&first| first <= event) - 1 }
         };
-        let mut uses: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher> = HashMap::default();
-        for &(value, line, (k, event)) in &program.used {
-            uses.entry((first_of[&value], line_of(&line))).or_default().push((k, before(block_on(&line, k), event)));
-        }
-        for places in uses.values_mut() {
-            places.sort_unstable();
-            places.dedup();
-        }
+        let placed = |facts: &[(u32, Line, (usize, usize))]| {
+            let mut places: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher> = HashMap::default();
+            for &(value, line, (k, event)) in facts {
+                places.entry((first_of[&value], line_of(&line))).or_default().push((k, before(block_on(&line, k), event)));
+            }
+            for at in places.values_mut() {
+                at.sort_unstable();
+                at.dedup();
+            }
+            places
+        };
+        let (uses, leaving) = (placed(&program.used), placed(&program.used_off));
+        let brought = dirty.clone();
         let stale = by_block(&program.dirty_start);
         let observed = by_block(&program.observed);
         let mut kills: Vec<Vec<Slots>> = self.blocks.iter().map(|block| vec![Slots::default(); block.firsts.len() - 1]).collect();
         for &(b, r, slots) in &program.killed {
             kills[index[&b]][r] = slots;
         }
-        HotPath { next, ends, future, numbers, stale, observed, kills, uses }
+        HotPath { next, ends, future, numbers, stale, observed, kills, brought, uses, leaving }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest

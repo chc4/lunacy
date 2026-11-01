@@ -10,7 +10,8 @@ use crate::lboxed::NClosureCell;
 use crate::stack::ValueStack;
 use crate::specialize::{Block, CallEntry, CType, Context, Residual, Specializer, SubPc};
 use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, StencilError, Window, EXITS, WINDOW};
-use crate::window_alloc::{BlockPlan, Cache, Emit, Framed, Loc, Step, WindowAlloc, SCRATCH};
+use crate::bitset::BitSet;
+use crate::window_alloc::{Allocation, At, BlockIn, BlockOut, Contents, Emit, Inst, Input, Kind, Loc, Operand, Stack, Target, SCRATCH};
 use crate::trace::{Block as TraceBlock, Event, Policy, Region, Slots};
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
@@ -901,7 +902,7 @@ fn xmm(r: usize) -> u8 {
     if r == SCRATCH { 15 } else { r as u8 }
 }
 
-/// Emit an allocator instruction other than `Emit::Op`. Boxing subtracts the
+/// Emit an allocator instruction. Boxing subtracts the
 /// pinned tag and unboxing adds it, as `LBoxed` does (see Note [Pinned tag]), through r10, never a window register.
 fn emit_window_move(ops: &mut Assembler, emit: Emit, offset: usize) {
     let reg = |r: usize| WINDOW_REGS[r];
@@ -948,8 +949,6 @@ fn emit_window_move(ops: &mut Assembler, emit: Emit, offset: usize) {
                 ; sub Rq(reg(dst.reg)), r14
             ),
         },
-        // An op is splatted, or emitted, by the caller.
-        Emit::Op { .. } | Emit::Emitted => unreachable!(),
     }
 }
 
@@ -1289,12 +1288,12 @@ pub struct JitContext {
     /// tables].
     linked_sites: HashMap<(BlockId, usize), Vec<ThunkSite>, FxBuildHasher>,
     /// The thunk sites of the region being compiled, by offset in it.
-    region_sites: Vec<(BlockId, usize, usize, Cache)>,
+    region_sites: Vec<(BlockId, usize, usize, Contents)>,
     /// Each `PatchableJump` compiled, in each region with code for its block: its jump, or the
     /// NOP5 it relaxed to, as a thunk site entered with its target's window, and its exit's address.
     patchable_sites: HashMap<(BlockId, usize), Vec<(ThunkSite, usize)>, FxBuildHasher>,
     /// The `PatchableJump`s of the region being compiled: by offset in it, and their exits.
-    region_patchables: Vec<(BlockId, usize, usize, DynamicLabel, Cache)>,
+    region_patchables: Vec<(BlockId, usize, usize, DynamicLabel, Contents)>,
     /// Where each call JIT code makes of a function holds the function's frame size, by the
     /// function's prototype's address: patched as it grows. See Note [Inlined calls].
     frame_sites: HashMap<usize, Vec<usize>, FxBuildHasher>,
@@ -1326,7 +1325,7 @@ pub struct JitContext {
     region_set: Option<std::collections::HashSet<BlockId, FxBuildHasher>>,
     /// The cold edges of the region being compiled: the block each goes to, and its site's
     /// offset in the region and window, linked as a thunk's. See Note [Region selection].
-    region_edges: Vec<(BlockId, usize, Cache)>,
+    region_edges: Vec<(BlockId, usize, Contents)>,
     /// The `LuaCall` sites of the region being compiled whose callee's version
     /// has no code yet: the version, and the site's and its call's offsets in
     /// the region. See Note [Call linking].
@@ -1358,7 +1357,7 @@ struct JitPtr(*const u8);
 #[derive(Clone)]
 struct ThunkSite {
     at: usize,
-    window: Cache,
+    window: Contents,
 }
 
 // Note [Call linking]
@@ -1439,7 +1438,7 @@ impl Drop for JitContext {
 /// Note [Window allocation]).
 pub struct JitBlock {
     ptr: JitPtr,
-    window: Cache,
+    window: Contents,
     /// How many inlined calls deep its code is entered, and its frame's offset (`offset_past`).
     /// See Note [Inlined calls].
     depth: usize,
@@ -1450,7 +1449,7 @@ pub struct JitBlock {
 /// the window holding `window`.
 pub struct Pending {
     label: DynamicLabel,
-    window: Cache,
+    window: Contents,
     /// A cold edge's exit, not the block's code. See Note [Region selection].
     cold: bool,
     /// How many inlined calls deep the jumps to it are, and their frame's offset.
@@ -1458,40 +1457,17 @@ pub struct Pending {
     offset: usize,
 }
 
-type Plans = HashMap<BlockId, BlockPlan, FxBuildHasher>;
-
-/// A region's blocks as the allocator sees them, and their traces. See Note [Trace register
-/// allocation].
-struct Traced {
-    ids: Vec<BlockId>,
-    region: Region,
-    traces: Vec<Vec<usize>>,
-    hot: crate::trace::HotPath,
-    /// The op the JIT copies for each window op.
-    windows: Vec<Vec<Option<Rc<dyn Window>>>>,
-    /// Each window op's usable `SKIP`s: one with none is called, a flush.
-    skips: Vec<Vec<SmallVec<[usize; WINDOW]>>>,
-    /// Each residual's frame offset (`offset_past`).
-    ats: Vec<Vec<usize>>,
+/// A region's allocation, and its blocks' indices in it.
+#[derive(Default)]
+pub struct Plans {
+    index: HashMap<BlockId, usize, FxBuildHasher>,
+    allocation: Allocation,
 }
 
-impl Traced {
-    /// Each residual of the region's blocks, `blocks` holding their residuals, as the allocator
-    /// sees it.
-    fn steps<'a>(&'a self, blocks: &'a [Block]) -> Vec<Vec<Step<'a>>> {
-        self.ids
-            .iter()
-            .enumerate()
-            .map(|(b, block)| {
-                let residuals = &blocks[block.0].instructions;
-                self.ats[b].iter().enumerate().map(|(off, &at)| match (&self.windows[b][off], &residuals[off]) {
-                    (Some(w), Residual::ExecWindow(op) | Residual::GuardDynamic(op)) if !self.skips[b][off].is_empty() && op.copies() => Step::Move(Framed::new(&**w, at), self.skips[b][off].clone()),
-                    (Some(w), _) if !self.skips[b][off].is_empty() => Step::Window(Framed::new(&**w, at), self.skips[b][off].clone()),
-                    (_, Residual::Emit(e)) => Step::Emitted(Framed::emitted(&**e, at)),
-                    _ => Step::Other,
-                }).collect()
-            })
-            .collect()
+impl Plans {
+    /// Block `id`'s allocation, if it is of the region.
+    fn block(&self, id: &BlockId) -> Option<&BlockOut> {
+        self.index.get(id).map(|&b| &self.allocation.blocks[b])
     }
 }
 
@@ -1951,7 +1927,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         self.jctx.region_set = selects.then(|| self.select_region(id));
         window_dump!(self.jctx, "== region entered at block {}", id.0);
         // Nothing has code, so no thunk's window is waiting to be linked into the region.
-        self.trace_region(id, policy, offset, &Slots::default());
+        self.trace_region(id, policy, offset, Contents::default());
         self.jctx.region_set = None;
         #[cfg(feature = "tracing")]
         {
@@ -2045,10 +2021,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // A thunk waiting to be linked into the block is the one whose path got it hot, so
             // the region is planned entered with its window. See Note [Thunk stitching].
             let linked = self.jctx.waiting.get(&id).and_then(|sites| sites.last()).map(|site| site.window.clone()).unwrap_or_default();
-            let traced = self.trace_region(id, policy, offset, &linked.dirty());
-            let planned = crate::window_alloc::plan(&traced.region, &traced.traces, &traced.hot, &traced.steps(&self.blocks), &linked);
-            plans = traced.ids.iter().copied().zip(planned).collect();
-            let window = plans[&id].entry_window();
+            let (ids, input, _) = self.trace_region(id, policy, offset, linked);
+            plans = Plans { allocation: crate::window_alloc::allocate(&input), index: ids.iter().enumerate().map(|(b, &id)| (id, b)).collect() };
+            let window = plans.allocation.blocks[0].entry.clone();
             let loads = window.loads();
             jit_note!(self.jctx, ops, "load the entry window");
             let counted = window_count!(self.jctx, &mut ops, loads);
@@ -2266,7 +2241,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         debug_assert_eq!(pool_bytes.len(), pool_len);
 
         debug!("drained pending");
-        let patchables: Vec<(BlockId, usize, usize, usize, Cache)> = std::mem::take(&mut self.jctx.region_patchables).into_iter()
+        let patchables: Vec<(BlockId, usize, usize, usize, Contents)> = std::mem::take(&mut self.jctx.region_patchables).into_iter()
             .map(|(block, off, at, exit, window)| (block, off, at, ops.labels().resolve_dynamic(exit).expect("a patchable jump's exit placed").0, window))
             .collect();
         let frames: Vec<(usize, usize)> = std::mem::take(&mut self.jctx.region_frames).into_iter()
@@ -2526,7 +2501,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         region
     }
 
-    fn thunk_stub(&mut self, window: &Cache, target: BlockId) -> usize {
+    fn thunk_stub(&mut self, window: &Contents, target: BlockId) -> usize {
         #[cfg(feature = "jit_disasm")]
         let notes = self.jctx.disasm.begin();
         let block = &self.jctx.blocks[&target];
@@ -2553,10 +2528,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         stub
     }
 
-    /// The region compiled from `entry`, entered with the slots `entering` dirty: the blocks
-    /// reachable from it not compiled yet, partitioned into traces by `policy`, and traced with
-    /// their edges' weights and the loops' headers. See Note [Trace register allocation].
-    fn trace_region(&mut self, entry: BlockId, policy: Policy, offset: usize, entering: &Slots) -> Traced {
+    /// The region compiled from `entry`, entered with the window `entered`: the blocks reachable
+    /// from it not compiled yet, by their ids, as the allocator takes them, and its traces, which
+    /// are traced with their edges' weights and the loops' headers. See Note [Trace register
+    /// allocation].
+    fn trace_region(&mut self, entry: BlockId, policy: Policy, offset: usize, entered: Contents) -> (Vec<BlockId>, Input, crate::window_alloc::Traced) {
         let mut ids = vec![entry];
         // Each block's frame offset (`offset_past`), the entry's `offset`.
         let mut offsets = vec![offset];
@@ -2579,26 +2555,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 }
             }
         }
-        // The op the JIT copies for each window op, and its usable `SKIP`s; one
-        // with none is called, a flush.
-        let stencils = &mut self.jctx.stencils;
-        let windows: Vec<Vec<Option<Rc<dyn Window>>>> = ids
-            .iter()
-            .map(|block| {
-                self.blocks[block.0]
-                    .instructions
-                    .iter()
-                    .map(|res| match res {
-                        Residual::ExecWindow(w) | Residual::GuardDynamic(w) => Some(stencils.effective(w)),
-                        res => inline_shift(res).map(|w| stencils.effective(&w)),
-                    })
-                    .collect()
-            })
-            .collect();
-        let skips: Vec<Vec<SmallVec<[usize; WINDOW]>>> = windows
-            .iter()
-            .map(|block| block.iter().map(|w| w.as_ref().map_or_else(SmallVec::new, |w| usable_skips(stencils, &**w))).collect())
-            .collect();
         // Each edge's weight between the region's blocks, how often it ran recently, and each
         // block's, the edges into it; the entry's at least what compiled it. See Note [Edge counts].
         let mut edge_weights: Vec<SmallVec<[(usize, u64); 2]>> = vec![SmallVec::new(); ids.len()];
@@ -2616,246 +2572,217 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         weights[0] = weights[0].max(HOT_EDGE as u64);
         window_dump!(self.jctx, "weights {}", ids.iter().enumerate().map(|(b, id)| format!("{}={} [{}]", id.0, weights[b],
             edge_weights[b].iter().map(|&(to, weight)| format!("->{}:{weight}", ids[to].0)).collect::<Vec<_>>().join(" "))).collect::<Vec<_>>().join(", "));
-        // Each residual's frame offset, by block.
-        let mut ats: Vec<Vec<usize>> = Vec::with_capacity(ids.len());
-        let region = Region::new(
-            ids.iter()
-                .zip(&skips)
-                .zip(&offsets)
-                .map(|((block, skips), &offset)| {
-                    let classes = self.slot_classes(*block, offset);
-                    let mut events = Vec::new();
-                    let mut copies = Vec::new();
-                    let mut clobbers = Vec::new();
-                    let mut firsts = Vec::new();
-                    let mut at_each = Vec::new();
-                    let mut offset = offset;
-                    let residuals = &self.blocks[block.0].instructions;
-                    let mut dies = None;
-                    for (off, res) in residuals[..runs_to(residuals)].iter().enumerate() {
-                        firsts.push(events.len());
-                        if let Some((_, end)) = dies.filter(|&(at, _)| at == off) {
-                            events.extend(slots_from(end, offset).iter().map(Event::Write));
-                        }
-                        dies = results_end(residuals, off).or(dies);
-                        let at = offset;
-                        at_each.push(at);
-                        offset = offset_past(res, offset);
-                        match res {
-                            Residual::ExecWindow(w) | Residual::GuardDynamic(w) if !skips[off].is_empty() => {
-                                // Upvalues' cells may be open onto them. See Note [Window memory].
-                                if let Some(cells) = w.cells() {
-                                    events.extend(cell_homes(&cells, at).iter().map(Event::Read));
-                                }
-                                let operands = w.operands().iter().zip(w.accesses());
-                                events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot.wrapping_add(at))));
-                                for (&slot, _) in operands.filter(|(_, a)| a.writes()) {
-                                    if w.copies() {
-                                        copies.push((events.len(), w.operands()[0].wrapping_add(at), slot + at));
-                                    }
-                                    events.push(Event::Write(slot + at));
-                                }
-                                if let Some(cells) = w.cells().filter(|cells| cells.access == Access::Write) {
-                                    let homes = cell_homes(&cells, at);
-                                    if homes != Slots::default() {
-                                        clobbers.push((events.len() - 1, homes));
-                                    }
-                                }
-                            }
-                            Residual::Emit(e) => {
-                                let operands = e.operands().iter().zip(e.accesses());
-                                events.extend(operands.clone().filter(|(_, a)| a.reads()).map(|(&slot, _)| Event::Read(slot.wrapping_add(at))));
-                                events.extend(operands.filter(|(_, a)| a.writes()).map(|(&slot, _)| Event::Write(slot + at)));
-                            }
-                            res if inline_guard(res) => events.push(Event::Read(guarded_slot(res) + at)),
-                            Residual::Inline { a, .. } if !skips[off].is_empty() => {
-                                events.push(Event::Read(*a as usize + at));
-                                events.extend(inline_kills(res, at).iter().map(Event::Write));
-                            }
-                            res if keeps_frame(res) => {}
-                            // The base moved, the window kept. See Note [Inlined frames].
-                            Residual::Enter(_) | Residual::Leave(_) => {}
-                            // Reads its field through the witness, no slot.
-                            Residual::GuardWitness { .. } => {}
-                            Residual::Jump(_) | Residual::PatchableJump(_) | Residual::Select(_) | Residual::Branch { .. } => {
-                                for target in jump_targets(res) {
-                                    events.push(match index.get(&target) {
-                                        Some(&i) => Event::Edge(i),
-                                        // A block with code, entered with its window, or a cold
-                                        // edge's exit, which stores the window. See Note [Region
-                                        // selection].
-                                        None => Event::Exit(self.jctx.blocks.get(&target).map_or_else(Slots::default, |block| block.window.slots())),
-                                    });
-                                }
-                            }
-                            // An exit to the interpreter, which reads the stack.
-                            Residual::Thunk(_) | Residual::Tripped(_) => events.push(Event::Leave),
-                            _ => {
-                                #[cfg(feature = "tracing")]
-                                crate::tracing::instant("jit", "flush", &[
-                                    ("region", entry.0.into()),
-                                    ("block", block.0.into()),
-                                    ("offset", off.into()),
-                                    ("residual", format!("{res:?}").as_str().into()),
-                                ]);
-                                events.push(Event::Flush);
-                            }
-                        }
-                    }
-                    firsts.push(events.len());
-                    ats.push(at_each);
-                    TraceBlock {
-                        events,
-                        weight: weights[index[block]],
-                        weights: edge_weights[index[block]].clone(),
-                        id: block.0,
-                        // A block whose countdown hasn't moved never ran. Every
-                        // block starts hot with `immediate_jit`, so none counts.
-                        ran: cfg!(feature = "immediate_jit") || self.blocks[block.0].jit_info.hotness.get() < INITIAL_HOTNESS,
-                        copies,
-                        clobbers,
-                        classes,
-                        firsts,
-                    }
-                })
-                .collect(),
-        );
-        self.jctx.region_headers = region.loop_headers().map(|header| ids[header]).collect();
-        let traces = region.traces(policy);
-        window_dump!(self.jctx, "traces {}", traces.iter().map(|trace| trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | "));
-        let hot = region.hot_path(&traces, entering);
-        let traced = Traced { ids, region, traces, hot, windows, skips, ats };
-        // The region's blocks, which of them head loops, its traces and their future uses, for
-        // `just trace-sql`.
+        let mut blocks = Vec::with_capacity(ids.len());
+        for (b, (&block, &offset)) in ids.iter().zip(&offsets).enumerate() {
+            blocks.push(BlockIn {
+                id: block.0,
+                weight: weights[b],
+                // A block whose countdown hasn't moved never ran. Every block starts hot with
+                // `immediate_jit`, so none counts.
+                ran: cfg!(feature = "immediate_jit") || self.blocks[block.0].jit_info.hotness.get() < INITIAL_HOTNESS,
+                weights: edge_weights[b].clone(),
+                classes: self.slot_classes(block, offset),
+                insts: self.insts(block, offset, &index),
+            });
+        }
+        let input = Input { blocks, entered, policy };
+        let traced = crate::window_alloc::traced(&input);
+        self.jctx.region_headers = traced.region.loop_headers().map(|header| ids[header]).collect();
+        window_dump!(self.jctx, "traces {}", traced.traces.iter().map(|trace| trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | "));
         #[cfg(feature = "tracing")]
-        {
-            let Traced { ids, region, traces, hot, .. } = &traced;
-            let steps = traced.steps(&self.blocks);
-            // How often its window and emitted ops make a value the next residual along its line
-            // reads, and one only that residual reads. A window op's accumulator input is its last
-            // read operand and its output its first written one, and an emitted op takes any input
-            // and leaves its output there.
-            let mut probe = crate::trace::AccumulatorProbe::default();
-            for (b, block) in region.blocks.iter().enumerate() {
-                let count = block.firsts.len() - 1;
-                let jump = hot.ends[b].map(|end| block.firsts[..count].partition_point(|&first| first <= end) - 1);
-                for (r, step) in steps[b].iter().enumerate() {
-                    match (jump, hot.next[b]) {
-                        (Some(jump), Some(next)) if r + 1 == jump => probe.follows.push((b, r, next, 0)),
-                        _ => probe.follows.push((b, r, b, r + 1)),
+        self.trace_traced(entry, &ids, &input, &traced);
+        (ids, input, traced)
+    }
+
+    /// Block `id`'s residuals, its frame at `offset`, as the allocator takes them, the region's
+    /// blocks by their indices in `index`.
+    fn insts(&mut self, id: BlockId, offset: usize, index: &HashMap<BlockId, usize, FxBuildHasher>) -> Vec<Inst> {
+        let residuals = &self.blocks[id.0].instructions;
+        let stencils = &mut self.jctx.stencils;
+        let mut offset = offset;
+        let mut dies = None;
+        let mut insts = Vec::new();
+        for (off, res) in residuals[..runs_to(residuals)].iter().enumerate() {
+            let dying = dies.filter(|&(at, _)| at == off).map_or_else(Slots::default, |(_, end)| slots_from(end, offset));
+            dies = results_end(residuals, off).or(dies);
+            let at = offset;
+            offset = offset_past(res, offset);
+            // The op the JIT copies for a window op: one with no stencil is called, a flush.
+            let window = match res {
+                Residual::ExecWindow(w) | Residual::GuardDynamic(w) => Some(stencils.effective(w)),
+                res => inline_shift(res).map(|w| stencils.effective(&w)),
+            };
+            let operands = |operands: &[usize], accesses: &[Access], doubles: &BitSet, accumulated: &[usize]| -> SmallVec<[Operand; WINDOW]> {
+                operands.iter().zip(accesses).enumerate().map(|(i, (&slot, &access))| Operand {
+                    slot: slot.wrapping_add(at),
+                    access,
+                    unboxed: doubles.contains(i),
+                    accumulated: accumulated.contains(&i),
+                }).collect()
+            };
+            let kind = match (res, window) {
+                (_, Some(w)) if !usable_skips(stencils, &*w).is_empty() => {
+                    // Upvalues' cells may be open onto these slots. See Note [Window memory].
+                    let homes = w.cells().map_or_else(Slots::default, |cells| cell_homes(&cells, at));
+                    let mut stack = Stack { reads: homes, writes: Slots::default() };
+                    if w.cells().is_some_and(|cells| cells.access == Access::Write) {
+                        stack.writes = homes;
                     }
-                    if matches!(step, Step::Window(..) | Step::Emitted(_)) {
-                        probe.op.push((b, r));
+                    // An inlined call's frame past its arguments is nilled. See Note [Inlined calls].
+                    if matches!(res, Residual::Inline { .. }) {
+                        stack.writes.union(&inline_kills(res, at));
                     }
-                    let at = |event: usize| crate::trace::At { numbers: &hot.numbers[b], event };
-                    for i in block.firsts[r]..block.firsts[r + 1] {
-                        match block.events[i] {
-                            Event::Read(slot) => probe.reads.extend(at(i).value(slot).map(|value| (b, r, value))),
-                            Event::Write(slot) => probe.writes.extend(at(i + 1).value(slot).map(|value| (b, r, value))),
-                            _ => {}
-                        }
-                    }
-                    match step {
-                        Step::Window(op, _) => {
-                            probe.window.push((b, r));
-                            let (slots, accesses) = (op.slots(), op.op.accesses());
-                            let (before, after) = (at(block.firsts[r]), at(block.firsts[r + 1]));
-                            let input = (0..slots.len()).rev().find(|&i| accesses[i].reads());
-                            for i in (0..slots.len()).filter(|&i| accesses[i].reads()) {
-                                let Some(value) = before.value(slots[i]) else { continue };
-                                if Some(i) == input {
-                                    probe.acc_in.push((b, r, value));
-                                } else {
-                                    probe.register_read.push((b, r, value));
-                                }
-                            }
-                            let output = (0..slots.len()).find(|&i| accesses[i].writes());
-                            probe.acc_out.extend(output.and_then(|i| after.value(slots[i])).map(|value| (b, r, value)));
-                        }
-                        Step::Emitted(_) => {
-                            let (reads, writes) = (probe.reads.iter().filter(|&&(c, s, _)| (c, s) == (b, r)), probe.writes.iter().filter(|&&(c, s, _)| (c, s) == (b, r)));
-                            let (reads, writes): (Vec<_>, Vec<_>) = (reads.copied().collect(), writes.copied().collect());
-                            probe.acc_in.extend(reads);
-                            probe.acc_out.extend(writes.into_iter().take(1));
-                        }
+                    Kind::Window { operands: operands(w.operands(), w.accesses(), &w.doubles(), w.accumulated()), skips: usable_skips(stencils, &*w), copy: w.copies(), stack }
+                }
+                (Residual::Emit(e), _) => Kind::Emitted { operands: operands(e.operands(), e.accesses(), &e.doubles(), &[]) },
+                (res, _) if inline_guard(res) => Kind::Guard(guarded_slot(res) + at),
+                (res, _) if keeps_frame(res) => Kind::Neutral,
+                // The base moved, the window kept. See Note [Inlined frames].
+                (Residual::Enter(_) | Residual::Leave(_), _) => Kind::Neutral,
+                // Reads its field through the witness, no slot.
+                (Residual::GuardWitness { .. }, _) => Kind::Neutral,
+                (Residual::Jump(_) | Residual::PatchableJump(_) | Residual::Select(_) | Residual::Branch { .. }, _) => Kind::Jump(
+                    jump_targets(res)
+                        .iter()
+                        .map(|target| match (index.get(target), self.jctx.blocks.get(target)) {
+                            (Some(&i), _) => Target::Block(i),
+                            (None, Some(block)) => Target::Compiled(block.window.clone()),
+                            // A cold edge's exit. See Note [Region selection].
+                            (None, None) => Target::Cold,
+                        })
+                        .collect(),
+                ),
+                // An exit to the interpreter, which reads the stack.
+                (Residual::Thunk(_) | Residual::Tripped(_), _) => Kind::Leave,
+                _ => Kind::Flush,
+            };
+            insts.push(Inst { dying, kind });
+        }
+        insts
+    }
+
+    /// Trace the region entered at `entry`, its blocks `ids`, as `input` and `traced` have it: its
+    /// blocks, which of them head loops, its traces and their future uses, and how often its ops
+    /// make a value only the next residual along its line reads, for `just trace-sql`.
+    #[cfg(feature = "tracing")]
+    fn trace_traced(&self, entry: BlockId, ids: &[BlockId], input: &Input, traced: &crate::window_alloc::Traced) {
+        let crate::window_alloc::Traced { region, traces, hot } = traced;
+        // A window op's accumulator input is its last read operand and its output its first
+        // written one, and an emitted op takes any input and leaves its output there.
+        let mut probe = crate::trace::AccumulatorProbe::default();
+        for (b, block) in region.blocks.iter().enumerate() {
+            let count = block.firsts.len() - 1;
+            let jump = hot.ends[b].map(|end| block.firsts[..count].partition_point(|&first| first <= end) - 1);
+            for (r, inst) in input.blocks[b].insts.iter().enumerate() {
+                match (jump, hot.next[b]) {
+                    (Some(jump), Some(next)) if r + 1 == jump => probe.follows.push((b, r, next, 0)),
+                    _ => probe.follows.push((b, r, b, r + 1)),
+                }
+                if matches!(inst.kind, Kind::Window { .. } | Kind::Emitted { .. }) {
+                    probe.op.push((b, r));
+                }
+                let at = |event: usize| crate::trace::At { numbers: &hot.numbers[b], event };
+                for i in block.firsts[r]..block.firsts[r + 1] {
+                    match block.events[i] {
+                        Event::Read(slot) => probe.reads.extend(at(i).value(slot).map(|value| (b, r, value))),
+                        Event::Write(slot) => probe.writes.extend(at(i + 1).value(slot).map(|value| (b, r, value))),
                         _ => {}
                     }
                 }
+                match &inst.kind {
+                    Kind::Window { operands, .. } => {
+                        probe.window.push((b, r));
+                        let (before, after) = (at(block.firsts[r]), at(block.firsts[r + 1]));
+                        let input = (0..operands.len()).rev().find(|&i| operands[i].access.reads());
+                        for i in (0..operands.len()).filter(|&i| operands[i].access.reads()) {
+                            let Some(value) = before.value(operands[i].slot) else { continue };
+                            if Some(i) == input {
+                                probe.acc_in.push((b, r, value));
+                            } else {
+                                probe.register_read.push((b, r, value));
+                            }
+                        }
+                        let output = (0..operands.len()).find(|&i| operands[i].access.writes());
+                        probe.acc_out.extend(output.and_then(|i| after.value(operands[i].slot)).map(|value| (b, r, value)));
+                    }
+                    Kind::Emitted { .. } => {
+                        let (reads, writes) = (probe.reads.iter().filter(|&&(c, s, _)| (c, s) == (b, r)), probe.writes.iter().filter(|&&(c, s, _)| (c, s) == (b, r)));
+                        let (reads, writes): (Vec<_>, Vec<_>) = (reads.copied().collect(), writes.copied().collect());
+                        probe.acc_in.extend(reads);
+                        probe.acc_out.extend(writes.into_iter().take(1));
+                    }
+                    _ => {}
+                }
             }
-            probe.run();
-            let weighed = |blocks: &mut dyn Iterator<Item = usize>| blocks.map(|b| region.blocks[b].weight).sum::<u64>();
-            crate::tracing::instant("jit", "accumulator", &[
+        }
+        probe.run();
+        let weighed = |blocks: &mut dyn Iterator<Item = usize>| blocks.map(|b| region.blocks[b].weight).sum::<u64>();
+        crate::tracing::instant("jit", "accumulator", &[
+            ("region", entry.0.into()),
+            ("made", weighed(&mut probe.made.iter().map(|&(_, b, _)| b)).into()),
+            ("chained", weighed(&mut probe.read_next.iter().map(|&(_, b)| b)).into()),
+            ("accumulated", weighed(&mut probe.accumulated.iter().map(|&(_, b)| b)).into()),
+            ("window", weighed(&mut probe.window.iter().map(|&(b, _)| b)).into()),
+            ("moves_in", weighed(&mut probe.move_in.iter().map(|&(b, _)| b)).into()),
+            ("moves_out", weighed(&mut probe.move_out.iter().map(|&(_, b)| b)).into()),
+        ]);
+        let headers: Vec<usize> = region.loop_headers().collect();
+        let crate::trace::HotPath { next, future, numbers, .. } = hot;
+        let listed = |slots: &Slots| slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(" ");
+        // Each hint by the order it is first seen in.
+        let mut hint_ids: HashMap<*const crate::trace::Hint, usize, FxBuildHasher> = HashMap::default();
+        for (b, &block) in ids.iter().enumerate() {
+            let edges = region.succs(b).iter().map(|&to| format!("{}:{}", ids[to].0, region.edge(b, to))).collect::<Vec<_>>().join(" ");
+            let (uses, reads) = (listed(&future[b].uses), listed(&future[b].reads));
+            let hints = future[b].hints.iter().map(|(slot, hint)| {
+                let fresh = hint_ids.len();
+                let written = if hint.written.get() { "w" } else { "" };
+                format!("{slot}:{}{written}", hint_ids.entry(Rc::as_ptr(hint)).or_insert(fresh))
+            }).collect::<Vec<_>>().join(" ");
+            let events = region.blocks[b].events.iter().map(|event| match event {
+                Event::Read(slot) => format!("r{slot}"),
+                Event::Write(slot) => format!("w{slot}"),
+                Event::Flush => "flush".into(),
+                Event::Leave => "leave".into(),
+                Event::Edge(to) => format!("->{}", ids[*to].0),
+                Event::Exit(slots) => format!("exit({})", listed(slots)),
+            }).collect::<Vec<_>>().join(" ");
+            let instructions = &self.blocks[block.0].instructions;
+            let residuals = instructions[..runs_to(instructions)].iter().enumerate().map(|(off, res)| format!("{off}: {res:?}")).collect::<Vec<_>>().join("\n");
+            crate::tracing::instant("jit", "region_block", &[
                 ("region", entry.0.into()),
-                ("made", weighed(&mut probe.made.iter().map(|&(_, b, _)| b)).into()),
-                ("chained", weighed(&mut probe.read_next.iter().map(|&(_, b)| b)).into()),
-                ("accumulated", weighed(&mut probe.accumulated.iter().map(|&(_, b)| b)).into()),
-                ("window", weighed(&mut probe.window.iter().map(|&(b, _)| b)).into()),
-                ("moves_in", weighed(&mut probe.move_in.iter().map(|&(b, _)| b)).into()),
-                ("moves_out", weighed(&mut probe.move_out.iter().map(|&(_, b)| b)).into()),
+                ("block", block.0.into()),
+                ("pc", self.blocks[block.0].pc.into()),
+                ("weight", region.blocks[b].weight.into()),
+                ("edges", edges.as_str().into()),
+                ("header", u64::from(headers.contains(&b)).into()),
+                ("future", uses.as_str().into()),
+                ("reads", reads.as_str().into()),
+                ("hints", hints.as_str().into()),
+                ("next", next[b].map_or_else(String::new, |n| ids[n].0.to_string()).as_str().into()),
+                ("events", events.as_str().into()),
+                ("residuals", residuals.as_str().into()),
+                ("numbers", numbers[b].iter().map(|number| {
+                    format!("{}@{}..{}=v{}", number.slot, number.start, number.last, number.value)
+                }).collect::<Vec<_>>().join(" ").as_str().into()),
             ]);
         }
-        #[cfg(feature = "tracing")]
-        {
-            let Traced { ids, region, traces, hot, .. } = &traced;
-            let headers: Vec<usize> = region.loop_headers().collect();
-            let crate::trace::HotPath { next, future, numbers, .. } = hot;
-            let listed = |slots: &Slots| slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(" ");
-            // Each hint by the order it is first seen in.
-            let mut hint_ids: HashMap<*const crate::trace::Hint, usize, FxBuildHasher> = HashMap::default();
-            for (b, &block) in ids.iter().enumerate() {
-                let edges = region.succs(b).iter().map(|&to| format!("{}:{}", ids[to].0, region.edge(b, to))).collect::<Vec<_>>().join(" ");
-                let (uses, reads) = (listed(&future[b].uses), listed(&future[b].reads));
-                let hints = future[b].hints.iter().map(|(slot, hint)| {
-                    let fresh = hint_ids.len();
-                    let written = if hint.written.get() { "w" } else { "" };
-                    format!("{slot}:{}{written}", hint_ids.entry(Rc::as_ptr(hint)).or_insert(fresh))
-                }).collect::<Vec<_>>().join(" ");
-                let events = region.blocks[b].events.iter().map(|event| match event {
-                    Event::Read(slot) => format!("r{slot}"),
-                    Event::Write(slot) => format!("w{slot}"),
-                    Event::Flush => "flush".into(),
-                    Event::Leave => "leave".into(),
-                    Event::Edge(to) => format!("->{}", ids[*to].0),
-                    Event::Exit(slots) => format!("exit({})", listed(slots)),
-                }).collect::<Vec<_>>().join(" ");
-                let instructions = &self.blocks[block.0].instructions;
-                let residuals = instructions[..runs_to(instructions)].iter().enumerate().map(|(off, res)| format!("{off}: {res:?}")).collect::<Vec<_>>().join("\n");
-                crate::tracing::instant("jit", "region_block", &[
-                    ("region", entry.0.into()),
-                    ("block", block.0.into()),
-                    ("pc", self.blocks[block.0].pc.into()),
-                    ("weight", region.blocks[b].weight.into()),
-                    ("edges", edges.as_str().into()),
-                    ("header", u64::from(headers.contains(&b)).into()),
-                    ("future", uses.as_str().into()),
-                    ("reads", reads.as_str().into()),
-                    ("hints", hints.as_str().into()),
-                    ("next", next[b].map_or_else(String::new, |n| ids[n].0.to_string()).as_str().into()),
-                    ("events", events.as_str().into()),
-                    ("residuals", residuals.as_str().into()),
-                    ("numbers", numbers[b].iter().map(|number| {
-                        format!("{}@{}..{}=v{}", number.slot, number.start, number.last, number.value)
-                    }).collect::<Vec<_>>().join(" ").as_str().into()),
-                ]);
-            }
-            let mut visit = vec![0; traces.len()];
-            for (rank, t) in region.visiting_order(&traces).enumerate() {
-                visit[t] = rank;
-            }
-            for (at, trace) in traces.iter().enumerate() {
-                let blocks = trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ");
-                let (uses, reads) = (listed(&future[trace[0]].uses), listed(&future[trace[0]].reads));
-                crate::tracing::instant("jit", "trace", &[
-                    ("region", entry.0.into()),
-                    ("trace", at.into()),
-                    ("blocks", blocks.as_str().into()),
-                    ("future", uses.as_str().into()),
-                    ("reads", reads.as_str().into()),
-                    ("visit", visit[at].into()),
-                ]);
-            }
+        let mut visit = vec![0; traces.len()];
+        for (rank, t) in region.visiting_order(traces).enumerate() {
+            visit[t] = rank;
         }
-        traced
+        for (at, trace) in traces.iter().enumerate() {
+            let blocks = trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ");
+            let (uses, reads) = (listed(&future[trace[0]].uses), listed(&future[trace[0]].reads));
+            crate::tracing::instant("jit", "trace", &[
+                ("region", entry.0.into()),
+                ("trace", at.into()),
+                ("blocks", blocks.as_str().into()),
+                ("future", uses.as_str().into()),
+                ("reads", reads.as_str().into()),
+                ("visit", visit[at].into()),
+            ]);
+        }
     }
 
     /// The class of each window slot's value in block `id`'s context, whose frame is at `offset`:
@@ -2890,12 +2817,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let x = self.jctx.memory.get_mut().as_ptr();
         let block = &self.blocks[id.0];
         let insts: Vec<_> = block.instructions.iter().map(|_| ops.new_dynamic_label()).collect();
-        let mut alloc = WindowAlloc::entering(&plans[&id], self.jctx.blocks[&id].window.clone());
-        window_dump!(self.jctx, "block {} hotness {} pc {} entered with {}", id.0, block.jit_info.hotness.get(), block.pc, alloc.cache());
+        let allocated = plans.block(&id).expect("a block of the region compiled");
+        let entered = self.jctx.blocks[&id].window.clone();
+        window_dump!(self.jctx, "block {} hotness {} pc {} entered with {}", id.0, block.jit_info.hotness.get(), block.pc, entered);
         jit_note!(self.jctx, ops, "block {} (pc {}, function {}, hotness {}{}) entered with {}", id.0, block.pc, self.jctx.functions.get(&id).map_or("?", String::as_str), block.jit_info.hotness.get(),
             if block.promoted.is_empty() { String::new() } else {
                 format!(", promoted {}", block.promoted.iter().map(|(pc, value)| format!("pc {pc} = {value}")).collect::<Vec<_>>().join(", "))
-            }, alloc.cache());
+            }, entered);
         // See `BLOCK_COUNTS`.
         #[cfg(feature = "block_counts")]
         {
@@ -2913,11 +2841,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // window to the one it is entered with.
         // With `defer`, its moves and target, for code laid out elsewhere, in
         // place of emitting it.
-        let mut emit_jump = |ops: &mut Assembler, alloc: &WindowAlloc, target: &BlockId, skip: bool, defer: bool| -> Option<(SmallVec<[Emit; 16]>, JumpTo, Option<i64>, Cache)> {
+        let mut emit_jump = |ops: &mut Assembler, edge: &[Emit], target: &BlockId, skip: bool, defer: bool| -> Option<(SmallVec<[Emit; 16]>, JumpTo, Option<i64>, Contents)> {
             if let Some(target_block) = self.jctx.blocks.get(target) {
                 debug_assert_eq!((target_block.depth, target_block.offset), (depth.get(), offset.get()), "a jump to a block at another depth");
                 // We already JIT compiled the block, and can jump to it directly.
-                let transfer = alloc.cache().transfer(&target_block.window);
+                let transfer: SmallVec<[Emit; 16]> = edge.iter().copied().collect();
                 let (counted, count) = if defer { window_deferred!(self.jctx, transfer) } else { (window_count!(self.jctx, ops, transfer), None) };
                 window_dump!(self.jctx, "      to block {} (compiled, entered with {}): {}{counted}", target.0, target_block.window, emits_line(&transfer));
                 if defer {
@@ -2941,13 +2869,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     depth: depth.get(),
                     offset: offset.get(),
                     label: ops.new_dynamic_label(),
-                    window: match plans.get(target) {
-                        Some(plan) => plan.entry_window(),
-                        // A cold edge, whose exit stores the window the jump brings.
-                        None => alloc.cache().clone(),
-                    },
+                    // A cold edge's jump stores the window. See Note [Region selection].
+                    window: plans.block(target).map_or_else(Contents::default, |block| block.entry.clone()),
                 });
-                let transfer = alloc.cache().transfer(&pending.window);
+                let transfer: SmallVec<[Emit; 16]> = edge.iter().copied().collect();
                 let (counted, count) = if defer { window_deferred!(self.jctx, transfer) } else { (window_count!(self.jctx, ops, transfer), None) };
                 window_dump!(self.jctx, "      to block {} (entered with {}): {}{counted}", target.0, pending.window, emits_line(&transfer));
                 if defer {
@@ -3087,7 +3012,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let jump = |r: &Residual| matches!(r, Residual::Jump(_) | Residual::PatchableJump(_) | Residual::Select(_) | Residual::Branch { .. });
         let end = runs_to(&block.instructions);
         for (off, res) in block.instructions[..end].iter().enumerate() {
-            alloc.at(off);
+            let placed = &allocated.insts[off];
             debug!("JIT operation {res:?}");
             window_dump!(self.jctx, "  {off:3} {res}");
             jit_note!(self.jctx, ops, "  {off:3} {res}");
@@ -3104,20 +3029,17 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 dynasm!(ops
                     ; => label
                 );
-                if !keeps_window && !alloc.is_empty() {
-                    let stores = alloc.flush();
-                    let counted = window_count!(self.jctx, ops, stores);
-                    window_dump!(self.jctx, "      flush: {}{counted}", emits_line(&stores));
-                    for emit in stores {
-                        emit_window_move(ops, emit, offset.get());
-                    }
-                }
                 // Not between an op and the `Branch` or `Select` taking its exit, which JIT code
                 // takes by where it goes, not by `select`, which the interpreter would read.
                 #[cfg(feature = "gas")]
                 if !matches!(res, Residual::Branch { .. } | Residual::Select(_)) {
-                    emit_gas_check(ops, off, block.instructions[off..].iter().take_while(|r| window(r)).count().max(1), &alloc.stores());
+                    emit_gas_check(ops, off, block.instructions[off..].iter().take_while(|r| window(r)).count().max(1), &placed.window.stores());
                 }
+            }
+            let counted = window_count!(self.jctx, ops, placed.before);
+            window_dump!(self.jctx, "      {}{counted}", emits_line(&placed.before));
+            for &emit in &placed.before {
+                emit_window_move(ops, emit, offset.get());
             }
             let call = res;
             if shifted.is_some() {
@@ -3143,7 +3065,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // failure edge at `off + 1`, both with the window live. `v` holds the
                     // value: its window register, or else r10.
                     let idx = &guarded_slot(res);
-                    let v = match alloc.register_of(*idx + offset.get()) {
+                    let At::Guard(held) = placed.at else { panic!("block {}'s guard {off} placed {:?}", id.0, placed.at) };
+                    let v = match held {
                         // Unboxed, boxed into r10 for the test, the window as it was.
                         Some(Loc { reg, unboxed: true }) => {
                             window_dump!(self.jctx, "      tests r10 <- x{reg} boxed");
@@ -3715,7 +3638,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // A jump, or relaxed to a fall-through a NOP5, the 5 bytes unlinking it patches
                     // to a jump to its exit.
                     let skip = off == end - 1 && self.jctx.blocks.get(target).is_none();
-                    let (moves, to, count, window) = emit_jump(ops, &alloc, target, skip, true).expect("a deferred jump's moves");
+                    let (moves, to, count, window) = emit_jump(ops, &placed.out[0], target, skip, true).expect("a deferred jump's moves");
                     if let Some(at) = count {
                         emit_count(ops, at);
                     }
@@ -3740,7 +3663,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // we can elide a jump and instead fallthrough. We will use the target as
                     // `successor`, and so the JIT worklist will compile it immediately after this
                     // code.
-                    emit_jump(ops, &alloc, target,
+                    emit_jump(ops, &placed.out[0], target,
                         off == end - 1 && self.jctx.blocks.get(target).is_none(), false);
                     successor = Some(*target);
                 },
@@ -3947,9 +3870,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         // The op falls through to exit 0, the hot way; exit 1, its cold
                         // path's, goes off the hot path. See Notes [Window exits] and [Optimistic ops].
                         Some((label, aligned, _)) => {
-                            let (moves, to, count, _) = emit_jump(ops, &alloc, cold, false, true).expect("a deferred jump's moves");
+                            let (moves, to, count, _) = emit_jump(ops, &placed.out[1], cold, false, true).expect("a deferred jump's moves");
                             pool.stubs.push((label, Stub::Way { aligned, moves, to, count, offset: offset.get() }));
-                            emit_jump(ops, &alloc, hot, self.jctx.blocks.get(hot).is_none(), false);
+                            emit_jump(ops, &placed.out[0], hot, self.jctx.blocks.get(hot).is_none(), false);
                         },
                         // An op run by its body on the stack, which selected.
                         None => {
@@ -3957,9 +3880,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                 ; cmp QWORD r12 => RunState.select, 0
                                 ; jnz >cold_way
                             );
-                            emit_jump(ops, &alloc, hot, false, false);
+                            emit_jump(ops, &placed.out[0], hot, false, false);
                             dynasm!(ops ; cold_way:);
-                            emit_jump(ops, &alloc, cold, false, false);
+                            emit_jump(ops, &placed.out[1], cold, false, false);
                         },
                     }
                     successor = Some(*hot);
@@ -3972,17 +3895,17 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     if fall_exit == 1 {
                         // As the test of `select` would be laid out: exit 1's way after
                         // the op, exit 0 past it to the first target, laid out next.
-                        emit_jump(ops, &alloc, &targets[1].1, false, false);
+                        emit_jump(ops, &placed.out[1], &targets[1].1, false, false);
                         dynasm!(ops ; .arch x64 ; =>label);
                         if aligned {
                             dynasm!(ops ; .arch x64 ; add rsp, 8);
                         }
                     } else {
                         // Exit 1 comes only from its cold path: its way off the hot path.
-                        let (moves, to, count, _) = emit_jump(ops, &alloc, &targets[1].1, false, true).expect("a deferred jump's moves");
+                        let (moves, to, count, _) = emit_jump(ops, &placed.out[1], &targets[1].1, false, true).expect("a deferred jump's moves");
                         pool.stubs.push((label, Stub::Way { aligned, moves, to, count, offset: offset.get() }));
                     }
-                    emit_jump(ops, &alloc, &first, self.jctx.blocks.get(&first).is_none(), false);
+                    emit_jump(ops, &placed.out[0], &first, self.jctx.blocks.get(&first).is_none(), false);
                     successor = Some(first);
                 },
                 Residual::Select(targets) => {
@@ -4007,7 +3930,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             ; jnz >next_target
                         );
                         debug_assert_eq!(ops.offset().0 - test, SELECT_TEST, "a Select's test");
-                        emit_jump(ops, &alloc, &target.1, false, false);
+                        emit_jump(ops, &placed.out[i], &target.1, false, false);
                         dynasm!(ops
                             ; next_target:
                         );
@@ -4021,7 +3944,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         // yet, as a `Jump`'s is: falling through, it needs no jump.
                         debug_assert_eq!(off, block.instructions.len() - 1, "a Select ends its block");
                         let next = targets[heaviest].1;
-                        emit_jump(ops, &alloc, &next, self.jctx.blocks.get(&next).is_none(), false);
+                        emit_jump(ops, &placed.out[heaviest], &next, self.jctx.blocks.get(&next).is_none(), false);
                         successor = Some(next);
                     }
                 },
@@ -4033,9 +3956,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 },
                 // Its code on the registers planned for its operands. See Note [Emitted ops].
                 Residual::Emit(e) => {
-                    let (regs, emits) = alloc.emitted(&Framed::emitted(&**e, offset.get()));
-                    let counted = window_count!(self.jctx, ops, emits);
-                    window_dump!(self.jctx, "      {}{counted}", emits_line(&emits));
+                    let At::Registers(regs) = &placed.at else { panic!("block {}'s emitted op {off} placed {:?}", id.0, placed.at) };
                     let machine: SmallVec<[u8; WINDOW]> = regs.iter().enumerate()
                         .map(|(i, &reg)| if e.doubles().contains(i) { xmm(reg) } else { WINDOW_REGS[reg] })
                         .collect();
@@ -4064,12 +3985,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         };
                         pool.stubs.push((exits.cold, Stub::ColdEntry { record, cold: to }));
                     }
-                    for emit in emits {
-                        match emit {
-                            Emit::Emitted => e.emit(ops, &machine, &exits),
-                            emit => emit_window_move(ops, emit, offset.get()),
-                        }
-                    }
+                    e.emit(ops, &machine, &exits);
                     dynasm!(ops ; .arch x64 ; =>fall);
                     match other {
                         Some(label) if fuses => fused = Some((label, false, 0)),
@@ -4092,15 +4008,13 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     let w = self.jctx.stencils.effective(w);
                     let w = &w;
                     let stencils = &mut self.jctx.stencils;
-                    // See Note [Window memory].
-                    if let Some(cells) = w.cells() {
-                        let stores = alloc.clean(&cell_homes(&cells, offset.get()));
-                        window_dump!(self.jctx, "      cells: store {}", emits_line(&stores));
-                        for emit in stores {
-                            emit_window_move(ops, emit, offset.get());
-                        }
-                    }
-                    let emits = (!usable_skips(stencils, &**w).is_empty()).then(|| alloc.op(&Framed::new(&**w, offset.get())));
+                    // Where its stencil runs: at a `SKIP`, or not at all for a copy the window
+                    // renames; with no stencil, its body runs on the stack, the window flushed.
+                    let ran = match placed.at {
+                        At::Skip(skip) => Some(Some(skip)),
+                        At::Renamed => Some(None),
+                        _ => None,
+                    };
                     // How its exits are laid out: a guard falls through to its failure
                     // edge, exit 1 jumping to its pass edge; before a `Select` it falls
                     // through to exit 1's way, as the test of `select` would, when its
@@ -4122,46 +4036,32 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         _ => (None, Unalign::Target),
                     };
                     let mut copied = None;
-                    match emits {
-                        Some(emits) => {
-                            let counted = window_count!(self.jctx, ops, emits);
-                            window_dump!(self.jctx, "      {}{counted}", emits_line(&emits));
-                            for emit in emits {
-                                match emit {
-                                    // A load from an upvalue's cell, into the op's register. See
-                                    // Note [Upvalue cells].
-                                    Emit::Op { skip } if let Some(CellOp::Load(cell)) = cell_op(&**w) => {
-                                        dynasm!(ops
-                                            ; .arch x64
-                                            ; mov Rq(WINDOW_REGS[skip]), QWORD [rbp + cell_disp(cell)]
-                                        );
-                                        emit_check_cell(ops, WINDOW_REGS[skip], w.captures()[0] as usize, cell);
-                                    }
-                                    Emit::Op { skip } => {
-                                        let body = stencils.body(&**w, skip, fall_exit).expect("a usable skip");
-                                        splat(ops, &body, w.name(), &w.captures(), pool, other, unalign);
-                                        copied = Some(body.aligned);
-                                        // The value loaded from or stored into an upvalue, into
-                                        // its cell too.
-                                        if let Some(CellOp::Store(cell)) = cell_op(&**w) {
-                                            dynasm!(ops
-                                                ; .arch x64
-                                                ; mov QWORD [rbp + cell_disp(cell)], Rq(WINDOW_REGS[skip])
-                                            );
-                                        }
-                                    }
-                                    emit => emit_window_move(ops, emit, offset.get()),
-                                }
+                    match ran {
+                        Some(None) => {}
+                        // A load from an upvalue's cell, into the op's register. See Note
+                        // [Upvalue cells].
+                        Some(Some(skip)) if let Some(CellOp::Load(cell)) = cell_op(&**w) => {
+                            dynasm!(ops
+                                ; .arch x64
+                                ; mov Rq(WINDOW_REGS[skip]), QWORD [rbp + cell_disp(cell)]
+                            );
+                            emit_check_cell(ops, WINDOW_REGS[skip], w.captures()[0] as usize, cell);
+                        }
+                        Some(Some(skip)) => {
+                            let body = stencils.body(&**w, skip, fall_exit).expect("a usable skip");
+                            splat(ops, &body, w.name(), &w.captures(), pool, other, unalign);
+                            copied = Some(body.aligned);
+                            // The value loaded from or stored into an upvalue, into its cell too.
+                            if let Some(CellOp::Store(cell)) = cell_op(&**w) {
+                                dynasm!(ops
+                                    ; .arch x64
+                                    ; mov QWORD [rbp + cell_disp(cell)], Rq(WINDOW_REGS[skip])
+                                );
                             }
                         }
                         // No stencil to copy: call the op's body on the stack.
                         None => {
-                            let stores = alloc.flush();
-                            let counted = window_count!(self.jctx, ops, stores);
-                            window_dump!(self.jctx, "      no stencil: flush {}, then call window_interp{counted}", emits_line(&stores));
-                            for emit in stores {
-                                emit_window_move(ops, emit, offset.get());
-                            }
+                            window_dump!(self.jctx, "      no stencil: call window_interp");
                             let (op, vtable) = (Rc::as_ptr(w) as *const dyn Window).to_raw_parts();
                             let vtable: *const () = unsafe { core::mem::transmute(vtable) };
                             dynasm!(ops
@@ -4219,10 +4119,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // jump. See Note [Thunk stitching]. A trip always exits. See Note
                     // [Watched tables].
                     if matches!(res, Residual::Thunk(_)) {
-                        self.jctx.region_sites.push((id, off, ops.offset().0, alloc.cache().clone()));
+                        self.jctx.region_sites.push((id, off, ops.offset().0, placed.window.clone()));
                         ops.extend(&NOP5);
                     }
-                    let stores = alloc.stores();
+                    let stores = placed.out[0].clone();
                     let counted = window_count!(self.jctx, ops, stores);
                     window_dump!(self.jctx, "      exit after {}{counted}", emits_line(&stores));
                     // See Note [Snapshots].
@@ -4264,7 +4164,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 offset.set(offset_past(call, offset.get()));
                 pool.deepest = pool.deepest.max(depth.get());
             }
-            window_dump!(self.jctx, "      window {}", alloc.cache());
         }
 
         (entry, successor)
