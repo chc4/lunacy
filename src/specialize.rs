@@ -8741,6 +8741,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // See Note [Edge counts].
         #[cfg(feature = "jit")]
         let (mut from, mut count_by) = (id, 1);
+        // The gas last reported low. Only JIT code spends gas, so between its runs the gas stays
+        // where it was, and is reported once.
+        let mut reported = None;
         debug!("run");
         // Republish on entry: `state` was moved into this frame (the caller's pointer is now
         // stale) and a JIT block can call a native before the first safepoint. See Note
@@ -8870,7 +8873,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 (id, off) = (self.unwind(owner, &mut state), 0);
                 continue;
             }
-            if state.gas > 0 && state.gas < 100 {
+            if state.gas > 0 && state.gas < 100 && reported != Some(state.gas) {
+                reported = Some(state.gas);
                 let res = &self.blocks[id.0].instructions[off];
                 println!("low gas {} at {id:?} {off} {res:?}", state.gas);
             }

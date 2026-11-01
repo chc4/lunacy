@@ -66,11 +66,6 @@ pub struct Block {
     pub clobbers: Vec<(usize, Slots)>,
     /// The class of each slot's value at the block's start, if its context knows one.
     pub classes: Vec<Option<u32>>,
-    /// The events whose ops take or give their slots' values unboxed, by index. See Note [Window
-    /// forms].
-    pub unboxed: Vec<usize>,
-    /// The events whose ops take or give their slots' values in either form, by index.
-    pub either: Vec<usize>,
     /// The index of each residual's first event, then the block's event count: a residual's events
     /// run up to the next one's first.
     pub firsts: Vec<usize>,
@@ -274,37 +269,22 @@ impl Policy {
 // register from the block's start, a copy of the value the jump has. The JIT's
 // window names values the same way, from the same classes and copies.
 
-// Note [Window forms]
-// ~~~~~~~~~~~~~~~~~~~
-// A register holds its value boxed, or unboxed in its paired XMM register (Note
-// [Unboxed doubles]). Each op takes and gives its operands in forms of its own,
-// and a copy in either. A value is unboxed if an op takes or gives it unboxed and
-// none boxed, and boxed otherwise: a block's entry window holds its values in
-// those forms, and code generation converts a value where an op takes it in the
-// other.
-
 // Note [Window liveness]
 // ~~~~~~~~~~~~~~~~~~~~~~
-// A value is live where a register must hold it: along each line it is on,
-// from where a register first holds it to its last use there. An op's output is
-// in a register from just after the op, and a value a trace's line starts with
-// from the line's start; a value a flush or a cell's setting starts is in its
-// slot's stack home until a use loads it. A use is a read of a slot naming the
-// value; a store of the window, at an exit, a thunk or a flush, while a slot
-// naming it may be dirty, written since the last flush along some path, as the
-// store reads it from its register; an edge leaving its line into a block a slot
-// naming it is live into; and its line's jump into a cold path that uses it. The
-// region's entry may be entered with slots dirty, as the window of a thunk linked
-// into it has them (Note [Thunk stitching]). A loop's header uses the values its
-// back edges bring written whose stack homes it observes, so that they are
-// carried round dirty. A block has dirty only the slots its trace names values
-// for: no register holds the others there, so an edge into it stores their dirty
-// values. A spilled value's slot is clean from the value's start, where it is
-// stored (Note [Window planning]). A slot is live into a block if the value naming it at the block's start
-// is used there or after along its trace, so liveness crosses from one trace to
-// another only by the edges between them, each a copy of the values on its two
-// sides. Two values interfere where they are live at the same place on a line
-// (Note [Window planning]).
+// A value's uses along each line it is on are where keeping it in a register
+// pays: a read of a slot naming the value, which keeping it saves a load; a store
+// of the window, at an exit, a thunk or a flush, while a slot naming it may be
+// dirty, written since the last flush along some path, as the store reads it
+// from its register; an edge leaving its line into a block a slot naming it is
+// live into; and its line's jump into a cold path that uses it. The region's
+// entry may be entered with slots dirty, as the window of a thunk linked into it
+// has them (Note [Thunk stitching]). A loop's header uses the values its back
+// edges bring written whose stack homes it observes, so that they are carried
+// round dirty. A block has dirty only the slots its trace names values for: no
+// register holds the others there, so an edge into it stores their dirty values.
+// A slot is live into a block if the value naming it at the block's start is
+// used there or after along its trace, so liveness crosses from one trace to
+// another only by the edges between them.
 //
 // A slot's stack home is observed from a block's start if something may read it
 // before the slot is written: a read of the slot, a store of the window, an op
@@ -318,8 +298,6 @@ impl Policy {
 /// use].
 #[derive(Default)]
 pub struct Hint {
-    /// The window register it is kept in.
-    pub register: Cell<Option<usize>>,
     /// Whether a block the hot path reaches it from writes it, so that it comes in dirty.
     pub written: Cell<bool>,
 }
@@ -348,72 +326,21 @@ pub struct HotPath {
     /// The index of each block's last jump to the block it goes on into.
     pub ends: Vec<Option<usize>>,
     pub future: Vec<FutureUse>,
-    /// The slots each block may come into written along the hot path.
-    pub dirty: Vec<Slots>,
     pub numbers: Vec<Vec<Number>>,
-    /// Each value read along its trace, by its number, and where along it it is live.
-    pub live: HashMap<u32, Live, FxBuildHasher>,
-    /// Where each value is read along its trace, as places in the trace and residuals there, in
-    /// order: the trace's end too, if the block it goes on into reads the value.
-    pub reads: HashMap<u32, Vec<(usize, usize)>, FxBuildHasher>,
-    /// The slots each block may be entered with written since the last flush, along any edge.
+    /// The slots each block may be entered with written since the last flush, along any edge, of
+    /// those its trace names values for. See Note [Window liveness].
     pub stale: Vec<Slots>,
     /// The slots whose stack homes each block may read from its start before it writes them. See
     /// Note [Window liveness].
     pub observed: Vec<Slots>,
-    /// The values held unboxed, by number. See Note [Window forms].
-    pub unboxed: HashSet<u32, FxBuildHasher>,
     /// The slots dead at the start of each block's residuals: the block writes them before
     /// anything may observe their stack homes. See Note [Window liveness].
     pub kills: Vec<Vec<Slots>>,
-    /// Where each value is live, by its number: a range along each line it is on. See Note [Window
-    /// liveness].
-    pub ranges: HashMap<u32, SmallVec<[Range; 1]>, FxBuildHasher>,
-    /// Each copy an edge leaving its line makes: the values on either side, and how often the edge
-    /// runs.
-    pub pairs: Vec<(u32, u32, u64)>,
-    /// How often each value is read or made: each read and its start, as often as its block runs.
-    pub spill_weights: HashMap<u32, u64, FxBuildHasher>,
-}
-
-/// Where along a line of events a value is live, as places on the line: a block's place on it,
-/// and a half residual, `2 * r` before residual `r` and `2 * r + 1` after it. A trace's line is the
-/// trace's index, and a block's cold path the count of traces and the block's index. See Note
-/// [Window liveness].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Range {
-    pub line: usize,
-    pub from: (usize, usize),
-    pub to: (usize, usize),
-}
-
-impl Range {
-    /// Whether two values are live at the same time.
-    pub fn overlaps(self, other: Range) -> bool {
-        self.line == other.line && self.from <= other.to && other.from <= self.to
-    }
-
-    /// Whether the value is live before and after residual `residual` of the block at `place` on
-    /// its line.
-    pub fn across(self, line: usize, place: usize, residual: usize) -> bool {
-        self.line == line && self.from <= (place, 2 * residual) && (place, 2 * residual + 1) <= self.to
-    }
-}
-
-/// Where along its trace a value is live: from the residual making it to its last read, as places
-/// in the trace and residuals there.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Live {
-    pub trace: usize,
-    pub from: (usize, usize),
-    pub to: (usize, usize),
-}
-
-impl Live {
-    /// Whether two values are live at the same time.
-    pub fn overlaps(self, other: Live) -> bool {
-        self.trace == other.trace && self.from <= other.to && other.from <= self.to
-    }
+    /// Each value's uses along each line it is on, by its number and the line, in order, as places
+    /// on the line: a block's place on it, and a half residual, `2 * r` before residual `r` and
+    /// `2 * r + 1` after it. A trace's line is the trace's index, and a block's cold path the count
+    /// of traces and the block's index. See Note [Window liveness].
+    pub uses: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
 }
 
 /// A run of events along which slots name values, one after another. See Note [Value numbering].
@@ -705,47 +632,13 @@ ascent::ascent! {
     joined(*ours, *theirs) <-- entered_once(n, b, i), segment(n, slot, 0, _, ours), segment(b, slot, start, last, theirs), if start <= i && i <= last;
     value(*output, *first) <-- joined(output, input), value(input, first);
     value(*input, *first) <-- joined(output, input), value(output, first);
-    // Where each value starts along its trace, and where it is read there: at a read of a slot
-    // naming it, and at the trace's end if the block the trace goes on into is entered with a slot
-    // naming it there.
-    relation born(u32, usize, (usize, usize));
-    born(*value, *t, *from) <-- begins(line, _, from, value), if let Line::Trace(t) = line;
-    relation read_at(u32, usize, (usize, usize));
-    read_at(*value, *t, (*k, *i)) <-- trace(t, k, b), read(b, i, slot), limit(b, l), if i < l, segment(b, slot, first, last, value), if first <= i && i <= last;
-    read_at(*value, *t, (*k, *e)) <-- trace(t, k, b), !step(b, _), next(b, n), end(b, e), future_read(n, reads),
-        segment(b, slot, first, last, value), if first <= e && e <= last && reads.contains(*slot);
-    // A loop's header is entered with the values its back edges bring written too.
-    read_at(*value, *t, (*k, *e)) <-- trace(t, k, b), !step(b, _), next(b, n), header(n), end(b, e), future_use(n, uses), dirty_in(n, written),
-        segment(b, slot, first, last, value), if first <= e && e <= last && uses.contains(*slot) && written.contains(*slot);
-
     // The slots that may be written since the last flush at each block's start, along any edge
     // into it. See Note [Window liveness].
     relation final_flush(BlockId, usize);
     final_flush(*b, f) <-- flush(b, _), agg f = max(i) in flush(b, i);
-    // A spilled value is stored where it leaves the registers, so its slot is clean from its start.
-    // Each value's form, by its number. See Note [Window forms].
-    relation unboxed_event(BlockId, usize);
-    relation either_event(BlockId, usize);
-    relation read_access(BlockId, usize, u32);
-    read_access(*b, *i, *v) <-- read(b, i, slot), segment(b, slot, first, last, v), if first <= i && i <= last;
-    relation access(BlockId, usize, u32);
-    access(*b, *i, *v) <-- read_access(b, i, v);
-    access(*b, *i, *v) <-- write(b, i, slot), let after = *i + 1, segment(b, slot, after, _, v);
-    relation boxed_value(u32);
-    boxed_value(*first) <-- access(b, i, v), !unboxed_event(b, i), !either_event(b, i), value(v, ?Dual(first));
-    relation unboxed_value(u32);
-    unboxed_value(*first) <-- access(b, i, v), unboxed_event(b, i), value(v, ?Dual(first)), !boxed_value(first);
-    relation spill(u32);
-    relation spilled(u32);
-    spilled(*value) <-- value(value, ?Dual(first)), spill(first);
-    relation spilled_write(BlockId, usize, usize);
-    spilled_write(*b, *i, *slot) <-- write(b, i, slot), let after = *i + 1, segment(b, slot, after, _, value), spilled(value);
-    lattice spilled_start(BlockId, Slots);
-    spilled_start(*b, Slots::default()) <-- events(b, _);
-    spilled_start(*b, Slots::of(*slot)) <-- segment(b, slot, 0, _, value), spilled(value);
     lattice dirty_end(BlockId, Slots);
-    dirty_end(*b, Slots::of(*slot)) <-- write(b, i, slot), !spilled_write(b, i, slot), final_flush(b, f), if i > f;
-    dirty_end(*b, Slots::of(*slot)) <-- write(b, i, slot), !spilled_write(b, i, slot), !final_flush(b, _);
+    dirty_end(*b, Slots::of(*slot)) <-- write(b, i, slot), final_flush(b, f), if i > f;
+    dirty_end(*b, Slots::of(*slot)) <-- write(b, _, slot), !final_flush(b, _);
     dirty_end(*b, *slots) <-- dirty_start(b, slots), !final_flush(b, _);
     lattice dirty_reaching(BlockId, Slots);
     dirty_reaching(*n, *slots) <-- edge(b, n, _), dirty_end(b, slots);
@@ -756,8 +649,7 @@ ascent::ascent! {
     lattice traced_slots(usize, Slots);
     traced_slots(*t, Slots::of(*slot)) <-- traced(t, slot);
     lattice dirty_start(BlockId, Slots);
-    dirty_start(*b, both) <-- dirty_reaching(b, slots), trace(t, _, b), traced_slots(t, named), spilled_start(b, stored),
-        let both = { let mut both = slots.without(stored); both.intersect(named); both };
+    dirty_start(*b, both) <-- dirty_reaching(b, slots), trace(t, _, b), traced_slots(t, named), let both = { let mut both = *slots; both.intersect(named); both };
 
     // The slots whose stack homes may be read from each block's start before they are written.
     // See Note [Window liveness].
@@ -805,8 +697,8 @@ ascent::ascent! {
     relation last_flush_before(BlockId, usize, usize);
     last_flush_before(*b, *i, f) <-- stores(b, i), agg f = max(j) in flush_before(b, i, j);
     relation dirty_at(BlockId, usize, usize);
-    dirty_at(*b, *i, *slot) <-- stores(b, i), write(b, j, slot), if j < i, !spilled_write(b, j, slot), last_flush_before(b, i, f), if j > f;
-    dirty_at(*b, *i, *slot) <-- stores(b, i), write(b, j, slot), if j < i, !spilled_write(b, j, slot), !flush_before(b, i, _);
+    dirty_at(*b, *i, *slot) <-- stores(b, i), write(b, j, slot), if j < i, last_flush_before(b, i, f), if j > f;
+    dirty_at(*b, *i, *slot) <-- stores(b, i), write(b, j, slot), if j < i, !flush_before(b, i, _);
     dirty_at(*b, *i, slot) <-- stores(b, i), !flush_before(b, i, _), dirty_start(b, slots), for slot in slots.iter();
     // An edge leaving its block's line: any but the jump into the next block of its trace.
     relation crossing(BlockId, usize, BlockId);
@@ -832,13 +724,6 @@ ascent::ascent! {
     // so that the back edges carry them dirty, and the edges into the loop pay for them instead.
     used(*value, line, (*k, 0)) <-- header(h), trace(t, k, h), let line = Line::Trace(*t), dirty_in(h, written), observed(h, seen),
         segment(h, slot, 0, _, value), if written.contains(*slot) && seen.contains(*slot);
-    // The values on either side of an edge leaving its line, for each slot live into its target: a
-    // copy the edge makes, as often as the edge runs.
-    relation pair(u32, u32, u64);
-    pair(*from, *to, *w) <-- handed(line, slot, at), if let Line::Trace(t) = line, trace(t, k, b), if *k == at.0, step(b, n), edge(b, n, w),
-        segment(b, slot, first, last, from), if *first <= at.1 && at.1 <= *last, segment(n, slot, 0, _, to);
-    pair(*from, *to, *w) <-- crossing(b, i, t), live_into(t, slot), edge(b, t, w),
-        segment(b, slot, first, last, from), if first <= i && i <= last, segment(t, slot, 0, _, to);
 }
 
 // The values a window or emitted op makes that the residual after it along its line reads, which
@@ -966,9 +851,8 @@ impl Region {
     }
 
     /// The hot path through `traces`, and each block's future use along it, the region entered with
-    /// the slots `entering` dirty, and the values of `spilled` in their stack homes. See Note
-    /// [Future use].
-    pub fn hot_path(&self, traces: &[Vec<usize>], entering: &Slots, spilled: &[u32]) -> HotPath {
+    /// the slots `entering` dirty. See Note [Future use].
+    pub fn hot_path(&self, traces: &[Vec<usize>], entering: &Slots) -> HotPath {
         let n = self.blocks.len();
         let id = |b: usize| BlockId(self.blocks[b].id);
         let index: HashMap<BlockId, usize, FxBuildHasher> = (0..n).map(|b| (id(b), b)).collect();
@@ -991,9 +875,7 @@ impl Region {
             program.copy.extend(block.copies.iter().map(|&(at, from, to)| (id(b), at, from, to)));
             program.clobber.extend(block.clobbers.iter().map(|&(at, slots)| (id(b), at, slots)));
             program.class.extend(block.classes.iter().enumerate().filter_map(|(slot, class)| Some((id(b), slot, (*class)?))));
-            program.unboxed_event.extend(block.unboxed.iter().map(|&i| (id(b), i)));
             program.residual_start.extend(block.firsts[..block.firsts.len() - 1].iter().enumerate().map(|(r, &first)| (id(b), r, first)));
-            program.either_event.extend(block.either.iter().map(|&i| (id(b), i)));
         }
         for (t, trace) in traces.iter().enumerate() {
             program.trace.extend(trace.iter().enumerate().map(|(at, &b)| (t, at, id(b))));
@@ -1001,7 +883,6 @@ impl Region {
         program.header.extend(self.loop_headers().map(|b| (id(b),)));
         program.entering.push((id(0), *entering));
         program.entry.push((id(0),));
-        program.spill.extend(spilled.iter().map(|&value| (value,)));
         NEXT_VALUE.with(|next| next.set(0));
         program.run();
         assert_eq!(NEXT_VALUE.with(Cell::get) as usize, program.begins.len(), "a value numbered more than once");
@@ -1055,35 +936,7 @@ impl Region {
         for block in &mut numbers {
             block.sort_unstable_by_key(|number| (number.slot, number.start));
         }
-        // Each place in a trace by the residual its event is of, so that an op's inputs are live at
-        // the same time as its outputs.
-        let residual = |trace: usize, (k, event): (usize, usize)| {
-            let firsts = &self.blocks[traces[trace][k]].firsts;
-            (k, firsts[..firsts.len() - 1].partition_point(|&first| first <= event).saturating_sub(1))
-        };
-        let mut live: HashMap<u32, Live, FxBuildHasher> = HashMap::default();
-        let mut reads: HashMap<u32, Vec<(usize, usize)>, FxBuildHasher> = HashMap::default();
-        for &(value, trace, at) in &program.read_at {
-            let at = residual(trace, at);
-            let entry = live.entry(first_of[&value]).or_insert(Live { trace, from: at, to: at });
-            entry.to = entry.to.max(at);
-            reads.entry(first_of[&value]).or_default().push(at);
-        }
-        for at in reads.values_mut() {
-            at.sort_unstable();
-            at.dedup();
-        }
-        // A value starts at the event after the one making it, which is of the residual making it.
-        for &(value, trace, (k, event)) in &program.born {
-            if let Some(entry) = live.get_mut(&first_of[&value]) {
-                entry.from = entry.from.min(residual(trace, (k, event.saturating_sub(1))));
-            }
-        }
-        // Each value's range along each line it is on, from where a register first holds it, or its
-        // first use if that is sooner, to its last use. An op's output is in a register just after
-        // the op, used or not, and a value a line starts with is in one from the line's start if
-        // it is used. A value a flush or a cell an op sets starts is in its slot's stack home until
-        // its first use loads it.
+        // Each value's uses along each line it is on, at the half residual before each.
         let line_of = |line: &Line| match line {
             Line::Trace(t) => *t,
             Line::Cold(b) => traces.len() + index[b],
@@ -1092,69 +945,26 @@ impl Region {
             Line::Trace(t) => traces[*t][k],
             Line::Cold(b) => index[b],
         };
-        // The half residual before the residual of event `event` of block `b`, or past its last.
         let before = |b: usize, event: usize| {
             let firsts = &self.blocks[b].firsts;
             let count = firsts.len() - 1;
             2 * if event >= self.blocks[b].events.len() { count } else { firsts[..count].partition_point(|&first| first <= event) - 1 }
         };
-        #[derive(Default)]
-        struct Span {
-            held: Option<(usize, usize)>,
-            made: bool,
-            first: Option<(usize, usize)>,
-            last: Option<(usize, usize)>,
-        }
-        let firsts: HashMap<Line, (usize, usize), FxBuildHasher> = program.bounds.iter().map(|&(line, first, _)| (line, first)).collect();
-        let mut spans: HashMap<(u32, usize), Span, FxBuildHasher> = HashMap::default();
-        let mut spill_weights: HashMap<u32, u64, FxBuildHasher> = HashMap::default();
-        let handed: HashSet<(Line, usize, (usize, usize)), FxBuildHasher> = program.handed.iter().map(|&(line, slot, (k, e))| (line, slot, (k, e + 1))).collect();
-        for &(line, slot, (k, event), value) in &program.valued {
-            let b = block_on(&line, k);
-            let value = first_of[&value];
-            let span = spans.entry((value, line_of(&line))).or_default();
-            let held = if firsts[&line] == (k, event) {
-                // A trace's line starts before its first block's first residual, which may have
-                // no events.
-                (k, if matches!(line, Line::Trace(_)) { 0 } else { before(b, event) })
-            } else if handed.contains(&(line, slot, (k, event))) {
-                (k + 1, 0)
-            } else if self.blocks[b].events[event - 1] == Event::Write(slot) {
-                *spill_weights.entry(value).or_default() += self.blocks[b].weight;
-                span.made = true;
-                (k, before(b, event - 1) + 1)
-            } else {
-                continue;
-            };
-            span.held = Some(span.held.map_or(held, |at| at.min(held)));
-        }
+        let mut uses: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher> = HashMap::default();
         for &(value, line, (k, event)) in &program.used {
-            let b = block_on(&line, k);
-            let value = first_of[&value];
-            let at = (k, before(b, event));
-            let span = spans.entry((value, line_of(&line))).or_default();
-            span.first = Some(span.first.map_or(at, |first| first.min(at)));
-            span.last = Some(span.last.map_or(at, |last| last.max(at)));
+            uses.entry((first_of[&value], line_of(&line))).or_default().push((k, before(block_on(&line, k), event)));
         }
-        // A spilled value is loaded where it is read: a store of the window finds its slot clean.
-        for &(b, _, value) in &program.read_access {
-            *spill_weights.entry(first_of[&value]).or_default() += self.blocks[index[&b]].weight;
+        for places in uses.values_mut() {
+            places.sort_unstable();
+            places.dedup();
         }
-        let mut ranges: HashMap<u32, SmallVec<[Range; 1]>, FxBuildHasher> = HashMap::default();
-        for ((value, line), span) in spans {
-            let Some(from) = span.held.into_iter().chain(span.first).min() else { continue };
-            let Some(to) = span.last.into_iter().chain(span.made.then_some(from)).max() else { continue };
-            ranges.entry(value).or_default().push(Range { line, from, to });
-        }
-        let pairs = program.pair.iter().map(|&(from, to, weight)| (first_of[&from], first_of[&to], weight)).collect();
         let stale = by_block(&program.dirty_start);
         let observed = by_block(&program.observed);
-        let unboxed = program.unboxed_value.iter().map(|&(value,)| value).collect();
         let mut kills: Vec<Vec<Slots>> = self.blocks.iter().map(|block| vec![Slots::default(); block.firsts.len() - 1]).collect();
         for &(b, r, slots) in &program.killed {
             kills[index[&b]][r] = slots;
         }
-        HotPath { next, ends, future, dirty, numbers, live, reads, stale, observed, unboxed, kills, ranges, pairs, spill_weights }
+        HotPath { next, ends, future, numbers, stale, observed, kills, uses }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest
@@ -1323,7 +1133,7 @@ pub(crate) mod tests {
         let r = region(&[&[R(1), E(1)], &[R(2), W(1), Event::Exit(slots(&[8])), F, R(3)]], &[]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0, 1]]);
-        let future = r.hot_path(&traces, &Slots::default(), &[]).future;
+        let future = r.hot_path(&traces, &Slots::default()).future;
         assert_eq!(future[1].uses, slots(&[1, 2, 8]));
         assert_eq!(future[1].reads, slots(&[2, 8]));
         assert_eq!(future[0].uses, slots(&[1, 2, 8]));
@@ -1344,12 +1154,12 @@ pub(crate) mod tests {
     fn a_value_written_round_a_loop_comes_in_written() {
         // 0 enters the loop 1 -> 2 -> 3 -> 1: 1 reads 3, 2 reads 5, and 3 writes 5.
         let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), E(1)]], &[]);
-        let future = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default(), &[]).future;
+        let future = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).future;
         assert_eq!(future[1].uses, slots(&[3, 5]));
         assert!(hint(&future, 1, 5).written.get());
         assert!(!hint(&future, 1, 3).written.get());
         let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), F, E(1)]], &[]);
-        let future = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default(), &[]).future;
+        let future = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).future;
         assert!(!hint(&future, 1, 5).written.get());
     }
 
@@ -1359,7 +1169,7 @@ pub(crate) mod tests {
     fn a_slot_overwritten_round_a_loop_comes_in_written() {
         // 0 enters the loop 1 -> 2 -> 1: 1 writes 5 then reads 2, 2 reads 5.
         let r = region(&[&[E(1)], &[W(5), R(2), E(2)], &[R(5), E(1)]], &[]);
-        let future = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default(), &[]).future;
+        let future = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).future;
         assert_eq!(future[1].uses, slots(&[2, 5]));
         assert_eq!(future[1].reads, slots(&[2]));
         assert_eq!(future[2].reads, slots(&[2, 5]));
@@ -1376,7 +1186,7 @@ pub(crate) mod tests {
         let r = region(&[&[R(0), W(1), E(1)], &[R(0), R(1), R(2)]], &[]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0, 1]]);
-        let numbers = r.hot_path(&traces, &Slots::default(), &[]).numbers;
+        let numbers = r.hot_path(&traces, &Slots::default()).numbers;
         let value = |b: usize, slot: usize, start: usize| {
             numbers[b].iter().find(|number| number.slot == slot && number.start == start).expect("a value").value
         };
@@ -1386,7 +1196,7 @@ pub(crate) mod tests {
         assert_ne!(value(0, 1, 0), value(0, 1, 2));
         // A slot a block writes before going on enters the next with the written value alone.
         let r = region(&[&[R(0), W(0), E(1)], &[R(0)]], &[]);
-        let numbers = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default(), &[]).numbers;
+        let numbers = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).numbers;
         let entry: Vec<u32> = numbers[1].iter().filter(|number| number.slot == 0 && number.start == 0).map(|number| number.value).collect();
         let written = numbers[0].iter().find(|number| number.slot == 0 && number.start == 2).expect("the written value").value;
         assert_eq!(entry, vec![written]);
@@ -1394,7 +1204,7 @@ pub(crate) mod tests {
         // write after a block's jump into the next renames its slot on its cold path alone.
         let r = region(&[&[R(0), E(1), W(1)], &[]], &[]);
         assert_eq!(r.traces(Policy::Unidirectional), vec![vec![0, 1]]);
-        let numbers = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default(), &[]).numbers;
+        let numbers = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).numbers;
         let value = |b: usize, slot: usize, start: usize| {
             numbers[b].iter().find(|number| number.slot == slot && number.start == start).expect("a value").value
         };
@@ -1419,7 +1229,7 @@ pub(crate) mod tests {
     fn future_use_goes_round_a_split_loop() {
         // 0 -> 1 -> 2 -> 1, and 2 out to 3, colder.
         let r = region(&[&[E(1)], &[R(5), E(2)], &[R(6), E(1), E(3)], &[R(7)]], &[(3, 50)]);
-        let future = r.hot_path(&[vec![0, 1], vec![2], vec![3]], &Slots::default(), &[]).future;
+        let future = r.hot_path(&[vec![0, 1], vec![2], vec![3]], &Slots::default()).future;
         assert_eq!(future[0].uses, slots(&[5, 6]));
         assert_eq!(future[2].uses, slots(&[5, 6]));
         // Each value has one hint all the way round the loop, across both traces.
@@ -1435,7 +1245,7 @@ pub(crate) mod tests {
         let r = region(&[&[E(1), R(9), E(2)], &[R(4)], &[]], &[(2, 50)]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces[0], vec![0, 1]);
-        assert_eq!(r.hot_path(&traces, &Slots::default(), &[]).future[0].uses, slots(&[4]));
+        assert_eq!(r.hot_path(&traces, &Slots::default()).future[0].uses, slots(&[4]));
     }
 
     /// An edge back that didn't run recently enters no loop's header.
@@ -1576,7 +1386,7 @@ pub(crate) mod tests {
                 black_box(r.loop_headers().count());
             });
             let future_time = time(&mut || {
-                black_box(r.hot_path(&traces, &Slots::default(), &[]));
+                black_box(r.hot_path(&traces, &Slots::default()));
             });
             let visiting_time = time(&mut || {
                 black_box(r.visiting_order(&traces).count());
