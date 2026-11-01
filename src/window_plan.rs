@@ -113,7 +113,7 @@ enum Node {
 /// the op can run wherever that operand's value is. See Note [Window planning].
 fn alone(op: &Framed) -> Option<usize> {
     let Op::Window(w) = op.op else { return None };
-    let mut run = (0..op.slots().len()).filter(|&i| w.pins().in_run(i));
+    let mut run = (0..op.slots().len()).filter(|i| !w.accumulated().contains(i));
     let i = run.next()?;
     let access = op.op.accesses()[i];
     (run.next().is_none() && !(access.reads() && access.writes())).then_some(i)
@@ -241,18 +241,14 @@ fn color(
     let skips = runs(region, traces, &hots, hot, steps, entered);
     let skip = |b: usize, off: usize| skips[&(b, off)];
     let contains = |range: &Range, line: usize, place: (usize, usize)| range.line == line && range.from <= place && place <= range.to;
-    // The operand of a window op that is its run alone, and its value, if that has a register, and,
-    // if an output is tied to it, dies at the op, which overwrites its register.
+    // The operand of a window op that is its run alone, and its value, if that has a register.
     let alone_value = |b: usize, off: usize, spilled: &HashSet<u32, FxBuildHasher>| {
         let Step::Window(op, _) = &steps[b][off] else { return None };
         let i = alone(op)?;
         let firsts = &region.blocks[b].firsts;
         let event = if op.op.accesses()[i].writes() { firsts[off + 1] } else { firsts[off] };
         let value = at(b, event).value(op.slots()[i])?;
-        let ranges = hot.ranges.get(&value)?;
-        let tied = matches!(op.op, Op::Window(w) if !w.pins().tied.is_empty());
-        let dies = ranges.iter().all(|range| range.line != line(b, off) || range.to <= (places[b].1, 2 * off));
-        (!spilled.contains(&value) && (!tied || dies)).then_some((i, value))
+        (hot.ranges.contains_key(&value) && !spilled.contains(&value)).then_some((i, value))
     };
 
     let mut nodes: Vec<Node> = (0..WINDOW).map(Node::Register).collect();
@@ -320,7 +316,7 @@ fn color(
             let Step::Window(op, _) = step else { continue };
             let Op::Window(w) = op.op else { continue };
             for (i, &slot) in op.slots().iter().enumerate() {
-                if !op.op.accesses()[i].reads() || !w.pins().accumulated.contains(&i) {
+                if !op.op.accesses()[i].reads() || !w.accumulated().contains(&i) {
                     continue;
                 }
                 if let Some(value) = at(b, firsts[off]).value(slot).filter(|value| hot.ranges.contains_key(value) && !spilled.contains(value)) {
@@ -409,13 +405,7 @@ fn color(
                     graph.add_edge(id[&Node::Value(value)], reg);
                 }
             }
-            let pins = match op.op {
-                Op::Window(w) => w.pins(),
-                Op::Emitted(_) => crate::window::Pins::NONE,
-            };
-            // A free op's run operand, and the outputs tied to it, are wherever the coloring puts
-            // the operand's value.
-            let fixed = |i: usize| free.is_none_or(|(alone, _)| alone != i && !pins.tied.contains(&i));
+            let fixed = |i: usize| free.is_none_or(|(alone, _)| alone != i);
             let regs = op.run(skip(b, off));
             let (slots, accesses) = (op.slots(), op.op.accesses());
             let input = |i: usize| at(b, firsts[off]).value(slots[i]);
@@ -432,13 +422,10 @@ fn color(
                     }
                 }
             }
-            for (i, (&slot, access)) in slots.iter().zip(accesses).enumerate() {
+            for (i, (&slot, access)) in slots.iter().zip(accesses).enumerate().filter(|&(i, _)| fixed(i)) {
                 let value = if access.writes() { at(b, firsts[off + 1]).value(slot) } else { input(i) };
-                let Some(&node) = value.and_then(|value| id.get(&Node::Value(value))) else { continue };
-                match free {
-                    Some((_, alone)) if pins.tied.contains(&i) => moves.push((weight, node, id[&Node::Value(alone)])),
-                    _ if fixed(i) => moves.push((weight, node, regs[i])),
-                    _ => {}
+                if let Some(&node) = value.and_then(|value| id.get(&Node::Value(value))) {
+                    moves.push((weight, node, regs[i]));
                 }
             }
         }
@@ -599,9 +586,6 @@ mod tests {
     windowed!(Store, [], [], |owner, state, base| (t, k, acc v) {
         core::hint::black_box((t, k, v));
     });
-    windowed!(Neg, [], [], |owner, state, base| (a, tied out d) {
-        *d = LBoxed::from_number(-crate::unchecked_unwrap(a.as_number()));
-    });
 
     /// A test emitted op, of a window op's operands and accesses.
     #[derive(Debug)]
@@ -640,11 +624,10 @@ mod tests {
     fn copy(a: usize, d: usize) -> Residual { Residual::Op(Box::new(Move::new(&[a, d]))) }
     /// The `SKIP`s `w` can run at, as there are stencils at every one.
     fn skips(w: &dyn Window) -> SmallVec<[usize; WINDOW]> {
-        (0..WINDOW).filter(|&skip| w.pins().fits(w.arity(), skip)).collect()
+        (0..WINDOW).filter(|&skip| crate::window::fits(w.accumulated(), w.arity(), skip)).collect()
     }
     fn index(t: usize, k: usize, d: usize) -> Residual { Residual::Op(Box::new(Index::new(&[t, k, d]))) }
     fn store(t: usize, k: usize, v: usize) -> Residual { Residual::Op(Box::new(Store::new(&[t, k, v]))) }
-    fn neg(a: usize, d: usize) -> Residual { Residual::Op(Box::new(Neg::new(&[a, d]))) }
     fn emitted(a: usize, b: usize, d: usize) -> Residual { Residual::Emitted(Box::new(TestEmitted(Box::new(Bin::new(&[a, b, d])), BitSet::default()))) }
     /// An emitted op taking and giving its operands unboxed.
     fn double(a: usize, b: usize, d: usize) -> Residual { Residual::Emitted(Box::new(TestEmitted(Box::new(Bin::new(&[a, b, d])), (0..3).collect()))) }
@@ -992,7 +975,7 @@ mod tests {
                     let mut residuals: Vec<Residual> = Vec::new();
                     for _ in 0..rng.below(6) {
                         let (x, y, z) = (rng.below(6), rng.below(6), rng.below(6));
-                        residuals.push(match rng.below(12) {
+                        residuals.push(match rng.below(11) {
                             0 => bin(x, y, z),
                             1 => get(x, y),
                             2 => out(x),
@@ -1002,7 +985,6 @@ mod tests {
                             6 => index(x, y, z),
                             7 => store(x, y, z),
                             8 => double(x, y, z),
-                            10 => neg(x, y),
                             9 if rng.below(3) == 0 => Residual::Flush,
                             _ => Residual::Guard(x),
                         });

@@ -1233,10 +1233,10 @@ fn integer_op<const OP: Opcode>(l: i32, r: i32) -> Option<i32> {
 crate::window::windowed!(NumericRR, [], [OP: Opcode, LI: bool, RI: bool], |owner, state, base, tag| (lhs, rhs, out dest) {
     *dest = arith::<OP>(number::<LI>(lhs, tag), number::<RI>(rhs, tag), tag);
 });
-crate::window::windowed!(NumericKR, [k: f64], [OP: Opcode, RI: bool], |owner, state, base, tag| (rhs, tied out dest) {
+crate::window::windowed!(NumericKR, [k: f64], [OP: Opcode, RI: bool], |owner, state, base, tag| (rhs, out dest) {
     *dest = arith::<OP>(k, number::<RI>(rhs, tag), tag);
 });
-crate::window::windowed!(NumericRK, [k: f64], [OP: Opcode, LI: bool], |owner, state, base, tag| (lhs, tied out dest) {
+crate::window::windowed!(NumericRK, [k: f64], [OP: Opcode, LI: bool], |owner, state, base, tag| (lhs, out dest) {
     *dest = arith::<OP>(number::<LI>(lhs, tag), k, tag);
 });
 
@@ -1245,10 +1245,10 @@ crate::window::windowed!(NumericRK, [k: f64], [OP: Opcode, LI: bool], |owner, st
 crate::window::windowed!(NumericRRX, [], [OP: Opcode], |owner, state, base| (f64 lhs, f64 rhs, out f64 dest) {
     *dest = arith_value::<OP>(lhs, rhs);
 });
-crate::window::windowed!(NumericKRX, [k: f64], [OP: Opcode], |owner, state, base| (f64 rhs, tied out f64 dest) {
+crate::window::windowed!(NumericKRX, [k: f64], [OP: Opcode], |owner, state, base| (f64 rhs, out f64 dest) {
     *dest = arith_value::<OP>(k, rhs);
 });
-crate::window::windowed!(NumericRKX, [k: f64], [OP: Opcode], |owner, state, base| (f64 lhs, tied out f64 dest) {
+crate::window::windowed!(NumericRKX, [k: f64], [OP: Opcode], |owner, state, base| (f64 lhs, out f64 dest) {
     *dest = arith_value::<OP>(lhs, k);
 });
 impl<const OP: Opcode> crate::window::Twin for NumericRR<OP, false, false> {
@@ -1397,7 +1397,7 @@ pub fn emit_numeric(opcode: Opcode, dest: usize, lhs: usize, rhs: usize) -> impl
                 None
             } else if lk {
                 let ResumeArg::Integer(k) = (yield YieldOp::IntegerK(lhs & 0xff)) else { unreachable!() };
-                crate::window::windowed!(IntegerKR, [k: i32], [OP: Opcode], |owner, state, base, tag| (rhs, tied out dest) {
+                crate::window::windowed!(IntegerKR, [k: i32], [OP: Opcode], |owner, state, base, tag| (rhs, acc out dest) {
                     match integer_op::<OP>(k, rhs.as_int()) {
                         Some(n) => { *dest = LBoxed::from_int_tagged(n, tag); false },
                         None => { core::intrinsics::cold_path(); true },
@@ -1411,7 +1411,7 @@ pub fn emit_numeric(opcode: Opcode, dest: usize, lhs: usize, rhs: usize) -> impl
                 Some((dispatch_integer_window!(opcode, IntegerKR, (k, &[rhs, dest])), true, Some(fits)))
             } else if rk {
                 let ResumeArg::Integer(k) = (yield YieldOp::IntegerK(rhs & 0xff)) else { unreachable!() };
-                crate::window::windowed!(IntegerRK, [k: i32], [OP: Opcode], |owner, state, base, tag| (lhs, tied out dest) {
+                crate::window::windowed!(IntegerRK, [k: i32], [OP: Opcode], |owner, state, base, tag| (lhs, acc out dest) {
                     match integer_op::<OP>(lhs.as_int(), k) {
                         Some(n) => { *dest = LBoxed::from_int_tagged(n, tag); false },
                         None => { core::intrinsics::cold_path(); true },
@@ -1421,12 +1421,12 @@ pub fn emit_numeric(opcode: Opcode, dest: usize, lhs: usize, rhs: usize) -> impl
                     1
                 });
                 // MOD by a constant other than zero always fits.
-                crate::window::windowed!(ModRK, [k: i32], [], |owner, state, base, tag| (lhs, tied out dest) {
+                crate::window::windowed!(ModRK, [k: i32], [], |owner, state, base, tag| (lhs, acc out dest) {
                     *dest = LBoxed::from_int_tagged(crate::unchecked_unwrap(integer_op::<{ Opcode::MOD }>(lhs.as_int(), k)), tag);
                 });
                 // MOD by a positive power of two is a mask: floored, the remainder of a
                 // two's complement integer by 2^n is its low n bits, negative or not.
-                crate::window::windowed!(MaskRK, [mask: i32], [], |owner, state, base, tag| (lhs, tied out dest) {
+                crate::window::windowed!(MaskRK, [mask: i32], [], |owner, state, base, tag| (lhs, acc out dest) {
                     *dest = LBoxed::from_int_tagged(lhs.as_int() & mask, tag);
                 });
                 Some(match opcode == Opcode::MOD && k != 0 {
@@ -2143,7 +2143,7 @@ pub fn emit_concat(a: usize, b: usize, c: usize) -> impl Coroutine<ResumeArg, Yi
 pub fn emit_not(a: usize, b: usize) -> impl Coroutine<ResumeArg, Yield = YieldOp, Return = ResumeArg> + Clone + Unpin {
     #[coroutine]
     move |mut arg: ResumeArg| {
-        windowed!(Not, [], [], |owner, state, base| (value, tied out dest) {
+        windowed!(Not, [], [], |owner, state, base| (value, acc out dest) {
             *dest = LBoxed::from_bool(value.bits() == LBoxed::VALUE_NIL || value.bits() == LBoxed::VALUE_FALSE);
         });
         yield YieldOp::ExecWindow(Rc::new(Not::new(&[b, a])));
