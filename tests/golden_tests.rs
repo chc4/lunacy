@@ -137,11 +137,13 @@ fn run_timed(path: &Path, lua_baseline: bool) {
         run_test_file(&owned, lua_baseline);
         let _ = done.send(());
     });
+    let started = std::time::Instant::now();
     // A panic drops the sender: the test's own failure, from its thread.
     match finished.recv_timeout(std::time::Duration::from_secs(limit)) {
         Err(std::sync::mpsc::RecvTimeoutError::Timeout) => panic!("{} ran past {limit}s", path.display()),
         _ => if let Err(panic) = test.join() { std::panic::resume_unwind(panic) },
     }
+    println!("golden test took {:.3}s: {}", started.elapsed().as_secs_f64(), path.display());
 }
 
 fn run_test_file(path: &Path, lua_baseline: bool) {

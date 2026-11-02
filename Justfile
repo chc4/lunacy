@@ -133,13 +133,20 @@ trace-golden name features='check_windows':
     mv lunacy.fxt working/lunacy.fxt
     python3 tools/perfetto_summary.py working/lunacy.fxt
 
-# Profile lua_tests/<name>.lua as the golden harness runs it, built in release. The profile goes to
-# working/perf-golden-<name>.data, and its hottest symbols are printed.
-profile-golden name freq='997':
+# Profile lua_tests/<name>.lua as the golden harness runs it, built in release, or with `build`
+# `debug` as `golden` builds it. The profile goes to working/perf-golden-<name>.data, and its
+# hottest symbols are printed. A debug build keeps no frame pointers, so its stacks are unwound
+# through DWARF.
+profile-golden name freq='997' build='release':
     #!/usr/bin/env bash
     set -euo pipefail
-    bin=$({{SHARED}} cargo test --release --test golden_tests --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "golden_tests" and .executable != null) | .executable')
-    LUNACY_GOLDEN={{name}} {{SAMPLED}} perf record -F {{freq}} --call-graph fp -g -o working/perf-golden-{{name}}.data -- $bin test_golden > /dev/null 2>&1 || true
+    case "{{build}}" in
+        release) flags="--release"; graph="fp" ;;
+        debug) flags="--features gc_sanitize"; graph="dwarf,65528" ;;
+        *) echo "build is release or debug, not {{build}}"; exit 1 ;;
+    esac
+    bin=$({{SHARED}} cargo test $flags --test golden_tests --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "golden_tests" and .executable != null) | .executable')
+    LUNACY_GOLDEN={{name}} {{SAMPLED}} perf record -F {{freq}} --call-graph $graph -g -o working/perf-golden-{{name}}.data -- $bin test_golden > /dev/null 2>&1 || true
     perf report -i working/perf-golden-{{name}}.data --no-children -g none --sort sym --stdio 2>/dev/null | grep '%' | head -n 30
 
 # `trace-golden` of this checkout's lua_tests/<name>.lua at revision `ref`, from
@@ -208,6 +215,12 @@ golden-versions-rev ref +names:
 # output, in one debug build with `test`'s golden suite's features: quicker than
 # the whole suite while iterating.
 # The watchpoint tests, which need their feature (Note [Watched tables]).
+# How long each golden test takes in `golden`'s build, slowest first.
+golden-times:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    {{SHARED}} cargo test --features gc_sanitize --test golden_tests test_golden -- --nocapture | grep '^golden test took' | sort -t' ' -k4 -g -r
+
 golden-watchpoints:
     LUNACY_GOLDEN=watch,frozen,frozen_alias,unwatched,resume_trip {{SHARED}} cargo test --features "gc_sanitize watchpoints" --test golden_tests test_golden
 
