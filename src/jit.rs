@@ -4187,7 +4187,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // jump. See Note [Thunk stitching]. A trip always exits. See Note
                     // [Watched tables].
                     if matches!(res, Residual::Thunk(_)) {
-                        self.jctx.region_sites.push((id, off, ops.offset().0, placed.window.clone()));
+                        let At::Leave(window) = &placed.at else { panic!("block {}'s thunk {off} placed {:?}, not as a leave", id.0, placed.at) };
+                        self.jctx.region_sites.push((id, off, ops.offset().0, window.clone()));
                         ops.extend(&NOP5);
                     }
                     let stores = plans.snapshot(&id, off, Bail::Before).to_vec();

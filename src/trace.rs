@@ -61,9 +61,6 @@ pub struct Block {
     /// Each copy, as the index of the event writing its output, its input's slot and its output's.
     /// See Note [Value numbering].
     pub copies: Vec<(usize, usize, usize)>,
-    /// The slots whose values may change unseen after the event at each index: the homes of the
-    /// cells an op sets. See Note [Window memory].
-    pub clobbers: Vec<(usize, Slots)>,
     /// The class of each slot's value at the block's start, if its context knows one.
     pub classes: Vec<Option<u32>>,
     /// The read events of ops that take their slots' values in one form, by index, and whether
@@ -560,12 +557,10 @@ ascent::ascent! {
 
     // The values each block's slots name. See Note [Value numbering].
     relation copy(BlockId, usize, usize, usize);
-    relation clobber(BlockId, usize, Slots);
     relation class(BlockId, usize, u32);
     relation touched(BlockId, usize);
     touched(*b, *slot) <-- read(b, _, slot);
     touched(*b, *slot) <-- write(b, _, slot);
-    touched(*b, slot) <-- clobber(b, _, slots), for slot in slots.iter();
     touched(*b, slot) <-- exit(b, _, slots), for slot in slots.iter();
     // The slots naming values along a trace: those it touches, and its future use.
     relation traced(usize, usize);
@@ -574,7 +569,6 @@ ascent::ascent! {
     // The events after which a slot names a new value: after a flush every slot its trace touches.
     relation renamed(BlockId, usize, usize);
     renamed(*b, *slot, *i) <-- write(b, i, slot);
-    renamed(*b, slot, *i) <-- clobber(b, i, slots), for slot in slots.iter();
     renamed(*b, *slot, *i) <-- flush(b, i), trace(t, _, b), traced(t, slot);
     // The events before which a block's are on its trace: up to its jump into the next block of its
     // trace, or all of the trace's last block's.
@@ -680,7 +674,6 @@ ascent::ascent! {
     relation residual_start(BlockId, usize, usize);
     relation stop(BlockId, usize, usize);
     stop(*b, *i, *slot) <-- read(b, i, slot);
-    stop(*b, *i, slot) <-- clobber(b, i, slots), for slot in slots.iter();
     relation barrier(BlockId, usize);
     barrier(*b, *i) <-- reads_stack(b, i);
     barrier(*b, *i) <-- jump(b, i, _);
@@ -696,7 +689,6 @@ ascent::ascent! {
     observed(*b, Slots::of(*slot)) <-- read(b, _, slot), !writes_slot(b, slot);
     observed(*b, Slots::of(*slot)) <-- read(b, i, slot), first_write_at(b, slot, first), if i < first;
     observed(*b, Slots::every().without(written)) <-- reads_stack(b, i), written_by(b, i, written);
-    observed(*b, *slots) <-- clobber(b, _, slots);
     observed(*b, slots.without(written)) <-- jump(b, i, n), observed(n, slots), written_by(b, i, written);
     // An event that may read every slot's stack home, an exit, a bailout or a flush, and the slots
     // that may be dirty there: written before it in its block since a flush, or dirty at the
@@ -897,7 +889,6 @@ impl Region {
         for (b, block) in self.blocks.iter().enumerate() {
             program.copy.extend(block.copies.iter().map(|&(at, from, to)| (id(b), at, from, to)));
             program.read_in.extend(block.forms.iter().map(|&(at, unboxed)| (id(b), at, unboxed)));
-            program.clobber.extend(block.clobbers.iter().map(|&(at, slots)| (id(b), at, slots)));
             program.class.extend(block.classes.iter().enumerate().filter_map(|(slot, class)| Some((id(b), slot, (*class)?))));
             program.residual_start.extend(block.firsts[..block.firsts.len() - 1].iter().enumerate().map(|(r, &first)| (id(b), r, first)));
         }
