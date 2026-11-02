@@ -11,7 +11,7 @@ use crate::stack::ValueStack;
 use crate::specialize::{Block, CallEntry, CType, Context, Residual, Specializer, SubPc};
 use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, StencilError, Window, EXITS, WINDOW};
 use crate::bitset::BitSet;
-use crate::window_alloc::{Allocation, At, BlockIn, BlockOut, Contents, Emit, Inst, Input, Kind, Loc, Operand, Stack, Target, SCRATCH};
+use crate::window_alloc::{Allocation, At, Bail, Bails, BlockIn, BlockOut, Contents, Emit, Inst, Input, Kind, Loc, Operand, Stack, Target, SCRATCH};
 use crate::trace::{Block as TraceBlock, Event, Policy, Region, Slots};
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
@@ -1470,11 +1470,17 @@ impl Plans {
         self.index.get(id).map(|&b| &self.allocation.blocks[b])
     }
 
-    /// The snapshot of block `id`'s residual `off`, which bails out to the interpreter: the stores
-    /// making every slot's stack home current there.
-    fn snapshot(&self, id: &BlockId, off: usize) -> &[Emit] {
+    /// The snapshot of block `id`'s residual `off` where it bails out to the interpreter, `bail`:
+    /// the stores making every slot's stack home current there.
+    fn snapshot(&self, id: &BlockId, off: usize, bail: Bail) -> &[Emit] {
         let b = self.index[id];
-        self.allocation.snapshots.get(&(b, off)).unwrap_or_else(|| panic!("block {}'s residual {off} bails out with no snapshot: its input doesn't say it bails", id.0))
+        self.allocation.snapshots.get(&(b, off, bail)).unwrap_or_else(|| panic!("block {}'s residual {off} bails out {bail:?} with no snapshot: its input doesn't say it bails there", id.0))
+    }
+
+    /// The snapshot of a bailout from block `id`'s residual `off`, `bail`, that leaves with this
+    /// frame's base no longer in r13, where no store can be made: one with none.
+    fn no_snapshot(&self, id: &BlockId, off: usize, bail: Bail) {
+        assert!(self.snapshot(id, off, bail).is_empty(), "block {}'s residual {off} bails out {bail:?} where its frame's stack homes can't be stored", id.0);
     }
 }
 
@@ -2673,8 +2679,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 (Residual::Thunk(_) | Residual::Tripped(_), _) => Kind::Leave,
                 _ => Kind::Flush,
             };
-            // A gas check, and an unlinked patchable jump's exit, bail out. See Note [Snapshots].
-            let bails = gas_checked(residuals, off) || matches!(res, Residual::PatchableJump(_));
+            // A gas check bails out before the residual, and an unlinked patchable jump's exit
+            // after its edge. See Note [Snapshots].
+            let bails = Bails { before: gas_checked(residuals, off), after: matches!(res, Residual::PatchableJump(_)) };
             insts.push(Inst { dying, bails, kind });
         }
         insts
@@ -2909,7 +2916,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             None
         };
 
-        let emit_bailout = |ops: &mut Assembler, off| {
+        let emit_bailout = |ops: &mut Assembler, off, snapshot: &[Emit]| {
+            for &emit in snapshot {
+                emit_window_move(ops, emit, offset.get());
+            }
             if off == 0 {
                 // If we're trying to bailout from the first instruction, we
                 // need to record it as a JIT exit so that we don't try to call
@@ -2972,7 +2982,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // continues past the `Arrive` after the call (Note [Returns]).
         // `natives`: whether the callee may be a native, after which the code skips the call's
         // `Arrive` (a `LuaCall`'s is a Lua function's, which returns to the residual after it).
-        let emit_dynamic_call = |ops: &mut Assembler, off: usize, a: u16, b: u16, c: u16, helper: usize, natives: bool| {
+        let emit_dynamic_call = |ops: &mut Assembler, off: usize, a: u16, b: u16, c: u16, helper: usize, natives: bool, before: &[Emit], after: &[Emit]| {
             let ret = Location(BlockId(id.0), off + 1).pack().bits() as u64;
             dynasm!(ops
                 ; .arch x64
@@ -2992,6 +3002,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // A native's error exits as an exec's trap does. See Note [Errors].
                     ; cmp BYTE r12 => RunState.trap, 0
                     ; jz >no_trap
+                );
+                for &emit in after {
+                    emit_window_move(ops, emit, offset.get());
+                }
+                dynasm!(ops
+                    ; .arch x64
                     ; mov rax, QWORD (((-1i32 as u64) << 32 | (id.0 as u64)) as i64)
                     ; jmp =>exits[depth.get()]
                     ; no_trap:
@@ -3017,11 +3033,17 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ; call r10
                 ; mov r13, QWORD [rsp - 0]
                 ; cmp BYTE r12 => RunState.trap, 0
-                ; jnz =>exits[depth.get()]
-                ; jmp >done
+                ; jz >done
+            );
+            for &emit in after {
+                emit_window_move(ops, emit, offset.get());
+            }
+            dynasm!(ops
+                ; .arch x64
+                ; jmp =>exits[depth.get()]
                 ; bail:
             );
-            emit_bailout(ops, off);
+            emit_bailout(ops, off, before);
             dynasm!(ops
                 ; .arch x64
                 ; done:
@@ -3050,7 +3072,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 );
                 #[cfg(feature = "gas")]
                 if gas_checked(&block.instructions, off) {
-                    emit_gas_check(ops, off, block.instructions[off..].iter().take_while(|r| window(r)).count().max(1), plans.snapshot(&id, off));
+                    emit_gas_check(ops, off, block.instructions[off..].iter().take_while(|r| window(r)).count().max(1), plans.snapshot(&id, off, Bail::Before));
                 }
             }
             let counted = window_count!(self.jctx, ops, placed.before);
@@ -3203,6 +3225,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; mov al, BYTE r12 => RunState.trap
                         ; test al, al
                         ; jz >no_trap
+                    );
+                    for &emit in plans.snapshot(&id, off, Bail::After) {
+                        emit_window_move(ops, emit, offset.get());
+                    }
+                    dynasm!(ops
+                        ; .arch x64
                         //// Trap 4 so specializer can handle it
                         ; mov rax, QWORD (((-1i32 as u64) << 32 | (id.0 as u64)) as i64)
                         ; jmp =>exits[depth.get()]
@@ -3223,7 +3251,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     };
                     let code = version.and_then(|block| self.blocks[block.0].jit_info.entry);
                     match version {
-                        None => emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::lua_call as *const () as usize, false),
+                        None => emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::lua_call as *const () as usize, false, plans.snapshot(&id, off, Bail::Before), plans.snapshot(&id, off, Bail::After)),
                         Some(version) => {
                             let site = ops.offset().0;
                             if code.is_none() {
@@ -3308,6 +3336,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                 },
                             }
                             jit_note!(self.jctx, ops, "        put back the caller's frame, or unwind");
+                            plans.no_snapshot(&id, off, Bail::After);
                             dynasm!(ops
                                 ; .arch x64
                                 // A bailout in the callee: its frame's entry is written from
@@ -3334,7 +3363,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                     ; jmp >lua_call_done
                                     ; lua_call:
                                 );
-                                emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::lua_call as *const () as usize, false);
+                                emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::lua_call as *const () as usize, false, plans.snapshot(&id, off, Bail::Before), plans.snapshot(&id, off, Bail::After));
                                 dynasm!(ops
                                     ; .arch x64
                                     ; lua_call_done:
@@ -3361,7 +3390,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             ; cmp QWORD r12 => RunState.jit_depth, 0
                             ; je >entered
                         );
-                        emit_bailout(ops, off);
+                        emit_bailout(ops, off, plans.snapshot(&id, off, Bail::Before));
                         dynasm!(ops
                             ; .arch x64
                             ; entered:
@@ -3401,6 +3430,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         None => {
                             // Linked to the version's code once it has some. See Note [Call
                             // linking].
+                            plans.no_snapshot(&id, off, Bail::After);
                             self.jctx.region_tail_calls.push((*version, ops.offset().0));
                             dynasm!(ops
                                 ; .arch x64
@@ -3430,6 +3460,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; call extern (JitHelper::native_call as *const () as usize)
                         ; cmp BYTE r12 => RunState.trap, 0
                         ; jz >no_trap
+                    );
+                    for &emit in plans.snapshot(&id, off, Bail::After) {
+                        emit_window_move(ops, emit, offset.get());
+                    }
+                    dynasm!(ops
+                        ; .arch x64
                         ; mov rax, QWORD (((-1i32 as u64) << 32 | (id.0 as u64)) as i64)
                         ; jmp =>exits[depth.get()]
                         ; no_trap:
@@ -3480,6 +3516,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // It returns a `Result<usize, LBoxed>`: in al bit 0 whether it's an
                     // error, and in rdx the count or the error. An error exits as an
                     // exec's trap does. See Note [Errors].
+                    let after = plans.snapshot(&id, off, Bail::After);
                     dynasm!(ops
                         ; .arch x64
                         ; test al, 1
@@ -3488,6 +3525,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; mov rsi, rdx
                         ; mov WORD r12 => RunState.current_off, ((off + 1) as i16)
                         ; call extern (JitHelper::raise as *const () as usize)
+                    );
+                    for &emit in after {
+                        emit_window_move(ops, emit, offset.get());
+                    }
+                    dynasm!(ops
+                        ; .arch x64
                         ; mov rax, QWORD (((-1i32 as u64) << 32 | (id.0 as u64)) as i64)
                         ; jmp =>exits[depth.get()]
                         ; native_ok:
@@ -3498,6 +3541,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; mov r10, QWORD (&crate::vm::TRIPPED as *const _ as i64)
                         ; cmp BYTE [r10], 0
                         ; jz >untripped
+                    );
+                    for &emit in after {
+                        emit_window_move(ops, emit, offset.get());
+                    }
+                    dynasm!(ops
+                        ; .arch x64
                         ; mov WORD r12 => RunState.current_off, ((off + 1) as i16)
                         ; mov BYTE r12 => RunState.trap, 1
                         ; mov rax, QWORD (((-1i32 as u64) << 32 | (id.0 as u64)) as i64)
@@ -3571,6 +3620,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     emit_frame_op_owning(ops, &mut self.jctx.stencils, pool, &push, Some(2));
                     self.jctx.frame_ops.push(push);
                     jit_note!(self.jctx, ops, "        enter the callee");
+                    plans.no_snapshot(&id, off, Bail::After);
                     dynasm!(ops
                         ; .arch x64
                         ; lea rcx, r12 => RunState.vals
@@ -3601,7 +3651,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; jmp >lua_called
                         ; dynamic:
                     );
-                    emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::dynamic_call as *const () as usize, true);
+                    emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::dynamic_call as *const () as usize, true, plans.snapshot(&id, off, Bail::Before), plans.snapshot(&id, off, Bail::After));
                     dynasm!(ops
                         ; .arch x64
                         ; lua_called:
@@ -3662,7 +3712,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     for emit in moves {
                         emit_window_move(ops, emit, offset.get());
                     }
-                    let snapshot = pool.snapshot(ops, Location(id, off), depth.get(), offset.get(), plans.snapshot(&id, off).iter().copied());
+                    let snapshot = pool.snapshot(ops, Location(id, off), depth.get(), offset.get(), plans.snapshot(&id, off, Bail::After).iter().copied());
                     let exit = ops.new_dynamic_label();
                     pool.stubs.push((exit, Stub::Exit { snapshot }));
                     let at = ops.offset().0;
@@ -3848,6 +3898,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         },
                     }
                     jit_note!(self.jctx, ops, "        put back the caller's frame, or unwind");
+                    plans.no_snapshot(&id, off, Bail::After);
                     dynasm!(ops
                         ; .arch x64
                         ; cmp BYTE r12 => RunState.trap, 0
@@ -3873,7 +3924,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             ; uninline_exit:
                         );
                         depth.set(inlined);
-                        emit_bailout(ops, off);
+                        emit_bailout(ops, off, plans.snapshot(&id, off, Bail::Before));
                         depth.set(inlined - 1);
                         dynasm!(ops
                             ; .arch x64
@@ -4139,7 +4190,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         self.jctx.region_sites.push((id, off, ops.offset().0, placed.window.clone()));
                         ops.extend(&NOP5);
                     }
-                    let stores = plans.snapshot(&id, off).to_vec();
+                    let stores = plans.snapshot(&id, off, Bail::Before).to_vec();
                     let counted = window_count!(self.jctx, ops, stores);
                     window_dump!(self.jctx, "      exit after {}{counted}", emits_line(&stores));
                     // See Note [Snapshots].
@@ -4151,7 +4202,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     );
                 },
                 _ => {
-                    emit_bailout(ops, off)
+                    emit_bailout(ops, off, plans.snapshot(&id, off, Bail::Before))
                 }
             }; break; }
             if shifted.is_some() {

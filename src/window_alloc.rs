@@ -107,11 +107,37 @@ pub struct BlockIn {
 pub struct Inst {
     /// The slots whose values die at its start: nothing reads them again before they are written.
     pub dying: Slots,
-    /// Whether it may leave for the interpreter, which reads every slot's stack home: before it
-    /// runs, or for a jump after its edge's code. The allocation has a snapshot for it. A leave
-    /// always does.
-    pub bails: bool,
+    /// Where it may leave for the interpreter, which reads every slot's stack home, besides where
+    /// its kind does: a leave before it runs, a flush before and after.
+    pub bails: Bails,
     pub kind: Kind,
+}
+
+/// Where an instruction may leave for the interpreter. The allocation has a snapshot for each.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Bails {
+    /// Before it runs, the interpreter running it.
+    pub before: bool,
+    /// After it runs, the interpreter going on past it; for a jump, after its edge's code.
+    pub after: bool,
+}
+
+/// One of the places an instruction may leave for the interpreter. See [`Bails`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Bail {
+    Before,
+    After,
+}
+
+impl Inst {
+    /// Where it may leave for the interpreter, its kind's places included.
+    pub fn bails(&self) -> Bails {
+        let Bails { before, after } = self.bails;
+        Bails {
+            before: before || matches!(self.kind, Kind::Leave | Kind::Flush),
+            after: after || matches!(self.kind, Kind::Flush),
+        }
+    }
 }
 
 /// What an instruction does to the window and the stack.
@@ -290,9 +316,9 @@ pub struct Allocation {
     /// The code entering the region from the window it is entered with.
     pub entered: SmallVec<[Emit; 16]>,
     pub blocks: Vec<BlockOut>,
-    /// Each bailing instruction's snapshot, by its block and its index there: the stores that
-    /// make every slot's stack home current where it leaves for the interpreter.
-    pub snapshots: BTreeMap<(usize, usize), SmallVec<[Emit; WINDOW]>>,
+    /// Each place an instruction may leave for the interpreter, by its block, its index there and
+    /// the place: the stores that make every slot's stack home current there.
+    pub snapshots: BTreeMap<(usize, usize, Bail), SmallVec<[Emit; WINDOW]>>,
 }
 
 /// A block's allocation.
@@ -591,19 +617,20 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
             if matches!(inst.kind, Kind::Jump(_) | Kind::Leave) && !placed.before.is_empty() {
                 return Err(format!("{}: code before a jump or a leave, not on its ways out", what()));
             }
-            let bails = inst.bails || matches!(inst.kind, Kind::Leave);
-            let snapshot = allocation.snapshots.get(&(b, i));
-            if bails != snapshot.is_some() {
-                return Err(format!("{}: {} snapshot", what(), if bails { "a bailout with no" } else { "an instruction that doesn't bail with a" }));
+            let bails = inst.bails();
+            for (bail, wanted) in [(Bail::Before, bails.before), (Bail::After, bails.after)] {
+                if wanted != allocation.snapshots.contains_key(&(b, i, bail)) {
+                    return Err(format!("{}: {} {bail:?} snapshot", what(), if wanted { "a bailout with no" } else { "no bailout but a" }));
+                }
             }
             // Leaving for the interpreter, which reads every slot that isn't dead.
-            let bail = |state: &State, what: &dyn Fn() -> String| -> Result<(), String> {
+            let bail = |state: &State, bail: Bail, what: &dyn Fn() -> String| -> Result<(), String> {
                 let mut leaving = state.clone();
-                leaving.run(snapshot.expect("a snapshot"), what)?;
-                leaving.all_stored(&slots, &|| format!("{}, bailing out", what()))
+                leaving.run(&allocation.snapshots[&(b, i, bail)], what)?;
+                leaving.all_stored(&slots, &|| format!("{}, bailing out {bail:?}", what()))
             };
-            if bails && !matches!(inst.kind, Kind::Jump(_)) {
-                bail(&state, &what)?;
+            if bails.before {
+                bail(&state, Bail::Before, &what)?;
             }
             state.run(&placed.before, &what)?;
             match (&inst.kind, &placed.at) {
@@ -653,8 +680,8 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
                         let mut jumping = state.clone();
                         let what = || format!("block {b}, instruction {i}, the edge to {target:?}");
                         jumping.run(edge, &what)?;
-                        if bails {
-                            bail(&jumping, &what)?;
+                        if bails.after {
+                            bail(&jumping, Bail::After, &what)?;
                         }
                         match target {
                             &Target::Block(to) => jumping.establishes(&allocation.blocks[to].entry, &input.blocks[to].classes, &slots, &what)?,
@@ -665,6 +692,9 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
                 }
                 (Kind::Neutral, At::Nowhere) => {}
                 (kind, at) => return Err(format!("{}: {kind:?} placed {at:?}", what())),
+            }
+            if bails.after && !matches!(inst.kind, Kind::Jump(_)) {
+                bail(&state, Bail::After, &what)?;
             }
         }
     }
@@ -715,7 +745,8 @@ fn events(block: &BlockIn) -> Block {
     for inst in &block.insts {
         firsts.push(events.len());
         events.extend(inst.dying.iter().map(Event::Write));
-        if inst.bails && !matches!(inst.kind, Kind::Leave) {
+        // A leave's and a flush's own events read every stack home.
+        if inst.bails.before && !matches!(inst.kind, Kind::Leave | Kind::Flush) {
             events.push(Event::Leave);
         }
         let operands = |operands: &[Operand], events: &mut Vec<Event>, copies: &mut Vec<(usize, usize, usize)>, forms: &mut Vec<(usize, bool)>, copy: bool| {
@@ -750,6 +781,9 @@ fn events(block: &BlockIn) -> Block {
                 Target::Cold => Event::Exit(Slots::default()),
             })),
             Kind::Neutral => {}
+        }
+        if inst.bails.after && !matches!(inst.kind, Kind::Flush) {
+            events.push(Event::Leave);
         }
     }
     firsts.push(events.len());
@@ -860,7 +894,7 @@ struct Jumped {
     event: usize,
     window: Contents,
     /// Whether it may leave for the interpreter after its edge's code.
-    bails: bool,
+    after: bool,
 }
 
 /// The code of an edge from `window` into code entered with `to`. One that may leave for the
@@ -1053,11 +1087,19 @@ impl<'a> Planner<'a> {
             }
         }
         let mut emits = SmallVec::new();
-        // A value whose slot is dead from the next instruction is let go with no store.
-        let dies = self.traced.hot.kills[b].get(i + 1).copied().unwrap_or_default();
+        // A value whose slot is dead from the next instruction is let go with no store, unless
+        // this one may leave for the interpreter after it runs, which reads it.
+        let dies = match self.input.blocks[b].insts[i].bails().after {
+            true => Slots::default(),
+            false => self.traced.hot.kills[b].get(i + 1).copied().unwrap_or_default(),
+        };
         for slot in window.dirty().collect::<SmallVec<[usize; WINDOW]>>() {
             let value = window.value(slot).expect("a dirty slot's value");
-            if survives(&want, value) || rewritten.contains(slot) || dies.contains(slot) {
+            if survives(&want, value) || rewritten.contains(slot) {
+                continue;
+            }
+            if dies.contains(slot) {
+                window.slots.insert(slot, Slot::Dead);
                 continue;
             }
             emits.push(window.store(slot));
@@ -1161,7 +1203,7 @@ impl<'a> Planner<'a> {
     /// Block `b`'s allocation, entered with `entry`, its jumps to blocks of the region, and its
     /// bailing instructions' snapshots. The window's symbol table takes each value numbering run of
     /// the block as the instruction it starts in runs.
-    fn block(&self, b: usize, entry: &Contents) -> (BlockOut, Vec<Jumped>, Vec<((usize, usize), SmallVec<[Emit; WINDOW]>)>) {
+    fn block(&self, b: usize, entry: &Contents) -> (BlockOut, Vec<Jumped>, Vec<((usize, usize, Bail), SmallVec<[Emit; WINDOW]>)>) {
         let firsts = &self.traced.region.blocks[b].firsts;
         let mut runs: Vec<&Number> = self.traced.hot.numbers[b].iter().filter(|number| number.start > 0).collect();
         runs.sort_unstable_by_key(|number| number.start);
@@ -1175,12 +1217,9 @@ impl<'a> Planner<'a> {
                 window.slots.insert(slot, Slot::Dead);
             }
             let start = window.clone();
-            // A jump bailing after its edge's code has stored every dirty value there.
-            match &inst.kind {
-                Kind::Leave => snapshots.push(((b, i), start.stores())),
-                Kind::Jump(_) if inst.bails => snapshots.push(((b, i), SmallVec::new())),
-                _ if inst.bails => snapshots.push(((b, i), start.stores())),
-                _ => {}
+            let bails = inst.bails();
+            if bails.before {
+                snapshots.push(((b, i, Bail::Before), start.stores()));
             }
             let mut out = SmallVec::new();
             let mut stack = Slots::default();
@@ -1209,11 +1248,11 @@ impl<'a> Planner<'a> {
                     for (j, target) in targets.iter().enumerate() {
                         out.push(match target {
                             &Target::Block(to) => {
-                                let event = firsts[i] + inst.dying.iter().count() + usize::from(inst.bails) + j;
-                                jumped.push(Jumped { at: i, target: j, to, event, window: start.clone(), bails: inst.bails });
+                                let event = firsts[i] + inst.dying.iter().count() + usize::from(bails.before) + j;
+                                jumped.push(Jumped { at: i, target: j, to, event, window: start.clone(), after: bails.after });
                                 SmallVec::new()
                             }
-                            Target::Compiled(contents) => edge(&start, contents, inst.bails),
+                            Target::Compiled(contents) => edge(&start, contents, bails.after),
                             Target::Cold => start.stores().into_iter().collect(),
                         });
                     }
@@ -1231,6 +1270,11 @@ impl<'a> Planner<'a> {
             }
             for &(reg, slot, unboxed) in &written.outputs {
                 window.regs[reg] = if stack.contains(slot) { None } else { Some((window.value(slot).expect("an output's value"), unboxed)) };
+            }
+            // A jump bailing after its edge's code has stored every dirty value there.
+            if bails.after {
+                let stores = if matches!(inst.kind, Kind::Jump(_)) { SmallVec::new() } else { window.stores() };
+                snapshots.push(((b, i, Bail::After), stores));
             }
             insts.push(InstOut { window: start, before, at, out });
         }
@@ -1279,7 +1323,7 @@ pub fn allocate(input: &Input) -> Allocation {
     let mut blocks: Vec<BlockOut> = blocks.into_iter().map(|block| block.expect("every block in a trace")).collect();
     for (b, jump) in waiting {
         let entry = entries[jump.to].as_ref().expect("every block's entry");
-        blocks[b].insts[jump.at].out[jump.target] = edge(&jump.window, entry, jump.bails);
+        blocks[b].insts[jump.at].out[jump.target] = edge(&jump.window, entry, jump.after);
     }
     Allocation { entered: input.entered.transfer(&blocks[0].entry), blocks, snapshots }
 }
@@ -1354,7 +1398,7 @@ mod tests {
                         }
                     }
                 }
-                BlockIn { id: b, weight: 0, ran: true, weights: edges, classes: Vec::new(), insts: kinds.into_iter().map(|kind| Inst { dying: Slots::default(), bails: false, kind }).collect() }
+                BlockIn { id: b, weight: 0, ran: true, weights: edges, classes: Vec::new(), insts: kinds.into_iter().map(|kind| Inst { dying: Slots::default(), bails: Bails::default(), kind }).collect() }
             })
             .collect();
         let ins: Vec<u64> = (0..blocks.len()).map(|to| blocks.iter().flat_map(|block| block.weights.iter()).filter(|&&(t, _)| t == to).map(|&(_, w)| w).sum()).collect();
@@ -1396,7 +1440,7 @@ mod tests {
             for (i, (inst, placed)) in insts.iter().zip(&allocation.blocks[b].insts).enumerate() {
                 visit.extend(placed.before.iter().copied());
                 match &inst.kind {
-                    Kind::Leave => ran.leaves.push(allocation.snapshots[&(b, i)].to_vec()),
+                    Kind::Leave => ran.leaves.push(allocation.snapshots[&(b, i, Bail::Before)].to_vec()),
                     Kind::Jump(targets) => {
                         let taken = path.get(at + 1).and_then(|&to| targets.iter().position(|target| matches!(target, &Target::Block(t) if t == to)));
                         match taken {
@@ -1556,7 +1600,7 @@ mod tests {
             .collect();
         let mut input = region(blocks, &weights);
         for inst in input.blocks.iter_mut().flat_map(|block| block.insts.iter_mut()) {
-            inst.bails = rng.below(8) == 0;
+            inst.bails = Bails { before: rng.below(8) == 0, after: rng.below(8) == 0 };
         }
         if rng.below(2) == 0 {
             let values = random_values(rng, SLOTS);
@@ -1640,7 +1684,7 @@ mod tests {
                 },
                 BlockOut { entry: entry.clone(), insts: vec![place(&entry, &[], At::Skip(0), vec![]), place(&entry, &[], At::Nowhere, vec![])] },
             ],
-            snapshots: [((1, 1), [Emit::Store { slot: 0, reg: 0, unboxed: false }].into_iter().collect())].into_iter().collect(),
+            snapshots: [((1, 1, Bail::Before), [Emit::Store { slot: 0, reg: 0, unboxed: false }].into_iter().collect())].into_iter().collect(),
         };
         assert_eq!(check(&input, &right()), Ok(()));
         let scratch = Loc { reg: SCRATCH, unboxed: false };
@@ -1648,7 +1692,7 @@ mod tests {
             ("the input isn't loaded", Box::new(|a: &mut Allocation| a.blocks[0].insts[1].before.clear())),
             ("the op reads another register", Box::new(|a: &mut Allocation| a.blocks[0].insts[1].at = At::Skip(2))),
             ("the op runs where it has no stencil", Box::new(|a: &mut Allocation| a.blocks[0].insts[0].at = At::Skip(WINDOW))),
-            ("the leave doesn't store slot 0", Box::new(|a: &mut Allocation| a.snapshots.get_mut(&(1, 1)).expect("the leave's").clear())),
+            ("the leave doesn't store slot 0", Box::new(|a: &mut Allocation| a.snapshots.get_mut(&(1, 1, Bail::Before)).expect("the leave's").clear())),
             ("the leave has no snapshot", Box::new(|a: &mut Allocation| {
                 a.snapshots.clear();
             })),
@@ -1898,9 +1942,19 @@ mod tests {
     #[test]
     fn bailouts_store_values_rewritten_after_them() {
         let mut input = region(vec![vec![out(0), test(1), out(0), Kind::Leave]], &[]);
-        input.blocks[0].insts[1].bails = true;
+        input.blocks[0].insts[1].bails.before = true;
         let allocation = allocated(&input);
-        let snapshot = &allocation.snapshots[&(0, 1)];
+        let snapshot = &allocation.snapshots[&(0, 1, Bail::Before)];
         assert_eq!(stores_of(snapshot, 0), 1, "the bailout's snapshot: {snapshot:?}");
+    }
+
+    /// A bailout after an op stores what the op wrote, which one before it can't have.
+    #[test]
+    fn bailouts_after_an_op_store_its_outputs() {
+        let mut input = region(vec![vec![out(0), out(1), out(0), Kind::Leave]], &[]);
+        input.blocks[0].insts[1].bails = Bails { before: true, after: true };
+        let allocation = allocated(&input);
+        let (before, after) = (&allocation.snapshots[&(0, 1, Bail::Before)], &allocation.snapshots[&(0, 1, Bail::After)]);
+        assert_eq!((stores_of(before, 1), stores_of(after, 1)), (0, 1), "before {before:?}, after {after:?}");
     }
 }
