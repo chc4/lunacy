@@ -8,11 +8,11 @@
 
 use smallvec::SmallVec;
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use rustc_hash::FxBuildHasher;
 
-use crate::trace::{At as Naming, Block, Event, HotPath, Policy, Region, Slots};
+use crate::trace::{Block, Event, HotPath, Number, Policy, Region, Slots};
 use crate::window::{Access, WINDOW};
 
 // Note [Unboxed doubles]
@@ -164,29 +164,70 @@ pub enum Target {
     Cold,
 }
 
-/// What the window holds at a point of the code: the slots each register holds the current value
-/// of, in its form, the slots whose stack homes are stale, the slots the code from there on
-/// rewrites before anything reads them, and the slots no register holds that hold one value.
-/// Every other slot's stack home is current.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Contents {
-    pub regs: [Option<Held>; WINDOW],
-    /// Each of them held by a register.
-    pub dirty: Slots,
-    /// Their values and stack homes may be anything.
-    pub dead: Slots,
-    /// Each a value's slots, which no register holds.
-    pub equal: Vec<Slots>,
+/// What a slot holds, in a window's symbol table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Slot {
+    /// A value, by its id in the window, and whether the slot's stack home is behind it: a
+    /// register then holds the value.
+    Holds { value: u32, dirty: bool },
+    /// A value nothing reads again before the slot is written: its stack home may hold anything.
+    Dead,
 }
 
-/// What a register holds: the current value of `slots`, in its form.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct Held {
-    pub slots: Slots,
-    pub unboxed: bool,
+/// What the window holds at a point of the code: the symbol table, what each slot holds, and the
+/// register window, the value each register holds and its form. Slots holding one value share its
+/// id. A slot the table doesn't name holds a value of its own, current on its stack home, which no
+/// register holds.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Contents {
+    pub slots: BTreeMap<usize, Slot>,
+    /// The value each register holds, by its id, and whether it holds it unboxed.
+    pub regs: [Option<(u32, bool)>; WINDOW],
 }
 
 impl Contents {
+    /// The value `slot` holds, if the table names one.
+    pub fn value(&self, slot: usize) -> Option<u32> {
+        match self.slots.get(&slot) {
+            Some(&Slot::Holds { value, .. }) => Some(value),
+            _ => None,
+        }
+    }
+
+    /// The slots holding `value`.
+    pub fn names(&self, value: u32) -> impl Iterator<Item = usize> + '_ {
+        self.slots.iter().filter_map(move |(&slot, &held)| matches!(held, Slot::Holds { value: v, .. } if v == value).then_some(slot))
+    }
+
+    /// The slots whose stack homes are behind.
+    pub fn dirty(&self) -> impl Iterator<Item = usize> + '_ {
+        self.slots.iter().filter_map(|(&slot, &held)| matches!(held, Slot::Holds { dirty: true, .. }).then_some(slot))
+    }
+
+    fn is_dirty(&self, slot: usize) -> bool {
+        matches!(self.slots.get(&slot), Some(Slot::Holds { dirty: true, .. }))
+    }
+
+    fn is_dead(&self, slot: usize) -> bool {
+        self.slots.get(&slot) == Some(&Slot::Dead)
+    }
+
+    /// The register half holding `value`, in form `unboxed` if one does.
+    fn holding(&self, value: u32, unboxed: bool) -> Option<Loc> {
+        let held = |reg: &usize| self.regs[*reg].is_some_and(|(v, _)| v == value);
+        let reg = (0..WINDOW).filter(held).find(|&reg| self.regs[reg].is_some_and(|(_, u)| u == unboxed)).or_else(|| (0..WINDOW).find(held))?;
+        Some(Loc { reg, unboxed: self.regs[reg].expect("held").1 })
+    }
+
+    /// The slots whose values its registers hold.
+    pub fn held(&self) -> Slots {
+        let mut slots = Slots::default();
+        for (value, _) in self.regs.iter().flatten() {
+            self.names(*value).for_each(|slot| slots.insert(slot));
+        }
+        slots
+    }
+
     /// The code that fills this window from the stack.
     pub fn loads(&self) -> SmallVec<[Emit; 16]> {
         Contents::default().transfer(self)
@@ -194,61 +235,48 @@ impl Contents {
 
     /// The stores that make every slot's stack home current. The window keeps its values.
     pub fn stores(&self) -> SmallVec<[Emit; WINDOW]> {
-        self.dirty.iter().map(|slot| self.store(slot)).collect()
+        self.dirty().map(|slot| self.store(slot)).collect()
     }
 
     /// The store of dirty `slot` from the register holding its value.
     fn store(&self, slot: usize) -> Emit {
-        let loc = self.loc(slot).expect("a dirty slot's value in a register");
+        let loc = self.value(slot).and_then(|value| self.holding(value, false)).expect("a dirty slot's value in a register");
         Emit::Store { slot, reg: loc.reg, unboxed: loc.unboxed }
     }
 
     /// The code that leaves this window for code entered with `to`: the stores of the dirty values
-    /// `to` neither has dirty nor dead, then one parallel move filling its registers. See Note
-    /// [Parallel moves].
+    /// `to` neither has dirty nor dead, then one parallel move filling its registers, each from a
+    /// register holding the value of a slot `to` says it holds, else from that slot's stack home.
+    /// See Note [Parallel moves].
     pub fn transfer(&self, to: &Contents) -> SmallVec<[Emit; 16]> {
-        let mut emits: SmallVec<[Emit; 16]> = self.dirty.iter().filter(|&slot| !to.dirty.contains(slot) && !to.dead.contains(slot)).map(|slot| self.store(slot)).collect();
-        let values = self.values();
-        let holding: SmallVec<[(Loc, usize); WINDOW]> = (0..WINDOW).filter_map(|reg| self.regs[reg].map(|held| (Loc { reg, unboxed: held.unboxed }, values[reg]))).collect();
-        let wants: SmallVec<[(Loc, From<usize>); WINDOW]> = (0..WINDOW)
+        let mut emits: SmallVec<[Emit; 16]> = self.dirty().filter(|&slot| !to.is_dirty(slot) && !to.is_dead(slot)).map(|slot| self.store(slot)).collect();
+        let holding: SmallVec<[(Loc, u32); WINDOW]> = (0..WINDOW).filter_map(|reg| self.regs[reg].map(|(value, unboxed)| (Loc { reg, unboxed }, value))).collect();
+        let wants: SmallVec<[(Loc, From<u32>); WINDOW]> = (0..WINDOW)
             .filter_map(|reg| {
-                let held = to.regs[reg]?;
-                let from = match held.slots.iter().find_map(|slot| self.loc(slot)) {
-                    Some(loc) => From::Held(values[loc.reg]),
-                    // Its stack home is current: a dirty value is in a register.
-                    None => From::Memory(held.slots.iter().find(|&slot| !self.dead.contains(slot)).expect("a held slot that isn't dead")),
+                let (value, unboxed) = to.regs[reg]?;
+                let held = to.names(value).find_map(|slot| self.value(slot).filter(|&ours| self.holding(ours, unboxed).is_some()));
+                // A value no register holds is current on the stack home of each slot holding it.
+                let from = match held {
+                    Some(ours) => From::Held(ours),
+                    None => From::Memory(to.names(value).find(|&slot| !self.is_dead(slot))?),
                 };
-                Some((Loc { reg, unboxed: held.unboxed }, from))
+                Some((Loc { reg, unboxed }, from))
             })
             .collect();
         resolve(&holding, &wants, &mut emits);
         emits
     }
-
-    /// The slots its registers hold values of.
-    pub fn slots(&self) -> Slots {
-        let mut slots = Slots::default();
-        for held in self.regs.iter().flatten() {
-            slots.union(&held.slots);
-        }
-        slots
-    }
 }
 
 impl std::fmt::Display for Contents {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let mut first = true;
-        for (reg, held) in self.regs.iter().enumerate() {
-            let Some(held) = held else { continue };
-            let names: Vec<String> = held.slots.iter().map(|slot| format!("{slot}{}", if self.dirty.contains(slot) { "*" } else { "" })).collect();
-            write!(f, "{}{}={}", if first { "" } else { " " }, Loc { reg, unboxed: held.unboxed }, names.join(","))?;
-            first = false;
+        let named = |value: u32| self.names(value).map(|slot| format!("{slot}{}", if self.is_dirty(slot) { "*" } else { "" })).collect::<Vec<_>>().join(",");
+        let mut parts: Vec<String> = (0..WINDOW).filter_map(|reg| self.regs[reg].map(|(value, unboxed)| format!("{}={}", Loc { reg, unboxed }, named(value)))).collect();
+        let dead: Vec<String> = self.slots.iter().filter(|(_, held)| **held == Slot::Dead).map(|(slot, _)| slot.to_string()).collect();
+        if !dead.is_empty() {
+            parts.push(format!("dead {}", dead.join(",")));
         }
-        for slots in &self.equal {
-            write!(f, "{}{}", if first { "" } else { " " }, slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join("="))?;
-            first = false;
-        }
-        Ok(())
+        write!(f, "{}", parts.join(" "))
     }
 }
 
@@ -346,20 +374,25 @@ impl State {
     }
 
     /// The state code entered with `window` relies on, in a block whose slots of one class of
-    /// `classes` hold one value. Its slots' values are new, but for those of a class.
+    /// `classes` hold one value. Its slots' values are new, but those its table says are one value,
+    /// and those of a class.
     fn entered(window: &Contents, classes: &[Option<u32>], next: u64) -> State {
         let mut state = State { current: Default::default(), memory: Default::default(), halves: [[None; 2]; WINDOW + 1], next };
-        // Slots one register holds, slots the window says are equal, and slots of one class, hold
-        // one value.
-        let mut groups: Vec<Slots> = window.regs.iter().flatten().map(|held| held.slots).chain(window.equal.iter().copied()).collect();
+        let mut groups: Vec<Slots> = Vec::new();
+        for (&slot, held) in &window.slots {
+            if let Slot::Holds { value, .. } = held {
+                let mut group = Slots::default();
+                window.names(*value).for_each(|slot| group.insert(slot));
+                groups.push(group);
+            }
+            groups.push(Slots::of(slot));
+        }
         for class in classes.iter().flatten() {
             let mut group = Slots::default();
             classes.iter().enumerate().filter(|(_, c)| **c == Some(*class)).for_each(|(slot, _)| group.insert(slot));
             groups.push(group);
         }
-        let mut slots = window.slots();
-        slots.union(&window.dirty);
-        slots.union(&window.dead);
+        let mut slots = Slots::default();
         groups.iter().for_each(|group| slots.union(group));
         for slot in slots.iter() {
             if state.current.contains_key(&slot) {
@@ -385,17 +418,22 @@ impl State {
             }
         }
         for (reg, held) in window.regs.iter().enumerate() {
-            let Some(held) = held else { continue };
-            let value = held.slots.iter().next().map(|slot| state.current(slot));
-            *state.half(Loc { reg, unboxed: held.unboxed }) = value;
+            let Some((value, unboxed)) = *held else { continue };
+            let current = window.names(value).next().map(|slot| state.current(slot));
+            *state.half(Loc { reg, unboxed }) = current;
         }
-        for slot in window.dirty.iter() {
-            let stale = state.fresh();
-            state.memory.insert(slot, stale);
-        }
-        for slot in window.dead.iter() {
-            state.current.insert(slot, Value::Poison);
-            state.memory.insert(slot, Value::Poison);
+        for (&slot, &held) in &window.slots {
+            match held {
+                Slot::Holds { dirty: true, .. } => {
+                    let stale = state.fresh();
+                    state.memory.insert(slot, stale);
+                }
+                Slot::Dead => {
+                    state.current.insert(slot, Value::Poison);
+                    state.memory.insert(slot, Value::Poison);
+                }
+                Slot::Holds { .. } => {}
+            }
         }
         state
     }
@@ -447,34 +485,35 @@ impl State {
     }
 
     /// Check that the code entered with `window`, whose slots of one class of `classes` hold one
-    /// value, can rely on this state: every register it names holds its slots' current value in its
-    /// form, and every slot it neither has dirty nor dead is current on the stack, of `slots`.
+    /// value, can rely on this state: the slots its table says hold one value do, every register
+    /// holds the current value of the slots holding its value in its form, and every one of
+    /// `slots` it has neither dirty nor dead is current on the stack.
     fn establishes(&mut self, window: &Contents, classes: &[Option<u32>], slots: &Slots, what: &dyn Fn() -> String) -> Result<(), String> {
         let class = |slot: usize| classes.get(slot).copied().flatten();
-        for (reg, held) in window.regs.iter().enumerate() {
-            let Some(held) = held else { continue };
-            let loc = Loc { reg, unboxed: held.unboxed };
-            let value = *self.half(loc);
-            for slot in held.slots.iter() {
-                let current = self.current(slot);
-                // A slot whose class has another slot of this register is that slot's value there.
-                let joined = class(slot).is_some_and(|c| held.slots.iter().any(|other| other != slot && class(other) == Some(c) && Some(self.current(other)) == value));
-                if current == Value::Poison || value != Some(current) && !joined {
-                    return Err(format!("{}: {loc} doesn't hold slot {slot}'s current value, which the window entered has there", what()));
+        // Each of a value's slots holds the same value, or is of one class with one that does.
+        let one = |state: &State, value: u32, held: Option<Value>| -> Result<(), String> {
+            let names: SmallVec<[usize; WINDOW]> = window.names(value).collect();
+            let held = held.or_else(|| names.first().map(|&slot| state.current(slot)));
+            for &slot in &names {
+                let current = state.current(slot);
+                let joined = class(slot).is_some_and(|c| names.iter().any(|&other| other != slot && class(other) == Some(c) && Some(state.current(other)) == held));
+                if current == Value::Poison || Some(current) != held && !joined {
+                    return Err(format!("{}: slot {slot} doesn't hold the value the window entered says it does", what()));
                 }
             }
+            Ok(())
+        };
+        for reg in 0..WINDOW {
+            let Some((value, unboxed)) = window.regs[reg] else { continue };
+            let held = *self.half(Loc { reg, unboxed });
+            one(self, value, held).map_err(|error| format!("{error}, in {}", Loc { reg, unboxed }))?;
         }
-        for group in &window.equal {
-            let first = group.iter().next().map(|slot| self.current(slot));
-            for slot in group.iter() {
-                let current = self.current(slot);
-                let joined = class(slot).is_some_and(|c| group.iter().any(|other| other != slot && class(other) == Some(c) && Some(self.current(other)) == first));
-                if current == Value::Poison || Some(current) != first && !joined {
-                    return Err(format!("{}: slot {slot} doesn't hold the value of the others of {group:?}, which the window entered says it does", what()));
-                }
+        for held in window.slots.values() {
+            if let &Slot::Holds { value, .. } = held {
+                one(self, value, None)?;
             }
         }
-        for slot in slots.iter().filter(|&slot| !window.dirty.contains(slot) && !window.dead.contains(slot)) {
+        for slot in slots.iter().filter(|&slot| !window.is_dirty(slot) && !window.is_dead(slot)) {
             self.stored(slot, what)?;
         }
         Ok(())
@@ -483,11 +522,9 @@ impl State {
 
 /// Every slot `input` names.
 fn named(input: &Input) -> Slots {
-    let mut slots = input.entered.slots();
-    let add = |slots: &mut Slots, window: &Contents| {
-        slots.union(&window.slots());
-        slots.union(&window.dirty);
-    };
+    let mut slots = Slots::default();
+    let add = |slots: &mut Slots, window: &Contents| window.slots.keys().for_each(|&slot| slots.insert(slot));
+    add(&mut slots, &input.entered);
     for block in &input.blocks {
         for inst in &block.insts {
             slots.union(&inst.dying);
@@ -647,19 +684,27 @@ pub struct Traced {
 pub fn traced(input: &Input) -> Traced {
     let region = Region::new(input.blocks.iter().map(events).collect());
     let traces = region.traces(input.policy);
-    let hot = region.hot_path(&traces, &input.entered.dirty);
+    let mut entering = Slots::default();
+    input.entered.dirty().for_each(|slot| entering.insert(slot));
+    let hot = region.hot_path(&traces, &entering);
     Traced { region, traces, hot }
 }
 
 /// A block's events: what each of its instructions reads and writes, and where it goes.
 fn events(block: &BlockIn) -> Block {
     let mut events = Vec::new();
-    let (mut copies, mut firsts) = (Vec::new(), Vec::new());
+    let (mut copies, mut firsts, mut forms) = (Vec::new(), Vec::new(), Vec::new());
     for inst in &block.insts {
         firsts.push(events.len());
         events.extend(inst.dying.iter().map(Event::Write));
-        let operands = |operands: &[Operand], events: &mut Vec<Event>, copies: &mut Vec<(usize, usize, usize)>, copy: bool| {
-            events.extend(operands.iter().filter(|operand| operand.access.reads()).map(|operand| Event::Read(operand.slot)));
+        let operands = |operands: &[Operand], events: &mut Vec<Event>, copies: &mut Vec<(usize, usize, usize)>, forms: &mut Vec<(usize, bool)>, copy: bool| {
+            for operand in operands.iter().filter(|operand| operand.access.reads()) {
+                // A copy takes its input in either form.
+                if !copy {
+                    forms.push((events.len(), operand.unboxed));
+                }
+                events.push(Event::Read(operand.slot));
+            }
             for operand in operands.iter().filter(|operand| operand.access.writes()) {
                 if copy {
                     copies.push((events.len(), operands[0].slot, operand.slot));
@@ -670,17 +715,17 @@ fn events(block: &BlockIn) -> Block {
         match &inst.kind {
             Kind::Window { operands: ops, copy, stack, .. } => {
                 events.extend(stack.reads.iter().map(Event::Read));
-                operands(ops, &mut events, &mut copies, *copy);
+                operands(ops, &mut events, &mut copies, &mut forms, *copy);
                 events.extend(stack.writes.iter().map(Event::Write));
             }
-            Kind::Emitted { operands: ops } => operands(ops, &mut events, &mut copies, false),
+            Kind::Emitted { operands: ops } => operands(ops, &mut events, &mut copies, &mut forms, false),
             &Kind::Guard(slot) => events.push(Event::Read(slot)),
             Kind::StackWrite(written) => events.extend(written.iter().map(Event::Write)),
             Kind::Leave => events.push(Event::Leave),
             Kind::Flush => events.push(Event::Flush),
             Kind::Jump(targets) => events.extend(targets.iter().map(|target| match target {
                 &Target::Block(to) => Event::Edge(to),
-                Target::Compiled(window) => Event::Exit(window.slots()),
+                Target::Compiled(window) => Event::Exit(window.held()),
                 Target::Cold => Event::Exit(Slots::default()),
             })),
             Kind::Neutral => {}
@@ -697,6 +742,7 @@ fn events(block: &BlockIn) -> Block {
         clobbers: Vec::new(),
         classes: block.classes.clone(),
         firsts,
+        forms,
     }
 }
 
@@ -780,55 +826,6 @@ fn resolve<I: Copy + Eq>(holding: &[(Loc, I)], wants: &[(Loc, From<I>)], emits: 
     }
 }
 
-impl Contents {
-    /// The register half holding `slot`'s current value, if any.
-    fn loc(&self, slot: usize) -> Option<Loc> {
-        (0..WINDOW).find_map(|reg| self.regs[reg].filter(|held| held.slots.contains(slot)).map(|held| Loc { reg, unboxed: held.unboxed }))
-    }
-
-    /// The value each register holds, by the lowest slot of those any register holding it names:
-    /// registers naming a slot in common hold one value.
-    fn values(&self) -> [usize; WINDOW] {
-        let mut names: [Slots; WINDOW] = std::array::from_fn(|reg| self.regs[reg].map_or_else(Slots::default, |held| held.slots));
-        loop {
-            let mut changed = false;
-            for a in 0..WINDOW {
-                for b in 0..WINDOW {
-                    let (x, y) = (names[a], names[b]);
-                    if a != b && x.iter().any(|slot| y.contains(slot)) && x != y {
-                        let mut both = x;
-                        both.union(&y);
-                        names[a] = both;
-                        names[b] = both;
-                        changed = true;
-                    }
-                }
-            }
-            if !changed {
-                return names.map(|slots| slots.iter().next().unwrap_or(usize::MAX));
-            }
-        }
-    }
-}
-
-/// What the pass knows of the window at a point of a block: each register's value, by its number
-/// in the block's value numbering, and its form; the slots whose stack homes are stale, each of
-/// them naming a value a register holds; and the slots whose values are dead.
-#[derive(Debug, Clone, Default)]
-struct Regs {
-    regs: [Option<(u32, bool)>; WINDOW],
-    dirty: Slots,
-    dead: Slots,
-}
-
-impl Regs {
-    /// The register holding `value`, if any, preferring one in form `unboxed`.
-    fn holding(&self, value: u32, unboxed: bool) -> Option<usize> {
-        let held = |reg: &usize| self.regs[*reg].is_some_and(|(v, _)| v == value);
-        (0..WINDOW).filter(held).find(|&reg| self.regs[reg].is_some_and(|(_, u)| u == unboxed)).or_else(|| (0..WINDOW).find(held))
-    }
-}
-
 /// How much a value's register is worth after a point: its next use in its line's own code, else
 /// its next use at an edge leaving the line, else none; less is worth more.
 type Worth = (u8, (usize, usize));
@@ -855,7 +852,16 @@ fn cost(emits: &[Emit]) -> usize {
         .sum()
 }
 
-/// What the allocator knows of a region as it plans it.
+/// What an instruction writes: the slots it leaves dirty, and the register each output's value is
+/// in, with its slot and form.
+#[derive(Default)]
+struct Written {
+    dirty: Slots,
+    outputs: SmallVec<[(usize, usize, bool); WINDOW]>,
+}
+
+/// What the allocator knows of a region as it plans it. The pass's window is a `Contents` whose
+/// values are a block's value numbers. See Note [Window allocation].
 struct Planner<'a> {
     input: &'a Input,
     traced: &'a Traced,
@@ -864,6 +870,8 @@ struct Planner<'a> {
     places: Vec<(usize, usize)>,
     /// How many of each block's instructions are on its trace's line: the rest are its cold path's.
     hots: Vec<usize>,
+    /// Every slot the region names.
+    named: Slots,
 }
 
 impl<'a> Planner<'a> {
@@ -887,12 +895,7 @@ impl<'a> Planner<'a> {
                 }
             })
             .collect();
-        Planner { input, traced, headers, places, hots }
-    }
-
-    /// What block `b`'s slots name at its event `event`.
-    fn at(&self, b: usize, event: usize) -> Naming<'a> {
-        Naming { numbers: &self.traced.hot.numbers[b], event }
+        Planner { input, traced, headers, places, hots, named: named(input) }
     }
 
     /// The line instruction `i` of block `b` is on.
@@ -918,24 +921,15 @@ impl<'a> Planner<'a> {
         self.worth_from(value, self.line(b, i), (self.places[b].1, 2 * i + 1))
     }
 
-    /// The form the next op reading `value` along block `b`'s trace from its start takes it in, if
-    /// an op is its next use.
+    /// The form the next op reading `value` in one form along block `b`'s trace from its start
+    /// takes it in, if one does.
     fn next_form(&self, value: u32, b: usize) -> Option<bool> {
         let (t, k) = self.places[b];
-        let uses = self.traced.hot.uses.get(&(value, t))?;
-        let &(place, half) = uses.get(uses.partition_point(|&p| p < (k, 0)))?;
-        let user = self.traced.traces[t][place];
-        let i = half / 2;
-        let inst = &self.input.blocks[user].insts[i];
-        let reads = self.at(user, self.traced.region.blocks[user].firsts[i] + inst.dying.iter().count());
-        let operands = match &inst.kind {
-            Kind::Window { operands, .. } | Kind::Emitted { operands } => operands,
-            _ => return None,
-        };
-        operands.iter().find(|operand| operand.access.reads() && reads.value(operand.slot) == Some(value)).map(|operand| operand.unboxed)
+        let reads = self.traced.hot.forms.get(&(value, t))?;
+        reads.get(reads.partition_point(|&(place, _)| place < (k, 0))).map(|&(_, unboxed)| unboxed)
     }
 
-    /// Whether block `b` wants `value`, which a slot names at its start. See Note [Window
+    /// Whether block `b` wants `value`, which a slot holds at its start. See Note [Window
     /// liveness].
     fn wants(&self, value: u32, b: usize) -> bool {
         let (t, k) = self.places[b];
@@ -946,313 +940,254 @@ impl<'a> Planner<'a> {
     /// that `b` wants, in their registers, in their forms if `b` goes on along a trace and isn't a
     /// loop's header. See Note [Window allocation].
     fn entry(&self, from: &Contents, b: usize, continues: bool) -> Contents {
-        let at = self.at(b, 0);
+        let start: BTreeMap<usize, u32> = self.traced.hot.numbers[b].iter().filter(|number| number.start == 0).map(|number| (number.slot, number.value)).collect();
         let header = self.headers[b];
-        let names = |value: u32| {
-            let mut slots = Slots::default();
-            at.named(value).for_each(|slot| slots.insert(slot));
-            slots
-        };
         let mut entry = Contents::default();
-        let mut placed: SmallVec<[u32; WINDOW]> = SmallVec::new();
+        let mut held: SmallVec<[u32; WINDOW]> = SmallVec::new();
         for reg in 0..WINDOW {
-            let Some(held) = from.regs[reg] else { continue };
-            let Some(value) = held.slots.iter().filter_map(|slot| at.value(slot)).find(|&value| self.wants(value, b) && !placed.contains(&value)) else { continue };
-            placed.push(value);
-            let unboxed = if continues && !header { held.unboxed } else { self.next_form(value, b).unwrap_or(held.unboxed) };
-            entry.regs[reg] = Some(Held { slots: names(value), unboxed });
+            let Some((ours, unboxed)) = from.regs[reg] else { continue };
+            let Some(value) = from.names(ours).filter_map(|slot| start.get(&slot).copied()).find(|&value| self.wants(value, b) && !held.contains(&value)) else { continue };
+            held.push(value);
+            let unboxed = if continues && !header { unboxed } else { self.next_form(value, b).unwrap_or(unboxed) };
+            entry.regs[reg] = Some((value, unboxed));
         }
         if header {
             // The values the loop reads that the window doesn't bring, loaded on the way in, those
             // read soonest first.
             let (t, k) = self.places[b];
-            let mut loaded: Vec<(Worth, u32)> = self.traced.hot.numbers[b]
-                .iter()
-                .filter(|number| number.start == 0 && !placed.contains(&number.value))
-                .map(|number| (self.worth_from(number.value, t, (k, 0)), number.value))
-                .filter(|&((tier, _), _)| tier == 0)
-                .collect();
+            let mut loaded: Vec<(Worth, u32)> = start.values().filter(|value| !held.contains(value)).map(|&value| (self.worth_from(value, t, (k, 0)), value)).filter(|&((tier, _), _)| tier == 0).collect();
             loaded.sort_unstable();
             loaded.dedup();
-            let free = (0..WINDOW).filter(|&reg| entry.regs[reg].is_none()).collect::<SmallVec<[usize; WINDOW]>>();
+            let free: SmallVec<[usize; WINDOW]> = (0..WINDOW).filter(|&reg| entry.regs[reg].is_none()).collect();
             for (reg, (_, value)) in free.into_iter().zip(loaded) {
-                entry.regs[reg] = Some(Held { slots: names(value), unboxed: self.next_form(value, b).unwrap_or(false) });
+                entry.regs[reg] = Some((value, self.next_form(value, b).unwrap_or(false)));
+                held.push(value);
             }
         }
-        let held = entry.slots();
-        let mut dirty = if header { self.traced.hot.brought[b] } else { self.traced.hot.stale[b] };
-        dirty.intersect(&held);
-        entry.dirty = dirty;
-        entry.dead = Slots::every().without(&self.traced.hot.observed[b]).without(&held);
-        entry.equal = self.equal(at, &placed, &entry.dead);
+        let dirty = if header { self.traced.hot.brought[b] } else { self.traced.hot.stale[b] };
+        let observed = self.traced.hot.observed[b];
+        // A slot the block doesn't observe is dead at its entry, but one whose value it holds: an
+        // edge into it may bring it dead.
+        for (&slot, &value) in &start {
+            let kept = held.contains(&value);
+            entry.slots.insert(slot, if !kept && !observed.contains(slot) { Slot::Dead } else { Slot::Holds { value, dirty: kept && dirty.contains(slot) } });
+        }
+        for slot in self.named.without(&observed).iter().filter(|slot| !start.contains_key(slot)) {
+            entry.slots.insert(slot, Slot::Dead);
+        }
         entry
     }
 
-    /// The window `contents` describes, in block `b`'s values at its start.
-    fn regs(&self, contents: &Contents, b: usize) -> Regs {
-        let at = self.at(b, 0);
-        let regs = std::array::from_fn(|reg| {
-            let held = contents.regs[reg]?;
-            Some((held.slots.iter().find_map(|slot| at.value(slot))?, held.unboxed))
-        });
-        Regs { regs, dirty: contents.dirty, dead: contents.dead }
-    }
-
-    /// The slots naming each value `at` names with more than one, but those of `held` and `dead`.
-    fn equal(&self, at: Naming, held: &[u32], dead: &Slots) -> Vec<Slots> {
-        let mut values: Vec<u32> = at.values().map(|(_, value)| value).filter(|value| !held.contains(value)).collect();
-        values.sort_unstable();
-        values.dedup();
-        values
-            .into_iter()
-            .filter_map(|value| {
-                let mut slots = Slots::default();
-                at.named(value).filter(|&slot| !dead.contains(slot)).for_each(|slot| slots.insert(slot));
-                (slots.iter().nth(1).is_some()).then_some(slots)
-            })
-            .collect()
-    }
-
-    /// The window `regs` describes, at event `event` of block `b`.
-    fn contents(&self, regs: &Regs, b: usize, event: usize) -> Contents {
-        let at = self.at(b, event);
-        let held: SmallVec<[u32; WINDOW]> = regs.regs.iter().flatten().map(|&(value, _)| value).collect();
-        let mut contents = Contents { regs: [None; WINDOW], dirty: regs.dirty, dead: regs.dead, equal: self.equal(at, &held, &regs.dead) };
-        for reg in 0..WINDOW {
-            let Some((value, unboxed)) = regs.regs[reg] else { continue };
-            let mut slots = Slots::default();
-            at.named(value).filter(|&slot| !regs.dead.contains(slot)).for_each(|slot| slots.insert(slot));
-            if slots != Slots::default() {
-                contents.regs[reg] = Some(Held { slots, unboxed });
-            }
-        }
-        contents
-    }
-
-    /// A register for a value worth `worth` after instruction `i` of block `b`, in the window
-    /// `want` will be, of those not in `taken`: one holding nothing worth keeping, else the one
-    /// whose value is worth least, a clean one before a dirty one, if that is worth less than
+    /// A register for a value worth `worth` after instruction `i` of block `b`, in the register
+    /// window `want` will be, of those not in `taken`: one holding nothing worth keeping, else the
+    /// one whose value is worth least, a clean one before a dirty one, if that is worth less than
     /// `worth`; with no `worth`, whatever value it holds.
-    fn free(&self, want: &[Option<(u32, bool)>; WINDOW], regs: &Regs, taken: &[usize], b: usize, i: usize, at: Naming, worth: Option<Worth>) -> Option<usize> {
-        let dirty = |value: u32| at.named(value).any(|slot| regs.dirty.contains(slot));
+    fn free(&self, want: &[Option<(u32, bool)>; WINDOW], window: &Contents, taken: &[usize], b: usize, i: usize, worth: Option<Worth>) -> Option<usize> {
         let key = |reg: usize| match want[reg] {
             None => (3, (0, 0), false),
             Some((value, _)) => {
                 let worth = self.worth(value, b, i);
-                (worth.0, worth.1, !dirty(value))
+                (worth.0, worth.1, !window.names(value).any(|slot| window.is_dirty(slot)))
             }
         };
         let reg = (0..WINDOW).filter(|reg| !taken.contains(reg)).max_by_key(|&reg| (key(reg), std::cmp::Reverse(reg)))?;
         match (want[reg], worth) {
             (None, _) | (_, None) => Some(reg),
-            (Some((value, _)), Some(worth)) => (self.worth(value, b, i) > worth || self.worth(value, b, i).0 == 2).then_some(reg),
+            (Some((value, _)), Some(worth)) => {
+                let theirs = self.worth(value, b, i);
+                (theirs > worth || theirs.0 == 2).then_some(reg)
+            }
         }
     }
 
-    /// The code bringing the window `regs` to `want` before instruction `i` of block `b` runs, its
-    /// operands in `operands`, it overwriting `outputs` and rewriting `rewritten`: each value used
-    /// after it kept outside `outputs`, where it fits, and the dirty values let go stored. What
-    /// `want` becomes.
-    fn settle(&self, regs: &mut Regs, mut want: [Option<(u32, bool)>; WINDOW], operands: &[usize], outputs: &[usize], rewritten: &Slots, b: usize, i: usize, at: Naming) -> SmallVec<[Emit; 16]> {
+    /// The code bringing `window`'s registers to `want` before instruction `i` of block `b` runs,
+    /// its operands in `operands`, it overwriting `outputs` and rewriting `rewritten`: each value
+    /// used after it kept outside `outputs`, where it fits, and the dirty values let go stored.
+    fn settle(&self, window: &mut Contents, mut want: [Option<(u32, bool)>; WINDOW], operands: &[usize], outputs: &[usize], rewritten: &Slots, b: usize, i: usize) -> SmallVec<[Emit; 16]> {
         let survives = |want: &[Option<(u32, bool)>; WINDOW], value: u32| (0..WINDOW).any(|reg| !outputs.contains(&reg) && want[reg].is_some_and(|(v, _)| v == value));
-        let mut needed: SmallVec<[(Worth, u32, bool); 2 * WINDOW]> = regs.regs.iter().chain(want.iter()).flatten().map(|&(value, unboxed)| (self.worth(value, b, i), value, unboxed)).filter(|&(worth, _, _)| worth.0 < 2).collect();
+        let mut needed: SmallVec<[(Worth, u32, bool); 2 * WINDOW]> = window.regs.iter().chain(want.iter()).flatten().map(|&(value, unboxed)| (self.worth(value, b, i), value, unboxed)).filter(|&(worth, _, _)| worth.0 < 2).collect();
         needed.sort_unstable_by_key(|&(worth, value, _)| (worth, value));
         needed.dedup_by_key(|&mut (_, value, _)| value);
         for (worth, value, unboxed) in needed {
-            if survives(&want, value) {
-                continue;
-            }
-            if let Some(reg) = self.free(&want, regs, operands, b, i, at, Some(worth)) {
+            if !survives(&want, value) && let Some(reg) = self.free(&want, window, operands, b, i, Some(worth)) {
                 want[reg] = Some((value, unboxed));
             }
         }
         let mut emits = SmallVec::new();
+        // A value whose slot is dead from the next instruction is let go with no store.
         let dies = self.traced.hot.kills[b].get(i + 1).copied().unwrap_or_default();
-        for slot in regs.dirty.iter().collect::<SmallVec<[usize; WINDOW]>>() {
-            let Some(value) = at.value(slot) else { continue };
-            if survives(&want, value) || rewritten.contains(slot) || regs.dead.contains(slot) || dies.contains(slot) {
+        for slot in window.dirty().collect::<SmallVec<[usize; WINDOW]>>() {
+            let value = window.value(slot).expect("a dirty slot's value");
+            if survives(&want, value) || rewritten.contains(slot) || dies.contains(slot) {
                 continue;
             }
-            let reg = regs.holding(value, false).expect("a dirty slot's value in a register");
-            emits.push(Emit::Store { slot, reg, unboxed: regs.regs[reg].expect("held").1 });
-            regs.dirty.remove(slot);
+            emits.push(window.store(slot));
+            window.slots.insert(slot, Slot::Holds { value, dirty: false });
         }
-        let holding: SmallVec<[(Loc, u32); WINDOW]> = (0..WINDOW).filter_map(|reg| regs.regs[reg].map(|(value, unboxed)| (Loc { reg, unboxed }, value))).collect();
+        let holding: SmallVec<[(Loc, u32); WINDOW]> = (0..WINDOW).filter_map(|reg| window.regs[reg].map(|(value, unboxed)| (Loc { reg, unboxed }, value))).collect();
         let wants: SmallVec<[(Loc, From<u32>); WINDOW]> = (0..WINDOW)
-            .filter(|&reg| want[reg].is_some() && want[reg] != regs.regs[reg])
+            .filter(|&reg| want[reg].is_some() && want[reg] != window.regs[reg])
             .map(|reg| {
                 let (value, unboxed) = want[reg].expect("wanted");
-                let from = match regs.holding(value, unboxed) {
+                let from = match window.holding(value, unboxed) {
                     Some(_) => From::Held(value),
-                    None => From::Memory(at.named(value).find(|&slot| !regs.dead.contains(slot)).expect("a value's slot with a current stack home")),
+                    None => From::Memory(window.names(value).find(|&slot| !window.is_dirty(slot)).expect("a value's slot with a current stack home")),
                 };
                 (Loc { reg, unboxed }, from)
             })
             .collect();
         resolve(&holding, &wants, &mut emits);
-        regs.regs = want;
+        window.regs = want;
         emits
     }
 
     /// Instruction `i` of block `b`, a window op on `operands` at one of `skips`: the code before
-    /// it and where it runs.
-    fn window_op(&self, regs: &mut Regs, b: usize, i: usize, operands: &[Operand], skips: &[usize], copy: bool, stack: &Stack) -> (SmallVec<[Emit; 16]>, At) {
-        let block = &self.traced.region.blocks[b];
-        let reads = self.at(b, block.firsts[i] + self.input.blocks[b].insts[i].dying.iter().count());
-        let after = self.at(b, block.firsts[i + 1]);
+    /// it, where it runs, and where it leaves its outputs.
+    fn window_op(&self, window: &mut Contents, b: usize, i: usize, operands: &[Operand], skips: &[usize], copy: bool, stack: &Stack) -> (SmallVec<[Emit; 16]>, At, Written) {
         let mut emits = SmallVec::new();
         // Its stack homes current for it. See Note [Window memory].
-        for slot in stack.reads.iter().filter(|&slot| regs.dirty.contains(slot)).collect::<SmallVec<[usize; WINDOW]>>() {
-            let value = reads.value(slot).expect("a dirty slot's value");
-            let reg = regs.holding(value, false).expect("a dirty slot's value in a register");
-            emits.push(Emit::Store { slot, reg, unboxed: regs.regs[reg].expect("held").1 });
-            regs.dirty.remove(slot);
+        for slot in stack.reads.iter().filter(|&slot| window.is_dirty(slot)).collect::<SmallVec<[usize; WINDOW]>>() {
+            emits.push(window.store(slot));
+            window.slots.insert(slot, Slot::Holds { value: window.value(slot).expect("a dirty slot's value"), dirty: false });
         }
-        let at = if copy {
-            // A copy renames: its output names its input's value, which a register must hold.
-            let (input, output) = (operands[0], operands[1]);
-            let value = reads.value(input.slot).expect("a copy's input's value");
-            if regs.holding(value, input.unboxed).is_none() {
-                let mut want = regs.regs;
-                let reg = self.free(&want, regs, &[], b, i, reads, None).expect("a register");
+        let mut rewritten = Slots::default();
+        operands.iter().filter(|operand| operand.access.writes()).for_each(|operand| rewritten.insert(operand.slot));
+        if copy {
+            // A copy renames: its output holds its input's value, which a register must hold.
+            let input = operands[0];
+            let value = window.value(input.slot).expect("a copy's input's value");
+            if window.holding(value, input.unboxed).is_none() {
+                let mut want = window.regs;
+                let reg = self.free(&want, window, &[], b, i, None).expect("a register");
                 want[reg] = Some((value, input.unboxed));
-                emits.extend(self.settle(regs, want, &[reg], &[], &Slots::default(), b, i, reads));
+                emits.extend(self.settle(window, want, &[reg], &[], &Slots::default(), b, i));
             }
-            regs.dirty.insert(output.slot);
-            regs.dead.remove(output.slot);
-            At::Renamed
-        } else {
-            let mut rewritten = Slots::default();
-            operands.iter().filter(|operand| operand.access.writes()).for_each(|operand| rewritten.insert(operand.slot));
-            let placed = |skip: usize| {
-                let run = run(operands, skip);
-                let mut want = regs.regs;
-                for (operand, &reg) in operands.iter().zip(&run).filter(|(operand, _)| operand.access.reads()) {
-                    want[reg] = Some((reads.value(operand.slot).expect("an input's value"), operand.unboxed));
-                }
-                let outputs: SmallVec<[usize; WINDOW]> = operands.iter().zip(&run).filter(|(operand, _)| operand.access.writes()).map(|(_, &reg)| reg).collect();
-                let mut tried = regs.clone();
-                let emits = self.settle(&mut tried, want, &run, &outputs, &rewritten, b, i, reads);
-                (cost(&emits), skip, emits, tried, run)
-            };
-            let (_, skip, code, settled, run) = skips.iter().map(|&skip| placed(skip)).min_by_key(|&(cost, skip, ..)| (cost, skip)).expect("a window op with a SKIP");
-            *regs = settled;
-            emits.extend(code);
-            // An output whose slot's stack home the op then writes itself holds nothing it names.
-            for (operand, &reg) in operands.iter().zip(&run).filter(|(operand, _)| operand.access.writes()) {
-                if stack.writes.contains(operand.slot) {
-                    regs.regs[reg] = None;
-                    continue;
-                }
-                regs.regs[reg] = Some((after.value(operand.slot).expect("an output's value"), operand.unboxed));
-                regs.dirty.insert(operand.slot);
-                regs.dead.remove(operand.slot);
-            }
-            At::Skip(skip)
-        };
-        for slot in stack.writes.iter() {
-            regs.dirty.remove(slot);
-            regs.dead.remove(slot);
+            return (emits, At::Renamed, Written { dirty: Slots::of(operands[1].slot), outputs: SmallVec::new() });
         }
-        (emits, at)
+        let placed = |skip: usize| {
+            let run = run(operands, skip);
+            let mut want = window.regs;
+            for (operand, &reg) in operands.iter().zip(&run).filter(|(operand, _)| operand.access.reads()) {
+                want[reg] = Some((window.value(operand.slot).expect("an input's value"), operand.unboxed));
+            }
+            let outputs: SmallVec<[usize; WINDOW]> = operands.iter().zip(&run).filter(|(operand, _)| operand.access.writes()).map(|(_, &reg)| reg).collect();
+            let mut tried = window.clone();
+            let emits = self.settle(&mut tried, want, &run, &outputs, &rewritten, b, i);
+            (cost(&emits), skip, emits, tried, run)
+        };
+        let (_, skip, code, settled, run) = skips.iter().map(|&skip| placed(skip)).min_by_key(|&(cost, skip, ..)| (cost, skip)).expect("a window op with a SKIP");
+        *window = settled;
+        emits.extend(code);
+        let outputs = operands.iter().zip(&run).filter(|(operand, _)| operand.access.writes()).map(|(operand, &reg)| (reg, operand.slot, operand.unboxed)).collect();
+        (emits, At::Skip(skip), Written { dirty: rewritten, outputs })
     }
 
-    /// Instruction `i` of block `b`, an emitted op on `operands`: the code before it, and its
-    /// operands' registers. Each input stays where a register holds it in its form, else takes a
-    /// free one; each output takes the register of an input not used after it, else a free one.
-    fn emitted_op(&self, regs: &mut Regs, b: usize, i: usize, operands: &[Operand]) -> (SmallVec<[Emit; 16]>, At) {
-        let block = &self.traced.region.blocks[b];
-        let reads = self.at(b, block.firsts[i] + self.input.blocks[b].insts[i].dying.iter().count());
-        let after = self.at(b, block.firsts[i + 1]);
-        let mut want = regs.regs;
-        let mut placed: SmallVec<[usize; WINDOW]> = SmallVec::new();
+    /// Instruction `i` of block `b`, an emitted op on `operands`: the code before it, its operands'
+    /// registers, and where it leaves its outputs. Each input stays where a register holds it in
+    /// its form, else takes a free one; each output takes the register of an input not used after
+    /// it, else a free one.
+    fn emitted_op(&self, window: &mut Contents, b: usize, i: usize, operands: &[Operand]) -> (SmallVec<[Emit; 16]>, At, Written) {
+        let mut want = window.regs;
+        let mut regs: SmallVec<[usize; WINDOW]> = SmallVec::new();
         for operand in operands.iter() {
             let reg = if operand.access.reads() {
-                let value = reads.value(operand.slot).expect("an input's value");
+                let value = window.value(operand.slot).expect("an input's value");
                 match (0..WINDOW).find(|&reg| want[reg] == Some((value, operand.unboxed))) {
                     Some(reg) => reg,
                     None => {
-                        let reg = self.free(&want, regs, &placed, b, i, reads, None).expect("a register for an input");
+                        let reg = self.free(&want, window, &regs, b, i, None).expect("a register for an input");
                         want[reg] = Some((value, operand.unboxed));
                         reg
                     }
                 }
             } else {
-                let spent = placed.iter().copied().zip(operands).find(|&(reg, input)| {
-                    input.access.reads() && !operands.iter().zip(&placed).any(|(other, &r)| r == reg && other.access.writes()) && self.worth(want[reg].expect("an input").0, b, i).0 == 2
+                let spent = regs.iter().copied().zip(operands).find(|&(reg, input)| {
+                    input.access.reads() && !operands.iter().zip(&regs).any(|(other, &r)| r == reg && other.access.writes()) && self.worth(want[reg].expect("an input").0, b, i).0 == 2
                 });
                 match spent {
                     Some((reg, _)) => reg,
-                    None => self.free(&want, regs, &placed, b, i, reads, None).expect("a register for an output"),
+                    None => self.free(&want, window, &regs, b, i, None).expect("a register for an output"),
                 }
             };
-            placed.push(reg);
+            regs.push(reg);
         }
-        let outputs: SmallVec<[usize; WINDOW]> = operands.iter().zip(&placed).filter(|(operand, _)| operand.access.writes()).map(|(_, &reg)| reg).collect();
+        let outputs: SmallVec<[usize; WINDOW]> = operands.iter().zip(&regs).filter(|(operand, _)| operand.access.writes()).map(|(_, &reg)| reg).collect();
         let mut rewritten = Slots::default();
         operands.iter().filter(|operand| operand.access.writes()).for_each(|operand| rewritten.insert(operand.slot));
-        let emits = self.settle(regs, want, &placed, &outputs, &rewritten, b, i, reads);
-        for (operand, &reg) in operands.iter().zip(&placed).filter(|(operand, _)| operand.access.writes()) {
-            regs.regs[reg] = Some((after.value(operand.slot).expect("an output's value"), operand.unboxed));
-            regs.dirty.insert(operand.slot);
-            regs.dead.remove(operand.slot);
-        }
-        (emits, At::Registers(placed))
+        let emits = self.settle(window, want, &regs, &outputs, &rewritten, b, i);
+        let outputs = operands.iter().zip(&regs).filter(|(operand, _)| operand.access.writes()).map(|(operand, &reg)| (reg, operand.slot, operand.unboxed)).collect();
+        (emits, At::Registers(regs), Written { dirty: rewritten, outputs })
     }
 
-    /// Block `b`'s allocation, entered with `entry`, and its jumps to blocks of the region.
+    /// Block `b`'s allocation, entered with `entry`, and its jumps to blocks of the region. The
+    /// window's symbol table takes each value numbering run of the block as the instruction it
+    /// starts in runs.
     fn block(&self, b: usize, entry: &Contents) -> (BlockOut, Vec<Jumped>) {
         let firsts = &self.traced.region.blocks[b].firsts;
-        let mut regs = self.regs(entry, b);
+        let mut runs: Vec<&Number> = self.traced.hot.numbers[b].iter().filter(|number| number.start > 0).collect();
+        runs.sort_unstable_by_key(|number| number.start);
+        let mut runs = runs.into_iter().peekable();
+        let mut window = entry.clone();
         let mut insts = Vec::new();
         let mut jumped = Vec::new();
         for (i, inst) in self.input.blocks[b].insts.iter().enumerate() {
             for slot in inst.dying.iter().chain(self.traced.hot.kills[b][i].iter()) {
-                regs.dirty.remove(slot);
-                regs.dead.insert(slot);
+                window.slots.insert(slot, Slot::Dead);
             }
-            let window = self.contents(&regs, b, firsts[i]);
+            let start = window.clone();
             let mut out = SmallVec::new();
-            let (before, at) = match &inst.kind {
-                Kind::Window { operands, skips, copy, stack } => self.window_op(&mut regs, b, i, operands, skips, *copy, stack),
-                Kind::Emitted { operands } => self.emitted_op(&mut regs, b, i, operands),
-                &Kind::Guard(slot) => {
-                    let value = self.at(b, firsts[i] + inst.dying.iter().count()).value(slot).expect("a guarded slot's value");
-                    let held = regs.holding(value, false).map(|reg| Loc { reg, unboxed: regs.regs[reg].expect("held").1 });
-                    (SmallVec::new(), At::Guard(held))
+            let mut stack = Slots::default();
+            let (before, at, written) = match &inst.kind {
+                Kind::Window { operands, skips, copy, stack: memory } => {
+                    stack = memory.writes;
+                    self.window_op(&mut window, b, i, operands, skips, *copy, memory)
                 }
-                Kind::StackWrite(written) => {
-                    for slot in written.iter() {
-                        regs.dirty.remove(slot);
-                        regs.dead.remove(slot);
-                    }
-                    (SmallVec::new(), At::Nowhere)
+                Kind::Emitted { operands } => self.emitted_op(&mut window, b, i, operands),
+                &Kind::Guard(slot) => {
+                    let value = window.value(slot).expect("a guarded slot's value");
+                    (SmallVec::new(), At::Guard(window.holding(value, false)), Written::default())
                 }
                 Kind::Leave => {
-                    out.push(window.stores().into_iter().collect());
-                    (SmallVec::new(), At::Nowhere)
+                    out.push(start.stores().into_iter().collect());
+                    (SmallVec::new(), At::Nowhere, Written::default())
                 }
                 Kind::Flush => {
-                    let stores = window.stores().into_iter().collect();
-                    regs = Regs::default();
-                    (stores, At::Nowhere)
+                    let stores = start.stores().into_iter().collect();
+                    window.regs = [None; WINDOW];
+                    for held in window.slots.values_mut() {
+                        if let Slot::Holds { dirty, .. } = held {
+                            *dirty = false;
+                        }
+                    }
+                    (stores, At::Nowhere, Written::default())
                 }
                 Kind::Jump(targets) => {
                     for (j, target) in targets.iter().enumerate() {
                         out.push(match target {
                             &Target::Block(to) => {
-                                jumped.push(Jumped { at: i, target: j, to, event: firsts[i] + inst.dying.iter().count() + j, window: window.clone() });
+                                jumped.push(Jumped { at: i, target: j, to, event: firsts[i] + inst.dying.iter().count() + j, window: start.clone() });
                                 SmallVec::new()
                             }
-                            Target::Compiled(contents) => window.transfer(contents),
-                            Target::Cold => window.stores().into_iter().collect(),
+                            Target::Compiled(contents) => start.transfer(contents),
+                            Target::Cold => start.stores().into_iter().collect(),
                         });
                     }
-                    (SmallVec::new(), At::Nowhere)
+                    (SmallVec::new(), At::Nowhere, Written::default())
                 }
-                Kind::Neutral => (SmallVec::new(), At::Nowhere),
+                Kind::StackWrite(_) | Kind::Neutral => (SmallVec::new(), At::Nowhere, Written::default()),
             };
-            insts.push(InstOut { window, before, at, out });
+            // The values the instruction's events start: its outputs dirty, but those whose stack
+            // homes it writes itself, and the slots it writes on the stack, flushes or lets die
+            // current there.
+            while let Some(number) = runs.next_if(|number| number.start <= firsts[i + 1]) {
+                let dirty = written.dirty.contains(number.slot) && !stack.contains(number.slot);
+                let held = if inst.dying.contains(number.slot) { Slot::Dead } else { Slot::Holds { value: number.value, dirty } };
+                window.slots.insert(number.slot, held);
+            }
+            for &(reg, slot, unboxed) in &written.outputs {
+                window.regs[reg] = if stack.contains(slot) { None } else { Some((window.value(slot).expect("an output's value"), unboxed)) };
+            }
+            insts.push(InstOut { window: start, before, at, out });
         }
         (BlockOut { entry: entry.clone(), insts }, jumped)
     }
@@ -1471,28 +1406,26 @@ mod tests {
         ran.visits.iter().filter(|(visited, _)| *visited == b).map(|(_, emits)| emits).skip(1).collect()
     }
 
-    /// Random contents of the window over the values `values` partitions slots into: each register
-    /// holding none, or a value, named by all its slots or by some, in a random form, some of them
-    /// dirty. A value may be in two registers, in either form.
+    /// Random contents of the window over the values `values` partitions slots into, each known by
+    /// its index there: each register holding none, or a value, which all its slots or its first
+    /// hold in the table, some of them dirty. A value may be in two registers, in either form.
     fn random_contents(rng: &mut Rng, values: &[Slots]) -> Contents {
         let mut contents = Contents::default();
-        let mut held = Slots::default();
         for reg in 0..WINDOW {
             let unboxed = rng.below(3) == 0;
             // Another copy of a value a register holds already.
-            if rng.below(6) == 0 && let Some(other) = contents.regs[..reg].iter().flatten().next().copied() {
-                contents.regs[reg] = Some(Held { unboxed, ..other });
+            if rng.below(6) == 0 && let Some((value, _)) = contents.regs[..reg].iter().flatten().next().copied() {
+                contents.regs[reg] = Some((value, unboxed));
                 continue;
             }
-            let value = values[rng.below(values.len())];
-            let names = if rng.below(2) == 0 { value } else { Slots::of(value.iter().next().expect("a value of some slot")) };
-            if rng.below(2) == 0 || value.iter().any(|slot| held.contains(slot)) {
+            let value = rng.below(values.len());
+            if rng.below(2) == 0 || contents.regs.iter().flatten().any(|&(v, _)| v == value as u32) {
                 continue;
             }
-            held.union(&value);
-            contents.regs[reg] = Some(Held { slots: names, unboxed });
-            if rng.below(2) == 0 {
-                contents.dirty.union(&names);
+            contents.regs[reg] = Some((value as u32, unboxed));
+            let names: Vec<usize> = if rng.below(2) == 0 { values[value].iter().collect() } else { values[value].iter().take(1).collect() };
+            for slot in names {
+                contents.slots.insert(slot, Slot::Holds { value: value as u32, dirty: rng.below(2) == 0 });
             }
         }
         contents
@@ -1630,13 +1563,13 @@ mod tests {
         // 0 makes slot 0, reads slot 1, and goes to 1, which reads slot 0 and leaves.
         let input = region(vec![vec![out(0), test(1), jump(&[1])], vec![test(0), Kind::Leave]], &[]);
         let w = |reg: usize| Loc { reg, unboxed: false };
-        let held = |slot: usize| Some(Held { slots: slots(&[slot]), unboxed: false });
         // Slot 0 dirty in w0, and also slot 1, clean, in w1.
         let mut made = Contents::default();
-        made.regs[0] = held(0);
-        made.dirty = slots(&[0]);
+        made.regs[0] = Some((0, false));
+        made.slots.insert(0, Slot::Holds { value: 0, dirty: true });
         let mut read = made.clone();
-        read.regs[1] = held(1);
+        read.regs[1] = Some((1, false));
+        read.slots.insert(1, Slot::Holds { value: 1, dirty: false });
         let entry = made.clone();
         let place = |window: &Contents, before: &[Emit], at: At, out: Vec<Vec<Emit>>| InstOut {
             window: window.clone(),
@@ -1669,8 +1602,12 @@ mod tests {
             ("the op runs where it has no stencil", Box::new(|a: &mut Allocation| a.blocks[0].insts[0].at = At::Skip(WINDOW))),
             ("the leave doesn't store slot 0", Box::new(|a: &mut Allocation| a.blocks[1].insts[1].out[0].clear())),
             ("the jump leaves slot 0 in another register", Box::new(move |a: &mut Allocation| a.blocks[0].insts[2].out[0].push(Emit::Move { dst: w(0), src: w(1) }))),
-            ("block 1 claims slot 0 clean", Box::new(|a: &mut Allocation| a.blocks[1].entry.dirty = Slots::default())),
-            ("an instruction's window claims slot 0 clean", Box::new(|a: &mut Allocation| a.blocks[0].insts[2].window.dirty = Slots::default())),
+            ("block 1 claims slot 0 clean", Box::new(|a: &mut Allocation| {
+                a.blocks[1].entry.slots.insert(0, Slot::Holds { value: 0, dirty: false });
+            })),
+            ("an instruction's window claims slot 0 clean", Box::new(|a: &mut Allocation| {
+                a.blocks[0].insts[2].window.slots.insert(0, Slot::Holds { value: 0, dirty: false });
+            })),
             ("slot 1 is kept in SCRATCH across the op before it", Box::new(move |a: &mut Allocation| {
                 a.blocks[0].insts[0].before.push(Emit::Load { reg: SCRATCH, slot: 1, unboxed: false });
                 a.blocks[0].insts[1].before = [Emit::Move { dst: w(1), src: scratch }].into_iter().collect();
@@ -1859,9 +1796,10 @@ mod tests {
     #[test]
     fn a_region_entered_from_a_window_keeps_it() {
         let mut input = region(vec![vec![test(0), test(1), bin(0, 1, 2), test(2), Kind::Leave]], &[]);
-        input.entered.regs[3] = Some(Held { slots: slots(&[0]), unboxed: false });
-        input.entered.regs[5] = Some(Held { slots: slots(&[1]), unboxed: false });
-        input.entered.dirty = slots(&[0]);
+        input.entered.regs[3] = Some((0, false));
+        input.entered.regs[5] = Some((1, false));
+        input.entered.slots.insert(0, Slot::Holds { value: 0, dirty: true });
+        input.entered.slots.insert(1, Slot::Holds { value: 1, dirty: false });
         let allocation = allocated(&input);
         assert!(allocation.entered.is_empty(), "entering the region: {:?}", allocation.entered);
     }
@@ -1894,9 +1832,12 @@ mod tests {
     #[test]
     fn a_value_is_loaded_once() {
         let mut contents = Contents::default();
-        contents.regs[0] = Some(Held { slots: slots(&[0]), unboxed: false });
-        contents.regs[1] = Some(Held { slots: slots(&[0]), unboxed: true });
-        contents.regs[2] = Some(Held { slots: slots(&[2, 3]), unboxed: false });
+        contents.regs[0] = Some((0, false));
+        contents.regs[1] = Some((0, true));
+        contents.regs[2] = Some((1, false));
+        contents.slots.insert(0, Slot::Holds { value: 0, dirty: false });
+        contents.slots.insert(2, Slot::Holds { value: 1, dirty: false });
+        contents.slots.insert(3, Slot::Holds { value: 1, dirty: false });
         let fills = contents.loads();
         assert_eq!(loads(&fills), 2, "{fills:?}");
     }

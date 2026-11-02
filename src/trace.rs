@@ -66,6 +66,9 @@ pub struct Block {
     pub clobbers: Vec<(usize, Slots)>,
     /// The class of each slot's value at the block's start, if its context knows one.
     pub classes: Vec<Option<u32>>,
+    /// The read events of ops that take their slots' values in one form, by index, and whether
+    /// unboxed. See Note [Unboxed doubles].
+    pub forms: Vec<(usize, bool)>,
     /// The index of each residual's first event, then the block's event count: a residual's events
     /// run up to the next one's first.
     pub firsts: Vec<usize>,
@@ -347,6 +350,9 @@ pub struct HotPath {
     /// Each value's uses at edges leaving each line it is on, as `uses` has them: into a block that
     /// wants it, or into a block compiled already whose window holds it.
     pub leaving: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
+    /// Where ops read each value along each line it is on in one form, as `uses` has them, and
+    /// whether unboxed.
+    pub forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher>,
 }
 
 /// A run of events along which slots name values, one after another. See Note [Value numbering].
@@ -717,6 +723,12 @@ ascent::ascent! {
     // value a slot names at its start if it is used there or after along the block's trace.
     relation used(u32, Line, (usize, usize));
     relation used_off(u32, Line, (usize, usize));
+    // Where each value is read along a line it is on by an op taking it in one form, and whether
+    // unboxed.
+    relation read_in(BlockId, usize, bool);
+    relation read_form(u32, Line, (usize, usize), bool);
+    read_form(*value, *line, (*k, *i), *unboxed) <-- read_in(b, i, unboxed), read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+        segment(b, slot, first, last, value), if first <= i && i <= last;
     used(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         segment(b, slot, first, last, value), if first <= i && i <= last;
     used(*value, *line, (*k, *i)) <-- dirty_at(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
@@ -883,6 +895,7 @@ impl Region {
         }
         for (b, block) in self.blocks.iter().enumerate() {
             program.copy.extend(block.copies.iter().map(|&(at, from, to)| (id(b), at, from, to)));
+            program.read_in.extend(block.forms.iter().map(|&(at, unboxed)| (id(b), at, unboxed)));
             program.clobber.extend(block.clobbers.iter().map(|&(at, slots)| (id(b), at, slots)));
             program.class.extend(block.classes.iter().enumerate().filter_map(|(slot, class)| Some((id(b), slot, (*class)?))));
             program.residual_start.extend(block.firsts[..block.firsts.len() - 1].iter().enumerate().map(|(r, &first)| (id(b), r, first)));
@@ -972,6 +985,14 @@ impl Region {
             places
         };
         let (uses, leaving) = (placed(&program.used), placed(&program.used_off));
+        let mut forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher> = HashMap::default();
+        for &(value, line, (k, event), unboxed) in &program.read_form {
+            forms.entry((first_of[&value], line_of(&line))).or_default().push(((k, before(block_on(&line, k), event)), unboxed));
+        }
+        for at in forms.values_mut() {
+            at.sort_unstable();
+            at.dedup();
+        }
         let brought = dirty.clone();
         let stale = by_block(&program.dirty_start);
         let observed = by_block(&program.observed);
@@ -979,7 +1000,7 @@ impl Region {
         for &(b, r, slots) in &program.killed {
             kills[index[&b]][r] = slots;
         }
-        HotPath { next, ends, future, numbers, stale, observed, kills, brought, uses, leaving }
+        HotPath { next, ends, future, numbers, stale, observed, kills, brought, uses, leaving, forms }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest
