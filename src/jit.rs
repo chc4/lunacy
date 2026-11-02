@@ -2659,7 +2659,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     }
 
     /// Trace the region entered at `entry`, its blocks `ids`, as `input` and `traced` have it: its
-    /// blocks, which of them head loops, its traces and their future uses, and how often its ops
+    /// blocks, which of them head loops, its traces, and how often its ops
     /// make a value only the next residual along its line reads, for `just trace-sql`.
     #[cfg(feature = "tracing")]
     fn trace_traced(&self, entry: BlockId, ids: &[BlockId], input: &Input, traced: &crate::window_alloc::Traced) {
@@ -2722,18 +2722,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             ("moves_out", weighed(&mut probe.move_out.iter().map(|&(_, b)| b)).into()),
         ]);
         let headers: Vec<usize> = region.loop_headers().collect();
-        let crate::trace::HotPath { next, future, numbers, .. } = hot;
+        let crate::trace::HotPath { next, numbers, .. } = hot;
         let listed = |slots: &Slots| slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(" ");
-        // Each hint by the order it is first seen in.
-        let mut hint_ids: HashMap<*const crate::trace::Hint, usize, FxBuildHasher> = HashMap::default();
         for (b, &block) in ids.iter().enumerate() {
             let edges = region.succs(b).iter().map(|&to| format!("{}:{}", ids[to].0, region.edge(b, to))).collect::<Vec<_>>().join(" ");
-            let (uses, reads) = (listed(&future[b].uses), listed(&future[b].reads));
-            let hints = future[b].hints.iter().map(|(slot, hint)| {
-                let fresh = hint_ids.len();
-                let written = if hint.written.get() { "w" } else { "" };
-                format!("{slot}:{}{written}", hint_ids.entry(Rc::as_ptr(hint)).or_insert(fresh))
-            }).collect::<Vec<_>>().join(" ");
             let events = region.blocks[b].events.iter().map(|event| match event {
                 Event::Read(slot) => format!("r{slot}"),
                 Event::Write(slot) => format!("w{slot}"),
@@ -2751,9 +2743,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ("weight", region.blocks[b].weight.into()),
                 ("edges", edges.as_str().into()),
                 ("header", u64::from(headers.contains(&b)).into()),
-                ("future", uses.as_str().into()),
-                ("reads", reads.as_str().into()),
-                ("hints", hints.as_str().into()),
                 ("next", next[b].map_or_else(String::new, |n| ids[n].0.to_string()).as_str().into()),
                 ("events", events.as_str().into()),
                 ("residuals", residuals.as_str().into()),
@@ -2768,13 +2757,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         }
         for (at, trace) in traces.iter().enumerate() {
             let blocks = trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ");
-            let (uses, reads) = (listed(&future[trace[0]].uses), listed(&future[trace[0]].reads));
             crate::tracing::instant("jit", "trace", &[
                 ("region", entry.0.into()),
                 ("trace", at.into()),
                 ("blocks", blocks.as_str().into()),
-                ("future", uses.as_str().into()),
-                ("reads", reads.as_str().into()),
                 ("visit", visit[at].into()),
             ]);
         }

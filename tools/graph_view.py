@@ -22,13 +22,6 @@ trace a box around its blocks, its edges as wide as they are heavy.
 writes DIR/index.html, each TRACE a Perfetto trace named for its benchmark
 (`nbody.fxt`).
 
-`futures` lists, for each benchmark traced in both of two directories of such
-traces, whether its first region has the same traces in both and the blocks
-whose future use, future reads or written slots differ between them, and fails
-if any does.
-
-    tools/graph_view.py futures BEFORE AFTER
-
 They run in the devshell, which has `dot` and `trace_processor_shell`.
 """
 import argparse
@@ -309,24 +302,20 @@ TRACE_COLORS = ['#2f6b4f', '#9a5b13', '#3b5a9c', '#8e3b6b', '#56702a', '#2c6f7d'
 
 def first_region(tp):
     """The first region traced in the run `tp` holds: its entry, its function, the edge it tiered
-    up on, its blocks and its traces, with their future uses."""
+    up on, its blocks and its traces."""
     entries = list(tp.query('SELECT region FROM jit_region_block ORDER BY ts LIMIT 1'))
     if not entries:
         return None
     region = entries[0].region
     blocks = [dict(block=r.block, pc=r.pc, weight=r.weight, header=bool(r.header),
-                   edges=[(int(t), int(w)) for t, w in (e.split(':') for e in (r.edges or '').split())],
-                   future=[int(slot) for slot in (r.future or '').split()], reads=r.reads or '', hints=r.hints or '',
-                   entry=r.entry or '', plan=r.plan or '')
-              for r in tp.query(f'SELECT block, pc, weight, header, edges, future, reads, hints, entry, plan FROM jit_region_block WHERE region = {region} ORDER BY ts')]
-    rows = list(tp.query(f'SELECT trace, blocks, future, reads, visit FROM jit_trace WHERE region = {region} ORDER BY trace'))
+                   edges=[(int(t), int(w)) for t, w in (e.split(':') for e in (r.edges or '').split())])
+              for r in tp.query(f'SELECT block, pc, weight, header, edges FROM jit_region_block WHERE region = {region} ORDER BY ts')]
+    rows = list(tp.query(f'SELECT trace, blocks, visit FROM jit_trace WHERE region = {region} ORDER BY trace'))
     traces = [[int(b) for b in r.blocks.split()] for r in rows]
-    futures = [[int(slot) for slot in (r.future or '').split()] for r in rows]
-    reads = [r.reads or '' for r in rows]
     visits = [r.visit for r in rows]
     tier_up = next(iter(tp.query(f'SELECT entered_from, recent, forced FROM jit_tier_up WHERE block = {region} ORDER BY ts LIMIT 1')), None)
     compile_ = next(iter(tp.query(f'SELECT source, line FROM jit_compile WHERE block_id = {region} ORDER BY ts LIMIT 1')), None)
-    return dict(region=region, blocks=blocks, traces=traces, futures=futures, reads=reads, visits=visits,
+    return dict(region=region, blocks=blocks, traces=traces, visits=visits,
                 tier_up=None if tier_up is None else dict(source=tier_up.entered_from, recent=tier_up.recent, forced=bool(tier_up.forced)),
                 function=None if compile_ is None or compile_.source is None else f'{compile_.source}:{compile_.line}')
 
@@ -351,10 +340,7 @@ def region_dot(region):
         for b in trace:
             block = blocks[b]
             label = f'{b}\\npc {block["pc"]} · {block["weight"]}' + ('\\nloop header' if block['header'] else '')
-            plan = block['plan'].replace('\n', '\\n') or 'none'
-            extra = (f', tooltip="future use (slot:hint): {block["hints"] or "none"}\\nfuture reads: {block["reads"] or "none"}'
-                     f'\\nentry window: {block["entry"] or "none"}\\nplan:\\n{plan}"')
-            extra += ', peripheries=2' if block['header'] else ''
+            extra = ', peripheries=2' if block['header'] else ''
             extra += ', penwidth=2.2' if b == region['region'] else ''
             lines.append(f'    b{b} [label="{label}"{extra}];')
         lines.append('  }')
@@ -388,37 +374,6 @@ def traces(args):
     page = TRACES_PAGE.replace('__TITLE__', html.escape(args.title)).replace('__RUNS__', json.dumps(runs).replace('</', '<\\/'))
     (out / 'index.html').write_text(page)
     print(out / 'index.html')
-
-
-def futures(args):
-    """Each benchmark's first-region blocks whose future use differs between two `traces` runs'
-    directories, by block."""
-    sys.path.insert(0, str(Path(__file__).parent))
-    import trace_sql
-    differ = 0
-    for before_path in sorted(Path(args.before).glob('*.fxt')):
-        after_path = Path(args.after) / before_path.name
-        if not after_path.exists():
-            print(f'{before_path.stem}: no trace after')
-            continue
-        before, after = (first_region(trace_sql.connect(str(path))) for path in (before_path, after_path))
-        if before is None or after is None or before['region'] != after['region']:
-            print(f'{before_path.stem}: not the same first region')
-            differ += 1
-            continue
-        # A block's future use, reads, and the slots its hints say come in written.
-        def known(block):
-            written = sorted(int(hint.split(':')[0]) for hint in block['hints'].split() if 'w' in hint.split(':')[1])
-            return (block['future'], block['reads'], written)
-        uses = {b['block']: known(b) for b in after['blocks']}
-        changed = [(b['block'], known(b), uses.get(b['block'])) for b in before['blocks'] if uses.get(b['block']) != known(b)]
-        same = 'the same traces' if before['traces'] == after['traces'] else 'other traces'
-        print(f'{before_path.stem}: {len(before["traces"])} traces before, {len(after["traces"])} after ({same}), '
-              f'{len(changed)} of {len(before["blocks"])} blocks\' future uses differ')
-        for block, was, now in changed:
-            print(f'  block {block}: {was} before, {now} after')
-        differ += bool(changed)
-    sys.exit(1 if differ else 0)
 
 
 TRACES_PAGE = """<title>__TITLE__</title>
@@ -530,8 +485,7 @@ button:focus-visible, select:focus-visible { outline: 2px solid var(--accent); o
     run.traces.forEach((trace, at) => {
       const li = document.createElement("li"), sw = document.createElement("span"), text = document.createElement("span");
       sw.className = "swatch"; sw.style.background = colors[at % colors.length];
-      const future = run.futures[at].length ? run.futures[at].join(" ") : "none";
-      text.textContent = "trace " + at + " (visit " + run.visits[at] + "): " + trace.join(" ") + "  \u00b7  future use: " + future + "  \u00b7  reads: " + (run.reads[at] || "none");
+      text.textContent = "trace " + at + " (visit " + run.visits[at] + "): " + trace.join(" ");
       li.append(sw, text); list.append(li);
     });
     view.innerHTML = run.svg;
@@ -590,11 +544,8 @@ def main():
     t.add_argument('--out', required=True)
     t.add_argument('--title', default='Region Traces')
     t.add_argument('traces', nargs='+', help='Perfetto traces, each named for its benchmark')
-    f = modes.add_parser('futures', help='the blocks whose future use differs between two traces runs')
-    f.add_argument('before', help='a directory of Perfetto traces, each named for its benchmark')
-    f.add_argument('after')
     args = ap.parse_args()
-    {'compare': compare, 'traces': traces, 'futures': futures}[args.mode](args)
+    {'compare': compare, 'traces': traces}[args.mode](args)
 
 
 if __name__ == '__main__':
