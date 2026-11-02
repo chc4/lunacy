@@ -671,7 +671,7 @@ ascent::ascent! {
     first_write_at(*b, *slot, first) <-- writes_slot(b, slot), agg first = min(i) in write(b, i, slot);
     // The slots a block writes before each of its stores and jumps.
     lattice written_by(BlockId, usize, Slots);
-    written_by(*b, *i, Slots::default()) <-- stores(b, i);
+    written_by(*b, *i, Slots::default()) <-- reads_stack(b, i);
     written_by(*b, *i, Slots::default()) <-- jump(b, i, _);
     written_by(*b, *i, Slots::of(*slot)) <-- written_by(b, i, _), write(b, k, slot), if k < i;
     // The slots dead at the start of each residual: the block writes them later, and nothing before
@@ -682,7 +682,7 @@ ascent::ascent! {
     stop(*b, *i, *slot) <-- read(b, i, slot);
     stop(*b, *i, slot) <-- clobber(b, i, slots), for slot in slots.iter();
     relation barrier(BlockId, usize);
-    barrier(*b, *i) <-- stores(b, i);
+    barrier(*b, *i) <-- reads_stack(b, i);
     barrier(*b, *i) <-- jump(b, i, _);
     relation stopped(BlockId, usize, usize, usize);
     stopped(*b, *j, *slot, *i) <-- write(b, j, slot), stop(b, i, slot), if i < j;
@@ -695,23 +695,24 @@ ascent::ascent! {
     lattice observed(BlockId, Slots);
     observed(*b, Slots::of(*slot)) <-- read(b, _, slot), !writes_slot(b, slot);
     observed(*b, Slots::of(*slot)) <-- read(b, i, slot), first_write_at(b, slot, first), if i < first;
-    observed(*b, Slots::every().without(written)) <-- stores(b, i), written_by(b, i, written);
+    observed(*b, Slots::every().without(written)) <-- reads_stack(b, i), written_by(b, i, written);
     observed(*b, *slots) <-- clobber(b, _, slots);
     observed(*b, slots.without(written)) <-- jump(b, i, n), observed(n, slots), written_by(b, i, written);
-    // An event where the window is stored, and the slots that may be dirty there: written before it
-    // in its block since a flush, or dirty at the block's start with no flush before it.
-    relation stores(BlockId, usize);
-    stores(*b, *i) <-- exit(b, i, _);
-    stores(*b, *i) <-- leave(b, i);
-    stores(*b, *i) <-- flush(b, i);
+    // An event that may read every slot's stack home, an exit, a bailout or a flush, and the slots
+    // that may be dirty there: written before it in its block since a flush, or dirty at the
+    // block's start with no flush before it.
+    relation reads_stack(BlockId, usize);
+    reads_stack(*b, *i) <-- exit(b, i, _);
+    reads_stack(*b, *i) <-- leave(b, i);
+    reads_stack(*b, *i) <-- flush(b, i);
     relation flush_before(BlockId, usize, usize);
-    flush_before(*b, *i, *j) <-- stores(b, i), flush(b, j), if j < i;
+    flush_before(*b, *i, *j) <-- reads_stack(b, i), flush(b, j), if j < i;
     relation last_flush_before(BlockId, usize, usize);
-    last_flush_before(*b, *i, f) <-- stores(b, i), agg f = max(j) in flush_before(b, i, j);
+    last_flush_before(*b, *i, f) <-- reads_stack(b, i), agg f = max(j) in flush_before(b, i, j);
     relation dirty_at(BlockId, usize, usize);
-    dirty_at(*b, *i, *slot) <-- stores(b, i), write(b, j, slot), if j < i, last_flush_before(b, i, f), if j > f;
-    dirty_at(*b, *i, *slot) <-- stores(b, i), write(b, j, slot), if j < i, !flush_before(b, i, _);
-    dirty_at(*b, *i, slot) <-- stores(b, i), !flush_before(b, i, _), dirty_start(b, slots), for slot in slots.iter();
+    dirty_at(*b, *i, *slot) <-- reads_stack(b, i), write(b, j, slot), if j < i, last_flush_before(b, i, f), if j > f;
+    dirty_at(*b, *i, *slot) <-- reads_stack(b, i), write(b, j, slot), if j < i, !flush_before(b, i, _);
+    dirty_at(*b, *i, slot) <-- reads_stack(b, i), !flush_before(b, i, _), dirty_start(b, slots), for slot in slots.iter();
     // An edge leaving its block's line: any but the jump into the next block of its trace.
     relation crossing(BlockId, usize, BlockId);
     crossing(*b, *i, *t) <-- jump(b, i, t), !step(b, t);

@@ -1469,6 +1469,23 @@ impl Plans {
     fn block(&self, id: &BlockId) -> Option<&BlockOut> {
         self.index.get(id).map(|&b| &self.allocation.blocks[b])
     }
+
+    /// The snapshot of block `id`'s residual `off`, which bails out to the interpreter: the stores
+    /// making every slot's stack home current there.
+    fn snapshot(&self, id: &BlockId, off: usize) -> &[Emit] {
+        let b = self.index[id];
+        self.allocation.snapshots.get(&(b, off)).unwrap_or_else(|| panic!("block {}'s residual {off} bails out with no snapshot: its input doesn't say it bails", id.0))
+    }
+}
+
+/// Whether the JIT checks its gas before residual `off` of `residuals` (feature `gas`), where it
+/// may bail out: before each residual but those inside a run of window residuals, charged for with
+/// its first, and the `Branch` or `Select` taking an op's exit, which JIT code takes by where it
+/// goes, not by `select`, which the interpreter would read.
+fn gas_checked(residuals: &[Residual], off: usize) -> bool {
+    let window = |r: &Residual| matches!(r, Residual::ExecWindow(_) | Residual::GuardDynamic(_) | Residual::Emit(_));
+    let inside_run = window(&residuals[off]) && off.checked_sub(1).is_some_and(|p| window(&residuals[p]));
+    cfg!(feature = "gas") && !inside_run && !matches!(residuals[off], Residual::Branch { .. } | Residual::Select(_))
 }
 
 /// The tag test of a guard of `expected` on the value in register `v`: a
@@ -2656,7 +2673,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 (Residual::Thunk(_) | Residual::Tripped(_), _) => Kind::Leave,
                 _ => Kind::Flush,
             };
-            insts.push(Inst { dying, kind });
+            // A gas check, and an unlinked patchable jump's exit, bail out. See Note [Snapshots].
+            let bails = gas_checked(residuals, off) || matches!(res, Residual::PatchableJump(_));
+            insts.push(Inst { dying, bails, kind });
         }
         insts
     }
@@ -3029,11 +3048,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 dynasm!(ops
                     ; => label
                 );
-                // Not between an op and the `Branch` or `Select` taking its exit, which JIT code
-                // takes by where it goes, not by `select`, which the interpreter would read.
                 #[cfg(feature = "gas")]
-                if !matches!(res, Residual::Branch { .. } | Residual::Select(_)) {
-                    emit_gas_check(ops, off, block.instructions[off..].iter().take_while(|r| window(r)).count().max(1), &placed.window.stores());
+                if gas_checked(&block.instructions, off) {
+                    emit_gas_check(ops, off, block.instructions[off..].iter().take_while(|r| window(r)).count().max(1), plans.snapshot(&id, off));
                 }
             }
             let counted = window_count!(self.jctx, ops, placed.before);
@@ -3645,7 +3662,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     for emit in moves {
                         emit_window_move(ops, emit, offset.get());
                     }
-                    let snapshot = pool.snapshot(ops, Location(id, off), depth.get(), offset.get(), window.stores());
+                    let snapshot = pool.snapshot(ops, Location(id, off), depth.get(), offset.get(), plans.snapshot(&id, off).iter().copied());
                     let exit = ops.new_dynamic_label();
                     pool.stubs.push((exit, Stub::Exit { snapshot }));
                     let at = ops.offset().0;
@@ -4122,7 +4139,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         self.jctx.region_sites.push((id, off, ops.offset().0, placed.window.clone()));
                         ops.extend(&NOP5);
                     }
-                    let stores = placed.out[0].clone();
+                    let stores = plans.snapshot(&id, off).to_vec();
                     let counted = window_count!(self.jctx, ops, stores);
                     window_dump!(self.jctx, "      exit after {}{counted}", emits_line(&stores));
                     // See Note [Snapshots].
