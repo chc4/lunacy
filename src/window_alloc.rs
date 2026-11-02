@@ -107,7 +107,8 @@ pub struct BlockIn {
 /// An instruction of a block.
 #[derive(Debug, Clone)]
 pub struct Inst {
-    /// The slots whose values die at its start: nothing reads them again before they are written.
+    /// The slots whose values die at its start: no code reads them again before they are written.
+    /// A bailout still reads them, as it reads every slot's stack home.
     pub dying: Slots,
     /// Where it may leave for the interpreter, which reads every slot's stack home, besides where
     /// its kind does: a leave before it runs, a flush before and after.
@@ -561,10 +562,9 @@ impl State {
         Ok(())
     }
 
-    /// Check that every one of `slots` whose value isn't dead is current on the stack, for code
-    /// that may read any of them: nothing reads a dead value.
+    /// Check that every one of `slots` is current on the stack, for code that may read any of them.
     fn all_stored(&self, slots: &Slots, what: &dyn Fn() -> String) -> Result<(), String> {
-        for slot in slots.iter().filter(|&slot| self.current(slot) != Value::Poison) {
+        for slot in slots.iter() {
             self.stored(slot, what)?;
         }
         Ok(())
@@ -616,6 +616,33 @@ impl State {
     }
 }
 
+/// The slots an instruction's code reads, and those it writes. A bailout's, a flush's and an exit's
+/// reads of the stack are none of them.
+fn accesses(kind: &Kind) -> (Slots, Slots) {
+    let (mut reads, mut writes) = (Slots::default(), Slots::default());
+    let mut operands = |operands: &[Operand]| {
+        for operand in operands {
+            if operand.access.reads() {
+                reads.insert(operand.slot);
+            }
+            if operand.access.writes() {
+                writes.insert(operand.slot);
+            }
+        }
+    };
+    match kind {
+        Kind::Window { operands: ops, stack, .. } => {
+            operands(ops);
+            writes.union(&stack.writes);
+        }
+        Kind::Emitted { operands: ops } => operands(ops),
+        &Kind::Guard(slot) => reads.insert(slot),
+        Kind::StackWrite(written) => writes.union(written),
+        Kind::Leave | Kind::Flush | Kind::Jump(_) | Kind::Neutral => {}
+    }
+    (reads, writes)
+}
+
 /// Every slot `input` names.
 fn named(input: &Input) -> Slots {
     let mut slots = Slots::default();
@@ -650,9 +677,11 @@ fn named(input: &Input) -> Slots {
 /// Check `allocation` against `input`: each block is checked on its own, from what its entry
 /// window says it holds. Each op must find its inputs' current values where it reads them, in
 /// their forms, at a `SKIP` it has a stencil at; each store must write its slot's current value;
-/// whatever reads the stack must find it current; each leave's window must hold what it says; and
-/// each jump must leave the window its target is entered with, as must the region's entry from the
-/// window it is entered with. The first failure, described.
+/// whatever reads the stack, every bailout included, must find every slot current; each leave's
+/// window must hold what it says; and each jump must leave the window its target is entered with,
+/// as must the region's entry from the window it is entered with. A slot an entry window says is
+/// dead holds a value nothing may read, so the claim fails at the first read reaching it. No
+/// instruction may read a slot its input says died before it. The first failure, described.
 pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
     let slots = named(input);
     if allocation.blocks.len() != input.blocks.len() {
@@ -666,11 +695,16 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
             return Err(format!("block {b}: {} instructions allocated, of {}", out.insts.len(), block.insts.len()));
         }
         let mut state = State::entered(&out.entry, &block.classes, 0);
+        // The slots the input says no code reads before they are written.
+        let mut died = Slots::default();
         for (i, (inst, placed)) in block.insts.iter().zip(&out.insts).enumerate() {
             let what = || format!("block {b}, instruction {i}");
-            for slot in inst.dying.iter() {
-                state.current.insert(slot, Value::Poison);
+            died.union(&inst.dying);
+            let (reads, writes) = accesses(&inst.kind);
+            if let Some(slot) = reads.iter().find(|&slot| died.contains(slot)) {
+                return Err(format!("{}: reads slot {slot}, whose value its input says died", what()));
             }
+            died = died.without(&writes);
             // Emitted ops and stencils use `SCRATCH`, so it holds nothing from one instruction to
             // the next.
             state.halves[SCRATCH] = [None; 2];
@@ -807,7 +841,6 @@ fn events(block: &BlockIn) -> Block {
     let (mut copies, mut firsts, mut forms) = (Vec::new(), Vec::new(), Vec::new());
     for inst in &block.insts {
         firsts.push(events.len());
-        events.extend(inst.dying.iter().map(Event::Write));
         // A leave's and a flush's own events read every stack home.
         if inst.bails.before && !matches!(inst.kind, Kind::Leave | Kind::Flush) {
             events.push(Event::Leave);
@@ -1268,7 +1301,7 @@ impl<'a> Planner<'a> {
         let mut jumped = Vec::new();
         let mut snapshots = Vec::new();
         for (i, inst) in self.input.blocks[b].insts.iter().enumerate() {
-            for slot in inst.dying.iter().chain(self.traced.hot.kills[b][i].iter()) {
+            for slot in self.traced.hot.kills[b][i].iter() {
                 window.kill(slot);
             }
             let start = window.clone();
@@ -1311,13 +1344,10 @@ impl<'a> Planner<'a> {
                 Kind::StackWrite(_) | Kind::Neutral => (SmallVec::new(), At::Nowhere, Written::default()),
             };
             // The values the instruction's events start: its outputs unflushed, but those whose
-            // stack homes it writes itself, and the slots it writes on the stack, flushes or lets
-            // die current there.
+            // stack homes it writes itself, and the slots it writes on the stack or flushes current
+            // there.
             while let Some(number) = runs.next_if(|number| number.start <= firsts[i + 1]) {
-                match inst.dying.contains(number.slot) {
-                    true => window.kill(number.slot),
-                    false => window.name(number.slot, number.value, !written.unflushed.contains(number.slot) || stack.contains(number.slot)),
-                }
+                window.name(number.slot, number.value, !written.unflushed.contains(number.slot) || stack.contains(number.slot));
             }
             for &(reg, slot, unboxed) in &written.outputs {
                 window.regs[reg] = if stack.contains(slot) { None } else { Some((window.value(slot).expect("an output's value"), unboxed)) };
@@ -1591,8 +1621,9 @@ mod tests {
 
     /// A random region of up to 7 blocks over 6 slots, of every kind of instruction, every block
     /// reachable from the first, entered with random contents half the time. No block's context
-    /// claims slots equal and no instruction claims values die, as a random region's paths needn't
-    /// make either so.
+    /// claims slots equal, as a random region's paths needn't make them so. A slot's value dies at
+    /// an instruction only where its block rewrites the slot after it with no code reading it, and
+    /// no jump, before: bailouts, leaves and flushes may come between.
     fn random_input(rng: &mut Rng) -> Input {
         const SLOTS: usize = 6;
         let n = 1 + rng.below(7);
@@ -1653,6 +1684,19 @@ mod tests {
         let mut input = region(blocks, &weights);
         for inst in input.blocks.iter_mut().flat_map(|block| block.insts.iter_mut()) {
             inst.bails = Bails { before: rng.below(8) == 0, after: rng.below(8) == 0 };
+        }
+        for block in &mut input.blocks {
+            for i in 0..block.insts.len() {
+                let slot = rng.below(SLOTS);
+                if rng.below(3) != 0 {
+                    continue;
+                }
+                // The first instruction from here that reads it, leaves the block, or writes it.
+                let next = block.insts[i..].iter().map(|inst| (accesses(&inst.kind), matches!(inst.kind, Kind::Jump(_)))).find(|((reads, writes), jumps)| reads.contains(slot) || *jumps || writes.contains(slot));
+                if let Some(((reads, writes), false)) = next && !reads.contains(slot) && writes.contains(slot) {
+                    block.insts[i].dying.insert(slot);
+                }
+            }
         }
         if rng.below(2) == 0 {
             let values = random_values(rng, SLOTS);
@@ -1829,15 +1873,38 @@ mod tests {
         assert_eq!(stores_of(&ran.leaves[0], 0), 1, "the leave stores slot 0's last value once: {ran:?}");
     }
 
-    /// Values an instruction says die at its start are never stored, though unflushed and then
-    /// flushed.
+    /// A bailout reads every slot, so the checker rejects an allocation leaving one stale there:
+    /// one whose value no code reads again, which the allocator stores for the bailout, and one an
+    /// entry window says is dead though the block bails out before it writes the slot.
     #[test]
-    fn dying_values_are_not_stored() {
-        let mut input = region(vec![vec![out(0), out(1), test(2), Kind::Flush, Kind::Leave]], &[]);
-        input.blocks[0].insts[2].dying = slots(&[0, 1]);
-        let ran = along(&input, &allocated(&input), &[0]);
-        let emits = everything(&ran);
-        assert_eq!((stores_of(&emits, 0), stores_of(&emits, 1)), (0, 0), "{ran:?}");
+    fn the_checker_rejects_stale_slots_at_bailouts() {
+        fn unstored<C: FromIterator<Emit>>(emits: &[Emit]) -> C {
+            emits.iter().copied().filter(|emit| !matches!(emit, Emit::Store { slot: 0, .. })).collect()
+        }
+        // Slot 0's value dies at instruction 1, and the bailout at 2 reads it before 3 rewrites it.
+        let mut input = region(vec![vec![out(0), test(1), test(2), out(0), Kind::Leave]], &[]);
+        input.blocks[0].insts[1].dying = slots(&[0]);
+        input.blocks[0].insts[2].bails.before = true;
+        let mut allocation = allocated(&input);
+        let bailing = (0, 2, Bail::Before);
+        let stored = stores_of(&allocation.snapshots[&bailing], 0) + (0..=2).map(|i| stores_of(&allocation.blocks[0].insts[i].before, 0)).sum::<usize>();
+        assert_eq!(stored, 1, "slot 0 is stored once for the bailout: {allocation:?}");
+        let snapshot = unstored(&allocation.snapshots[&bailing]);
+        allocation.snapshots.insert(bailing, snapshot);
+        for i in 0..=2 {
+            allocation.blocks[0].insts[i].before = unstored(&allocation.blocks[0].insts[i].before);
+        }
+        assert!(check(&input, &allocation).is_err(), "slot 0 is stale at the bailout: {allocation:?}");
+        // Block 1 bails out before it rewrites slot 0, which block 0 made.
+        let mut input = region(vec![vec![out(0), jump(&[1])], vec![test(1), out(0), Kind::Leave]], &[]);
+        input.blocks[1].insts[0].bails.before = true;
+        let mut allocation = allocated(&input);
+        allocation.blocks[1].entry.kill(0);
+        allocation.blocks[0].insts[1].out[0] = unstored(&allocation.blocks[0].insts[1].out[0]);
+        let bailing = (1, 0, Bail::Before);
+        let snapshot = unstored(&allocation.snapshots[&bailing]);
+        allocation.snapshots.insert(bailing, snapshot);
+        assert!(check(&input, &allocation).is_err(), "block 1's entry claims slot 0 dead: {allocation:?}");
     }
 
     /// A copy of a value a register holds emits no code: the copy's slot names the same value.
@@ -1877,9 +1944,9 @@ mod tests {
     /// before it left it.
     #[test]
     fn ops_run_where_their_inputs_are() {
-        let mut input = region(vec![vec![out(0), out(1), emitted(0, 1, 2), index(0, 2, 3), index(0, 3, 4), test(4), Kind::Leave]], &[]);
-        // The value it takes there dies with it, as an expression's temporary does.
-        input.blocks[0].insts[5].dying = slots(&[3]);
+        // The value it takes there is rewritten before anything reads it, as an expression's
+        // temporary may be.
+        let input = region(vec![vec![out(0), out(1), emitted(0, 1, 2), index(0, 2, 3), index(0, 3, 4), test(4), out(3), Kind::Leave]], &[]);
         let allocation = allocated(&input);
         for i in [2, 4] {
             assert!(allocation.blocks[0].insts[i].before.is_empty(), "instruction {i}: {:?}", allocation.blocks[0].insts[i]);
