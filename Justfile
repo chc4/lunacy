@@ -1,5 +1,5 @@
 set shell := ["bash", "-c"]
-TEST_FEATURES := "counters graph jit gas gc_sanitize"
+TEST_FEATURES := "counters graph jit gas sanitize"
 # Runs hyperfine makes of each command before timing it, so the CPU has ramped
 # up and caches are warm.
 WARMUP := "3"
@@ -36,7 +36,7 @@ tests: test test-stencils
 # The library's unit tests whose names contain `filter`, as `test` runs them:
 # quicker than the whole suite while iterating.
 unit filter:
-    {{SHARED}} cargo test --features "gc_sanitize" --lib {{filter}}
+    {{SHARED}} cargo test --features "sanitize" --lib {{filter}}
 
 # How long the JIT's passes over a region take on generated regions of 100, 1000 and 10000
 # blocks, built in release (src/trace.rs `scaling`).
@@ -54,11 +54,11 @@ test:
     # The interpreter-only build, without the JIT, as `interpreter-compile` builds it, compiles
     {{SHARED}} cargo check --no-default-features --features "{{INTERPRETER_FEATURES}}" --bin bench --bin lunacy --target-dir ./target/interpreter
     # GC correctness tests
-    {{SHARED}} cargo test "gc::" --features "gc_test,gc_sanitize" -- --test-threads 1
+    {{SHARED}} cargo test "gc::" --features "gc_test,sanitize" -- --test-threads 1
     # Normal interpreter tests
-    {{SHARED}} cargo test --features "gc_sanitize"
+    {{SHARED}} cargo test --features "sanitize"
     # Interpreter GC stress test
-    {{SHARED}} cargo test --features "gc_stress gc_sanitize"
+    {{SHARED}} cargo test --features "gc_stress sanitize"
     just golden-watchpoints
     # Heap reset frees (no leak); needs the real finalizer, so runs without gc_sanitize
     {{SHARED}} cargo test --test gc_reset_frees
@@ -142,7 +142,7 @@ profile-golden name freq='997' build='release':
     set -euo pipefail
     case "{{build}}" in
         release) flags="--release"; graph="fp" ;;
-        debug) flags="--features gc_sanitize"; graph="dwarf,65528" ;;
+        debug) flags="--features sanitize"; graph="dwarf,65528" ;;
         *) echo "build is release or debug, not {{build}}"; exit 1 ;;
     esac
     bin=$({{SHARED}} cargo test $flags --test golden_tests --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "golden_tests" and .executable != null) | .executable')
@@ -219,13 +219,13 @@ golden-versions-rev ref +names:
 golden-times:
     #!/usr/bin/env bash
     set -euo pipefail
-    {{SHARED}} cargo test --features gc_sanitize --test golden_tests test_golden -- --nocapture | grep '^golden test took' | sort -t' ' -k4 -g -r
+    {{SHARED}} cargo test --features sanitize --test golden_tests test_golden -- --nocapture | grep '^golden test took' | sort -t' ' -k4 -g -r
 
 golden-watchpoints:
-    LUNACY_GOLDEN=watch,frozen,frozen_alias,unwatched,resume_trip {{SHARED}} cargo test --features "gc_sanitize watchpoints" --test golden_tests test_golden
+    LUNACY_GOLDEN=watch,frozen,frozen_alias,unwatched,resume_trip {{SHARED}} cargo test --features "sanitize watchpoints" --test golden_tests test_golden
 
 golden +names:
-    LUNACY_GOLDEN={{replace(names, " ", ",")}} {{SHARED}} cargo test --features gc_sanitize --test golden_tests test_golden
+    LUNACY_GOLDEN={{replace(names, " ", ",")}} {{SHARED}} cargo test --features sanitize --test golden_tests test_golden
 
 # `golden` built optimized, which runs the JIT's copied stencils as a debug build doesn't. With no
 # `names` it runs every golden test. `GOLDEN_FEATURES` names features to build with, as in
@@ -245,7 +245,7 @@ golden-gas seed='':
     [ -n "$seed" ] || seed=$RANDOM$RANDOM
     echo "seed $seed"
     status=0
-    LUNACY_GOLDEN_GAS_SEED=$seed {{SHARED}} cargo test --features "gc_sanitize gas" --test golden_tests test_golden -- --nocapture > working/golden-gas.log 2>&1 || status=$?
+    LUNACY_GOLDEN_GAS_SEED=$seed {{SHARED}} cargo test --features "sanitize gas" --test golden_tests test_golden -- --nocapture > working/golden-gas.log 2>&1 || status=$?
     grep -E "panicked|ran past|test result|mismatch" -B1 working/golden-gas.log | grep -v "^--" | tail -n 20
     exit $status
 
@@ -260,14 +260,14 @@ golden-conservative seed='' profile='dev':
     [ -n "$seed" ] || seed=$RANDOM$RANDOM
     echo "seed $seed"
     status=0
-    LUNACY_GOLDEN_EFFECT_SEED=$seed {{SHARED}} cargo test --profile {{profile}} --features "gc_sanitize conservative_information" --test golden_tests test_golden -- --nocapture > working/golden-conservative.log 2>&1 || status=$?
+    LUNACY_GOLDEN_EFFECT_SEED=$seed {{SHARED}} cargo test --profile {{profile}} --features "sanitize conservative_information" --test golden_tests test_golden -- --nocapture > working/golden-conservative.log 2>&1 || status=$?
     grep -E "panicked|ran past|test result|mismatch" -B1 working/golden-conservative.log | grep -v "^--" | tail -n 20
     exit $status
 
 # Golden tests `names`, each run with an effect at each of its specializer's yields in turn,
 # failing with how many of those runs fail. See Note [Conservative information].
 golden-conservative-every +names:
-    LUNACY_GOLDEN={{replace(names, " ", ",")}} LUNACY_GOLDEN_EFFECT_EVERY=1 {{SHARED}} cargo test --features "gc_sanitize conservative_information" --test golden_tests test_golden -- --nocapture 2>&1 | grep -E "yields fail|panicked|test result"
+    LUNACY_GOLDEN={{replace(names, " ", ",")}} LUNACY_GOLDEN_EFFECT_EVERY=1 {{SHARED}} cargo test --features "sanitize conservative_information" --test golden_tests test_golden -- --nocapture 2>&1 | grep -E "yields fail|panicked|test result"
 
 # Runs of window residuals in a benchmark (docs/jit-register-cache.md): run it on
 # the LBBV interpreter tier (every block entry counted, none hidden by the JIT)
@@ -486,7 +486,7 @@ window-dump-stats *dumps='bench/window_dumps/*.txt':
 [env("RUST_LOG", "debug")]
 [env("RUST_BACKTRACE","1")]
 test-debug:
-    {{SHARED}} cargo test --features "gc_sanitize" -- --nocapture
+    {{SHARED}} cargo test --features "sanitize" -- --nocapture
 
 watch:
     cargo watch -- cargo test

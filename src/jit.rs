@@ -2046,6 +2046,10 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             let linked = self.jctx.waiting.get(&id).and_then(|sites| sites.last()).map(|site| site.window.clone()).unwrap_or_default();
             let (ids, input, _) = self.trace_region(id, policy, offset, linked);
             plans = Plans { allocation: crate::window_alloc::allocate(&input), index: ids.iter().enumerate().map(|(b, &id)| (id, b)).collect() };
+            #[cfg(feature = "check_allocations")]
+            if let Err(error) = crate::window_alloc::check(&input, &plans.allocation) {
+                panic!("region entered at block {}: {error}", id.0);
+            }
             let window = plans.allocation.blocks[0].entry.clone();
             let loads = window.loads();
             jit_note!(self.jctx, ops, "load the entry window");

@@ -952,8 +952,6 @@ struct Jumped {
     at: usize,
     target: usize,
     to: usize,
-    /// Its event, among its block's.
-    event: usize,
     window: Contents,
     /// Whether it may leave for the interpreter after its edge's code.
     after: bool,
@@ -1301,8 +1299,7 @@ impl<'a> Planner<'a> {
                     for (j, target) in targets.iter().enumerate() {
                         out.push(match target {
                             &Target::Block(to) => {
-                                let event = firsts[i] + inst.dying.iter().count() + usize::from(bails.before) + j;
-                                jumped.push(Jumped { at: i, target: j, to, event, window: start.clone(), after: bails.after });
+                                jumped.push(Jumped { at: i, target: j, to, window: start.clone(), after: bails.after });
                                 SmallVec::new()
                             }
                             Target::Compiled(contents) => edge(&start, contents, bails.after),
@@ -1361,7 +1358,8 @@ pub fn allocate(input: &Input) -> Allocation {
             snapshots.extend(snapped);
             for jump in jumped {
                 let to = jump.to;
-                if trace.get(k + 1) == Some(&to) && traced.hot.ends[b] == Some(jump.event) {
+                // The trace goes on by the jump to its next block that ends its line.
+                if trace.get(k + 1) == Some(&to) && jump.at + 1 == planner.hots[b] {
                     entries[to] = Some(planner.entry(&jump.window, to, true));
                 } else if entries[to].is_none() {
                     let weight = input.blocks[b].weights.iter().find(|&&(target, _)| target == to).map_or(0, |&(_, weight)| weight);

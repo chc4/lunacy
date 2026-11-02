@@ -42,6 +42,8 @@ store_types = ["counters"] # Count array part stores by what's known of the valu
 # UI library of natives over Dear ImGui (src/bin/varvara.rs).
 varvara_ui = ["dep:imgui", "dep:imgui-glow-renderer", "dep:imgui-sdl2-support", "dep:sdl2", "dep:glow"]
 gc_sanitize = []
+check_allocations = [] # Check each region's window allocation against its input (`window_alloc::check`) as it is made
+sanitize = ["gc_sanitize", "check_allocations"] # The checks the tests run with
 gc_stress = []
 gc_test = []
 unsafe = ["jit", "skip_vec", "unreachable", "hpet_host"]
