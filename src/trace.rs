@@ -323,8 +323,8 @@ impl FutureUse {
 /// numbering].
 pub struct HotPath {
     pub next: Vec<Option<usize>>,
-    /// The index of each block's last jump to the block it goes on into.
-    pub ends: Vec<Option<usize>>,
+    /// The residual of each block's last jump to the block it goes on into.
+    pub jumps: Vec<Option<usize>>,
     pub future: Vec<FutureUse>,
     pub numbers: Vec<Vec<Number>>,
     /// The slots each block may be entered with written since the last flush, along any edge, of
@@ -477,6 +477,11 @@ ascent::ascent! {
     // the hot path. One leaving the region has all of them on it.
     relation end(BlockId, usize);
     end(*b, e) <-- next(b, n), agg e = max(i) in jump(b, i, n);
+    // The residual of that jump: the last starting at or before it.
+    relation started_by_end(BlockId, usize);
+    started_by_end(*b, *r) <-- end(b, e), residual_start(b, r, first), if first <= e;
+    relation ending(BlockId, usize);
+    ending(*b, last) <-- end(b, _), agg last = max(r) in started_by_end(b, r);
     relation leaves(BlockId);
     leaves(*b) <-- events(b, _), !next(b, _);
     relation hot(BlockId, usize);
@@ -913,9 +918,9 @@ impl Region {
         for &(b, to) in &program.next {
             next[index[&b]] = Some(index[&to]);
         }
-        let mut ends = vec![None; n];
-        for &(b, end) in &program.end {
-            ends[index[&b]] = Some(end);
+        let mut jumps = vec![None; n];
+        for &(b, residual) in &program.ending {
+            jumps[index[&b]] = Some(residual);
         }
         // One hint for each value, keyed by its slot and the first block it is carried through.
         let mut hints: HashMap<(usize, BlockId), Rc<Hint>, FxBuildHasher> = HashMap::default();
@@ -992,7 +997,7 @@ impl Region {
         for &(b, r, slots) in &program.killed {
             kills[index[&b]][r] = slots;
         }
-        HotPath { next, ends, future, numbers, stale, observed, kills, brought, uses, leaving, forms }
+        HotPath { next, jumps, future, numbers, stale, observed, kills, brought, uses, leaving, forms }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest

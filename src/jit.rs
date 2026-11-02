@@ -1018,29 +1018,6 @@ fn inline_kills(res: &Residual, offset: usize) -> Slots {
     kills
 }
 
-/// For an `InlineReturn` keeping the window at `off`, the residual after the window ops moving its
-/// results, where the callee's frame's values die, and the slot of the caller's frame past its
-/// results, from which they all do: the caller's temporaries past a call's results are dead. See
-/// Note [Inlined calls].
-fn results_end(residuals: &[Residual], off: usize) -> Option<(usize, usize)> {
-    let res = &residuals[off];
-    let Residual::InlineReturn { call, .. } = res else { return None };
-    if !keeps_frame(res) {
-        return None;
-    }
-    let (mut at, mut end) = (off + 1, *call as usize);
-    while let Some(Residual::ExecWindow(w)) = residuals.get(at) {
-        match w.name() {
-            "Move" => end = end.max(w.operands()[1] + 1),
-            "LoadNil" => end = end.max(w.operands()[0] + 1),
-            "SetTop" => {}
-            _ => break,
-        }
-        at += 1;
-    }
-    Some((at, end))
-}
-
 /// The slots of the frames below the one the window names at `offset`.
 fn slots_below(offset: usize) -> Slots {
     let mut slots = Slots::default();
@@ -1055,13 +1032,6 @@ fn cell_homes(cells: &crate::window::Cells, offset: usize) -> Slots {
     for distance in cells.apart.iter().filter(|&distance| distance < offset) {
         slots.remove(offset - 1 - distance);
     }
-    slots
-}
-
-/// The slots, as the window names them at `offset`, from `end` on.
-fn slots_from(end: usize, offset: usize) -> Slots {
-    let mut slots = Slots::default();
-    (offset + end..256).for_each(|slot| slots.insert(slot));
     slots
 }
 
@@ -2627,11 +2597,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let residuals = &self.blocks[id.0].instructions;
         let stencils = &mut self.jctx.stencils;
         let mut offset = offset;
-        let mut dies = None;
         let mut insts = Vec::new();
         for (off, res) in residuals[..runs_to(residuals)].iter().enumerate() {
-            let dying = dies.filter(|&(at, _)| at == off).map_or_else(Slots::default, |(_, end)| slots_from(end, offset));
-            dies = results_end(residuals, off).or(dies);
             let at = offset;
             offset = offset_past(res, offset);
             // The op the JIT copies for a window op: one with no stencil is called, a flush.
@@ -2686,7 +2653,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // A gas check bails out before the residual, and an unlinked patchable jump's exit
             // after its edge. See Note [Snapshots].
             let bails = Bails { before: gas_checked(residuals, off), after: matches!(res, Residual::PatchableJump(_)) };
-            insts.push(Inst { dying, bails, kind });
+            insts.push(Inst { bails, kind });
         }
         insts
     }
@@ -2701,10 +2668,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         // written one, and an emitted op takes any input and leaves its output there.
         let mut probe = crate::trace::AccumulatorProbe::default();
         for (b, block) in region.blocks.iter().enumerate() {
-            let count = block.firsts.len() - 1;
-            let jump = hot.ends[b].map(|end| block.firsts[..count].partition_point(|&first| first <= end) - 1);
             for (r, inst) in input.blocks[b].insts.iter().enumerate() {
-                match (jump, hot.next[b]) {
+                match (hot.jumps[b], hot.next[b]) {
                     (Some(jump), Some(next)) if r + 1 == jump => probe.follows.push((b, r, next, 0)),
                     _ => probe.follows.push((b, r, b, r + 1)),
                 }

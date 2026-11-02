@@ -107,9 +107,6 @@ pub struct BlockIn {
 /// An instruction of a block.
 #[derive(Debug, Clone)]
 pub struct Inst {
-    /// The slots whose values die at its start: no code reads them again before they are written.
-    /// A bailout still reads them, as it reads every slot's stack home.
-    pub dying: Slots,
     /// Where it may leave for the interpreter, which reads every slot's stack home, besides where
     /// its kind does: a leave before it runs, a flush before and after.
     pub bails: Bails,
@@ -616,33 +613,6 @@ impl State {
     }
 }
 
-/// The slots an instruction's code reads, and those it writes. A bailout's, a flush's and an exit's
-/// reads of the stack are none of them.
-fn accesses(kind: &Kind) -> (Slots, Slots) {
-    let (mut reads, mut writes) = (Slots::default(), Slots::default());
-    let mut operands = |operands: &[Operand]| {
-        for operand in operands {
-            if operand.access.reads() {
-                reads.insert(operand.slot);
-            }
-            if operand.access.writes() {
-                writes.insert(operand.slot);
-            }
-        }
-    };
-    match kind {
-        Kind::Window { operands: ops, stack, .. } => {
-            operands(ops);
-            writes.union(&stack.writes);
-        }
-        Kind::Emitted { operands: ops } => operands(ops),
-        &Kind::Guard(slot) => reads.insert(slot),
-        Kind::StackWrite(written) => writes.union(written),
-        Kind::Leave | Kind::Flush | Kind::Jump(_) | Kind::Neutral => {}
-    }
-    (reads, writes)
-}
-
 /// Every slot `input` names.
 fn named(input: &Input) -> Slots {
     let mut slots = Slots::default();
@@ -650,7 +620,6 @@ fn named(input: &Input) -> Slots {
     add(&mut slots, &input.entered);
     for block in &input.blocks {
         for inst in &block.insts {
-            slots.union(&inst.dying);
             match &inst.kind {
                 Kind::Window { operands, stack, .. } => {
                     operands.iter().for_each(|operand| slots.insert(operand.slot));
@@ -680,8 +649,8 @@ fn named(input: &Input) -> Slots {
 /// whatever reads the stack, every bailout included, must find every slot current; each leave's
 /// window must hold what it says; and each jump must leave the window its target is entered with,
 /// as must the region's entry from the window it is entered with. A slot an entry window says is
-/// dead holds a value nothing may read, so the claim fails at the first read reaching it. No
-/// instruction may read a slot its input says died before it. The first failure, described.
+/// dead holds a value nothing may read, so the claim fails at the first read reaching it. The
+/// first failure, described.
 pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
     let slots = named(input);
     if allocation.blocks.len() != input.blocks.len() {
@@ -695,16 +664,8 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
             return Err(format!("block {b}: {} instructions allocated, of {}", out.insts.len(), block.insts.len()));
         }
         let mut state = State::entered(&out.entry, &block.classes, 0);
-        // The slots the input says no code reads before they are written.
-        let mut died = Slots::default();
         for (i, (inst, placed)) in block.insts.iter().zip(&out.insts).enumerate() {
             let what = || format!("block {b}, instruction {i}");
-            died.union(&inst.dying);
-            let (reads, writes) = accesses(&inst.kind);
-            if let Some(slot) = reads.iter().find(|&slot| died.contains(slot)) {
-                return Err(format!("{}: reads slot {slot}, whose value its input says died", what()));
-            }
-            died = died.without(&writes);
             // Emitted ops and stencils use `SCRATCH`, so it holds nothing from one instruction to
             // the next.
             state.halves[SCRATCH] = [None; 2];
@@ -1048,9 +1009,8 @@ impl<'a> Planner<'a> {
         let hots = (0..n)
             .map(|b| {
                 let (t, k) = places[b];
-                let firsts = &traced.region.blocks[b].firsts;
-                match traced.hot.ends[b] {
-                    Some(end) if traced.traces[t].get(k + 1).is_some() => firsts[..firsts.len() - 1].partition_point(|&first| first <= end),
+                match traced.hot.jumps[b] {
+                    Some(jump) if traced.traces[t].get(k + 1).is_some() => jump + 1,
                     _ => input.blocks[b].insts.len(),
                 }
             })
@@ -1480,7 +1440,7 @@ mod tests {
                         }
                     }
                 }
-                BlockIn { id: b, weight: 0, ran: true, weights: edges, classes: Vec::new(), insts: kinds.into_iter().map(|kind| Inst { dying: Slots::default(), bails: Bails::default(), kind }).collect() }
+                BlockIn { id: b, weight: 0, ran: true, weights: edges, classes: Vec::new(), insts: kinds.into_iter().map(|kind| Inst { bails: Bails::default(), kind }).collect() }
             })
             .collect();
         let ins: Vec<u64> = (0..blocks.len()).map(|to| blocks.iter().flat_map(|block| block.weights.iter()).filter(|&&(t, _)| t == to).map(|&(_, w)| w).sum()).collect();
@@ -1621,9 +1581,7 @@ mod tests {
 
     /// A random region of up to 7 blocks over 6 slots, of every kind of instruction, every block
     /// reachable from the first, entered with random contents half the time. No block's context
-    /// claims slots equal, as a random region's paths needn't make them so. A slot's value dies at
-    /// an instruction only where its block rewrites the slot after it with no code reading it, and
-    /// no jump, before: bailouts, leaves and flushes may come between.
+    /// claims slots equal, as a random region's paths needn't make them so.
     fn random_input(rng: &mut Rng) -> Input {
         const SLOTS: usize = 6;
         let n = 1 + rng.below(7);
@@ -1684,19 +1642,6 @@ mod tests {
         let mut input = region(blocks, &weights);
         for inst in input.blocks.iter_mut().flat_map(|block| block.insts.iter_mut()) {
             inst.bails = Bails { before: rng.below(8) == 0, after: rng.below(8) == 0 };
-        }
-        for block in &mut input.blocks {
-            for i in 0..block.insts.len() {
-                let slot = rng.below(SLOTS);
-                if rng.below(3) != 0 {
-                    continue;
-                }
-                // The first instruction from here that reads it, leaves the block, or writes it.
-                let next = block.insts[i..].iter().map(|inst| (accesses(&inst.kind), matches!(inst.kind, Kind::Jump(_)))).find(|((reads, writes), jumps)| reads.contains(slot) || *jumps || writes.contains(slot));
-                if let Some(((reads, writes), false)) = next && !reads.contains(slot) && writes.contains(slot) {
-                    block.insts[i].dying.insert(slot);
-                }
-            }
         }
         if rng.below(2) == 0 {
             let values = random_values(rng, SLOTS);
@@ -1821,9 +1766,7 @@ mod tests {
             let headers: Vec<usize> = region.loop_headers().collect();
             for pair in traces.iter().flat_map(|trace| trace.windows(2)) {
                 let (b, to) = (pair[0], pair[1]);
-                let end = hot.ends[b].expect("a block its trace goes on from jumps on");
-                let firsts = &region.blocks[b].firsts;
-                let i = firsts[..firsts.len() - 1].partition_point(|&first| first <= end) - 1;
+                let i = hot.jumps[b].expect("a block its trace goes on from jumps on");
                 let Kind::Jump(targets) = &input.blocks[b].insts[i].kind else { panic!("block {b}'s instruction {i} is its trace's jump") };
                 let j = targets.iter().position(|target| matches!(target, &Target::Block(t) if t == to)).expect("the jump to the trace's next block");
                 let edge = &allocation.blocks[b].insts[i].out[j];
@@ -1874,16 +1817,15 @@ mod tests {
     }
 
     /// A bailout reads every slot, so the checker rejects an allocation leaving one stale there:
-    /// one whose value no code reads again, which the allocator stores for the bailout, and one an
-    /// entry window says is dead though the block bails out before it writes the slot.
+    /// one rewritten after the bailout, which the allocator stores for it, and one an entry window
+    /// says is dead though the block bails out before it writes the slot.
     #[test]
     fn the_checker_rejects_stale_slots_at_bailouts() {
         fn unstored<C: FromIterator<Emit>>(emits: &[Emit]) -> C {
             emits.iter().copied().filter(|emit| !matches!(emit, Emit::Store { slot: 0, .. })).collect()
         }
-        // Slot 0's value dies at instruction 1, and the bailout at 2 reads it before 3 rewrites it.
+        // Nothing but the bailout at 2 reads slot 0's value before 3 rewrites it.
         let mut input = region(vec![vec![out(0), test(1), test(2), out(0), Kind::Leave]], &[]);
-        input.blocks[0].insts[1].dying = slots(&[0]);
         input.blocks[0].insts[2].bails.before = true;
         let mut allocation = allocated(&input);
         let bailing = (0, 2, Bail::Before);
