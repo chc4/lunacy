@@ -279,8 +279,8 @@ pub struct HotPath {
     /// The slots whose stack homes each block may read from its start before it writes them. See
     /// Note [Window liveness].
     pub observed: Vec<Slots>,
-    /// The slots each loop's header is brought written since the last flush by its back edges:
-    /// those the loop writes.
+    /// The slots each loop's header is brought written since the last flush by its back edges, of
+    /// those their traces name values for.
     pub brought: Vec<Slots>,
     /// Each value's uses along each line it is on, by its number and the line, in order, as places
     /// on the line: a block's place on it, and a half residual, `2 * r` before residual `r` and
@@ -425,23 +425,6 @@ ascent::ascent! {
     written_after_flush(*b, Slots::of(*slot)) <-- write(b, i, slot), final_flush(b, f), if i > f;
     written_after_flush(*b, Slots::of(*slot)) <-- write(b, _, slot), !final_flush(b, _);
 
-    // A loop's body: the blocks its header reaches without passing through it again that reach one
-    // of its back edges. What its back edges bring its header written is what the body writes after
-    // its last flush, from the header round to them.
-    relation reached(BlockId, BlockId);
-    reached(*h, *h) <-- header(h);
-    reached(*h, *n) <-- reached(h, b), edge(b, n, _), if n != h;
-    relation body(BlockId, BlockId);
-    body(*h, *b) <-- reached(h, b), edge(b, h, _), if h.0 <= b.0;
-    body(*h, *p) <-- body(h, b), if b != h, edge(p, b, _), reached(h, p);
-    lattice round_start(BlockId, BlockId, Slots);
-    lattice round_end(BlockId, BlockId, Slots);
-    round_end(*h, *b, *slots) <-- body(h, b), written_after_flush(b, slots);
-    round_end(*h, *b, *slots) <-- round_start(h, b, slots), !final_flush(b, _);
-    round_start(*h, *n, *slots) <-- round_end(h, b, slots), edge(b, n, _), if n != h, body(h, n);
-    lattice brought(BlockId, Slots);
-    brought(*h, *slots) <-- round_end(h, b, slots), edge(b, h, _), if h.0 <= b.0;
-
     // The values each block's slots name. See Note [Value numbering].
     relation copy(BlockId, usize, usize, usize);
     relation class(BlockId, usize, u32);
@@ -529,6 +512,9 @@ ascent::ascent! {
     lattice dirty_end(BlockId, Slots);
     dirty_end(*b, *slots) <-- written_after_flush(b, slots);
     dirty_end(*b, *slots) <-- dirty_start(b, slots), !final_flush(b, _);
+    // What a loop's back edges bring its header written.
+    lattice brought(BlockId, Slots);
+    brought(*h, *slots) <-- header(h), edge(b, h, _), if h.0 <= b.0, dirty_end(b, slots);
     lattice dirty_reaching(BlockId, Slots);
     dirty_reaching(*n, *slots) <-- edge(b, n, _), dirty_end(b, slots);
     relation entering(BlockId, Slots);
@@ -1016,8 +1002,9 @@ pub(crate) mod tests {
         slots
     }
 
-    /// A loop's header is brought written what the loop writes after its last flush, on every path
-    /// round it: a value only read isn't, nor one a flush stores after the write.
+    /// A loop's header is brought written what its back edges bring written since the last flush,
+    /// on every path round it: a value only read isn't, nor one a flush stores after the write, and
+    /// one written before the loop only if the loop names its slot.
     #[test]
     fn a_loop_brings_its_header_what_it_writes() {
         // 0 enters the loop 1 -> 2 -> 3 -> 1: 1 reads 3, 2 reads 5, and 3 writes 5.
@@ -1028,9 +1015,13 @@ pub(crate) mod tests {
         // The header's own write before a flush-free way round counts.
         let r = region(&[&[E(1)], &[W(5), R(2), E(2)], &[R(5), E(1)]], &[]);
         assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
-        // Both ways round 1 -> 2 -> 1 and 1 -> 3 -> 1, the colder too, and nothing from outside.
+        // Both ways round 1 -> 2 -> 1 and 1 -> 3 -> 1, the colder too, and not 7, which 0 writes and
+        // the loop never names.
         let r = region(&[&[W(7), E(1)], &[R(3), E(2), E(3)], &[W(5), E(1)], &[W(6), E(1)]], &[(3, 1)]);
         assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5, 6]));
+        // 7, which 0 writes and the loop reads, comes round unstored.
+        let r = region(&[&[W(7), E(1)], &[R(7), E(2)], &[W(5), E(1)]], &[]);
+        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5, 7]));
     }
 
     /// A block after another in its trace is entered with the values the other's slots name as it
