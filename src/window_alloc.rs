@@ -107,6 +107,9 @@ pub struct BlockIn {
 /// An instruction of a block.
 #[derive(Debug, Clone)]
 pub struct Inst {
+    /// The slots it writes values nothing uses at its start: the frame a return leaves above its
+    /// caller's top. No register holds them, and no store makes their stack homes current.
+    pub kills: Slots,
     /// Where it may leave for the interpreter, which reads every slot's stack home, besides where
     /// its kind does: a leave before it runs, a flush before and after.
     pub bails: Bails,
@@ -443,12 +446,14 @@ pub fn run(operands: &[Operand], skip: usize) -> SmallVec<[usize; WINDOW]> {
     (0..operands.len()).map(|i| crate::window::register(&accumulated, skip, i)).collect()
 }
 
-/// A value in the checker's model of the window and the stack: an id, or one that nothing may read.
+/// A value in the checker's model of the window and the stack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Value {
     Is(u64),
-    /// A dead slot's: its value is never read.
+    /// The value of a slot an entry window says is dead, which nothing may read.
     Poison,
+    /// The value of a slot its input kills, which nothing reads: any stack home holds it.
+    Killed,
 }
 
 ascent::ascent! {
@@ -553,7 +558,7 @@ impl State {
     /// Check that `loc` holds `slot`'s current value.
     fn holds(&mut self, loc: Loc, slot: usize, what: &dyn Fn() -> String) -> Result<(), String> {
         let current = self.current(slot);
-        if current == Value::Poison || *self.half(loc) != Some(current) {
+        if matches!(current, Value::Poison | Value::Killed) || *self.half(loc) != Some(current) {
             return Err(format!("{}: {loc} doesn't hold slot {slot}'s current value", what()));
         }
         Ok(())
@@ -570,7 +575,7 @@ impl State {
     /// Check that `slot`'s stack home is current.
     fn stored(&self, slot: usize, what: &dyn Fn() -> String) -> Result<(), String> {
         let current = self.current(slot);
-        if current == Value::Poison || self.memory(slot) != current {
+        if current != Value::Killed && (current == Value::Poison || self.memory(slot) != current) {
             return Err(format!("{}: slot {slot}'s stack home isn't current", what()));
         }
         Ok(())
@@ -586,11 +591,15 @@ impl State {
         for (slot, held) in window.slots() {
             named.entry(held.value).or_default().push(slot);
         }
-        // Each of a value's slots holds the same value, or is of one class with one that does.
+        // Each of a value's slots holds the same value, or is of one class with one that does. A
+        // killed slot holds whatever it is said to.
         let one = |state: &State, names: &[usize], held: Option<Value>| -> Result<(), String> {
-            let held = held.or_else(|| names.first().map(|&slot| state.current(slot)));
+            let held = held.or_else(|| names.iter().map(|&slot| state.current(slot)).find(|&current| current != Value::Killed));
             for &slot in names {
                 let current = state.current(slot);
+                if current == Value::Killed {
+                    continue;
+                }
                 let joined = class(slot).is_some_and(|c| names.iter().any(|&other| other != slot && class(other) == Some(c) && Some(state.current(other)) == held));
                 if current == Value::Poison || Some(current) != held && !joined {
                     return Err(format!("{}: slot {slot} doesn't hold the value the window entered says it does", what()));
@@ -620,6 +629,7 @@ fn named(input: &Input) -> Slots {
     add(&mut slots, &input.entered);
     for block in &input.blocks {
         for inst in &block.insts {
+            slots.union(&inst.kills);
             match &inst.kind {
                 Kind::Window { operands, stack, .. } => {
                     operands.iter().for_each(|operand| slots.insert(operand.slot));
@@ -646,7 +656,8 @@ fn named(input: &Input) -> Slots {
 /// Check `allocation` against `input`: each block is checked on its own, from what its entry
 /// window says it holds. Each op must find its inputs' current values where it reads them, in
 /// their forms, at a `SKIP` it has a stencil at; each store must write its slot's current value;
-/// whatever reads the stack, every bailout included, must find every slot current; each leave's
+/// whatever reads the stack, every bailout included, must find every slot current but those its
+/// input kills, which hold nothing anything reads; each leave's
 /// window must hold what it says; and each jump must leave the window its target is entered with,
 /// as must the region's entry from the window it is entered with. A slot an entry window says is
 /// dead holds a value nothing may read, so the claim fails at the first read reaching it. The
@@ -666,6 +677,9 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
         let mut state = State::entered(&out.entry, &block.classes, 0);
         for (i, (inst, placed)) in block.insts.iter().zip(&out.insts).enumerate() {
             let what = || format!("block {b}, instruction {i}");
+            for slot in inst.kills.iter() {
+                state.current.insert(slot, Value::Killed);
+            }
             // Emitted ops and stencils use `SCRATCH`, so it holds nothing from one instruction to
             // the next.
             state.halves[SCRATCH] = [None; 2];
@@ -802,6 +816,7 @@ fn events(block: &BlockIn) -> Block {
     let (mut copies, mut firsts, mut forms) = (Vec::new(), Vec::new(), Vec::new());
     for inst in &block.insts {
         firsts.push(events.len());
+        events.extend(inst.kills.iter().map(Event::Kill));
         // A leave's and a flush's own events read every stack home.
         if inst.bails.before && !matches!(inst.kind, Kind::Leave | Kind::Flush) {
             events.push(Event::Leave);
@@ -863,16 +878,17 @@ fn events(block: &BlockIn) -> Block {
 // built (Note [Trace register allocation]). The pass keeps the window as the code will have it:
 // the value each register holds and its form, the slots whose stack homes are unflushed, and the
 // slots whose values are dead. What it knows of the code ahead comes from the trace builder's
-// dataflow: where each value is next used, the slots each block may be entered with written, and
-// the values dead at each instruction (Note [Window liveness]).
+// dataflow: where each value is next used, in a register and on the stack, the slots each block
+// may be entered with written, and those it observes (Note [Window liveness]).
 //
 // A value is worth its register until its next use along its line, a use in the trace's own code
 // before one only at an edge leaving it. Before an op, its inputs go into its operands'
 // registers, and each value used after the op that the op would overwrite moves to a register
 // the op leaves alone: one holding nothing used again, else the one holding the value used
 // latest, which is let go, or the moved value is let go if it is used latest itself. A window op
-// runs at the `SKIP` whose code costs least. An unflushed value let go is stored, unless it is
-// dead or the op rewrites its slot.
+// runs at the `SKIP` whose code costs least. An unflushed value let go is stored if anything
+// uses its stack home ahead, unless the op rewrites its slot. A value an instruction kills holds
+// no register and is never stored.
 //
 // A block a trace goes on into is entered with the values the window holds at the jump into it
 // that the block wants, in their registers and forms. A trace's first block is entered so from
@@ -1041,6 +1057,13 @@ impl<'a> Planner<'a> {
         self.worth_from(value, self.line(b, i), (self.places[b].1, 2 * i + 1))
     }
 
+    /// Whether anything uses the stack home of `value` from instruction `i` of block `b` on, along
+    /// its line. See Note [Window liveness].
+    fn home_used(&self, value: u32, b: usize, i: usize) -> bool {
+        let homes = self.traced.hot.homes.get(&(value, self.line(b, i)));
+        homes.and_then(|at| at.last()).is_some_and(|&last| last >= (self.places[b].1, 2 * i))
+    }
+
     /// The form the next op reading `value` in one form along block `b`'s trace from its start
     /// takes it in, if one does.
     fn next_form(&self, value: u32, b: usize) -> Option<bool> {
@@ -1134,18 +1157,15 @@ impl<'a> Planner<'a> {
             }
         }
         let mut emits = SmallVec::new();
-        // A value whose slot is dead from the next instruction is let go with no store, unless
-        // this one may leave for the interpreter after it runs, which reads it.
-        let dies = match self.input.blocks[b].insts[i].bails().after {
-            true => Slots::default(),
-            false => self.traced.hot.kills[b].get(i + 1).copied().unwrap_or_default(),
-        };
+        // An unflushed value let go is stored if anything uses its stack home after the op takes its
+        // inputs: the op's bailout after it runs, or anything after it.
+        let after = self.input.blocks[b].insts[i].bails().after;
         for slot in window.unflushed().collect::<SmallVec<[usize; WINDOW]>>() {
             let value = window.value(slot).expect("an unflushed slot's value");
             if survives(&want, value) || rewritten.contains(slot) {
                 continue;
             }
-            if dies.contains(slot) {
+            if !after && !self.home_used(value, b, i + 1) {
                 window.kill(slot);
                 continue;
             }
@@ -1261,7 +1281,7 @@ impl<'a> Planner<'a> {
         let mut jumped = Vec::new();
         let mut snapshots = Vec::new();
         for (i, inst) in self.input.blocks[b].insts.iter().enumerate() {
-            for slot in self.traced.hot.kills[b][i].iter() {
+            for slot in inst.kills.iter() {
                 window.kill(slot);
             }
             let start = window.clone();
@@ -1305,9 +1325,12 @@ impl<'a> Planner<'a> {
             };
             // The values the instruction's events start: its outputs unflushed, but those whose
             // stack homes it writes itself, and the slots it writes on the stack or flushes current
-            // there.
+            // there; and those it kills, dead.
             while let Some(number) = runs.next_if(|number| number.start <= firsts[i + 1]) {
-                window.name(number.slot, number.value, !written.unflushed.contains(number.slot) || stack.contains(number.slot));
+                match number.dead {
+                    true => window.kill(number.slot),
+                    false => window.name(number.slot, number.value, !written.unflushed.contains(number.slot) || stack.contains(number.slot)),
+                }
             }
             for &(reg, slot, unboxed) in &written.outputs {
                 window.regs[reg] = if stack.contains(slot) { None } else { Some((window.value(slot).expect("an output's value"), unboxed)) };
@@ -1440,7 +1463,7 @@ mod tests {
                         }
                     }
                 }
-                BlockIn { id: b, weight: 0, ran: true, weights: edges, classes: Vec::new(), insts: kinds.into_iter().map(|kind| Inst { bails: Bails::default(), kind }).collect() }
+                BlockIn { id: b, weight: 0, ran: true, weights: edges, classes: Vec::new(), insts: kinds.into_iter().map(|kind| Inst { kills: Slots::default(), bails: Bails::default(), kind }).collect() }
             })
             .collect();
         let ins: Vec<u64> = (0..blocks.len()).map(|to| blocks.iter().flat_map(|block| block.weights.iter()).filter(|&&(t, _)| t == to).map(|&(_, w)| w).sum()).collect();
@@ -1581,7 +1604,9 @@ mod tests {
 
     /// A random region of up to 7 blocks over 6 slots, of every kind of instruction, every block
     /// reachable from the first, entered with random contents half the time. No block's context
-    /// claims slots equal, as a random region's paths needn't make them so.
+    /// claims slots equal, as a random region's paths needn't make them so. An instruction kills a
+    /// slot only where its block writes the slot after it with no code reading it, and no jump,
+    /// before, as a correct program's return does: bailouts, leaves and flushes may come between.
     fn random_input(rng: &mut Rng) -> Input {
         const SLOTS: usize = 6;
         let n = 1 + rng.below(7);
@@ -1643,11 +1668,52 @@ mod tests {
         for inst in input.blocks.iter_mut().flat_map(|block| block.insts.iter_mut()) {
             inst.bails = Bails { before: rng.below(8) == 0, after: rng.below(8) == 0 };
         }
+        for block in &mut input.blocks {
+            for i in 0..block.insts.len() {
+                let slot = rng.below(SLOTS);
+                if rng.below(3) != 0 {
+                    continue;
+                }
+                // The first instruction from here that reads it, leaves the block, or writes it.
+                let next = block.insts[i..].iter().map(|inst| (code_accesses(&inst.kind), matches!(inst.kind, Kind::Jump(_)))).find(|((reads, writes), jumps)| reads.contains(slot) || *jumps || writes.contains(slot));
+                if let Some(((reads, writes), false)) = next && !reads.contains(slot) && writes.contains(slot) {
+                    block.insts[i].kills.insert(slot);
+                }
+            }
+        }
         if rng.below(2) == 0 {
             let values = random_values(rng, SLOTS);
             input.entered = random_contents(rng, &values);
         }
         input
+    }
+
+    /// The slots `kind`'s code reads, and those it writes: the operands an op reads and writes, the
+    /// slot a guard tests, and the stack homes a window op or a stack write writes.
+    fn code_accesses(kind: &Kind) -> (Slots, Slots) {
+        let (mut reads, mut writes) = (Slots::default(), Slots::default());
+        let mut operands = |operands: &[Operand]| {
+            for operand in operands {
+                if operand.access.reads() {
+                    reads.insert(operand.slot);
+                }
+                if operand.access.writes() {
+                    writes.insert(operand.slot);
+                }
+            }
+        };
+        match kind {
+            Kind::Window { operands: ops, stack, .. } => {
+                operands(ops);
+                reads.union(&stack.reads);
+                writes.union(&stack.writes);
+            }
+            Kind::Emitted { operands: ops } => operands(ops),
+            &Kind::Guard(slot) => reads.insert(slot),
+            Kind::StackWrite(written) => writes.union(written),
+            Kind::Leave | Kind::Flush | Kind::Jump(_) | Kind::Neutral => {}
+        }
+        (reads, writes)
     }
 
     /// Random regions are allocated, and every allocation checks.
@@ -1847,6 +1913,32 @@ mod tests {
         let snapshot = unstored(&allocation.snapshots[&bailing]);
         allocation.snapshots.insert(bailing, snapshot);
         assert!(check(&input, &allocation).is_err(), "block 1's entry claims slot 0 dead: {allocation:?}");
+    }
+
+    /// A value a return kills is never stored, though bailouts come after it.
+    #[test]
+    fn killed_values_are_never_stored() {
+        let mut input = region(vec![vec![out(3), test(0), test(1), Kind::Leave]], &[]);
+        input.blocks[0].insts[1].kills = slots(&[3]);
+        input.blocks[0].insts[2].bails.before = true;
+        let allocation = allocated(&input);
+        let ran = along(&input, &allocation, &[0]);
+        let snapshots: Vec<&SmallVec<[Emit; WINDOW]>> = allocation.snapshots.values().collect();
+        assert_eq!(stores_of(&everything(&ran), 3) + snapshots.iter().map(|snapshot| stores_of(snapshot, 3)).sum::<usize>(), 0, "{allocation:?}");
+    }
+
+    /// A value no longer in a register is stored only if something uses its stack home later: one
+    /// whose slot the next block rewrites before it observes it isn't, though nothing in its own
+    /// block rewrites it.
+    #[test]
+    fn values_nothing_uses_on_the_stack_are_not_stored() {
+        // 0 makes slot 0's value, then eight more that it reads, pushing 0's out of the window.
+        let mut first: Vec<Kind> = (0..=WINDOW).map(out).collect();
+        first.extend((1..=WINDOW).map(test));
+        first.push(jump(&[1]));
+        let input = region(vec![first, vec![out(0), Kind::Leave]], &[]);
+        let ran = along(&input, &allocated(&input), &[0, 1]);
+        assert_eq!(stores_of(&everything(&ran), 0), 0, "{ran:?}");
     }
 
     /// A copy of a value a register holds emits no code: the copy's slot names the same value.

@@ -1018,6 +1018,36 @@ fn inline_kills(res: &Residual, offset: usize) -> Slots {
     kills
 }
 
+/// For an `InlineReturn` keeping the window at `off`, the residual after the window ops moving its
+/// results, which kills the callee's frame, and the slot of the caller's frame past its results,
+/// its top, from which it does: nothing reads a returned frame above its caller's top. See Note
+/// [Inlined calls].
+fn results_end(residuals: &[Residual], off: usize) -> Option<(usize, usize)> {
+    let res = &residuals[off];
+    let Residual::InlineReturn { call, .. } = res else { return None };
+    if !keeps_frame(res) {
+        return None;
+    }
+    let (mut at, mut end) = (off + 1, *call as usize);
+    while let Some(Residual::ExecWindow(w)) = residuals.get(at) {
+        match w.name() {
+            "Move" => end = end.max(w.operands()[1] + 1),
+            "LoadNil" => end = end.max(w.operands()[0] + 1),
+            "SetTop" => {}
+            _ => break,
+        }
+        at += 1;
+    }
+    Some((at, end))
+}
+
+/// The slots, as the window names them at `offset`, from `end` on.
+fn slots_from(end: usize, offset: usize) -> Slots {
+    let mut slots = Slots::default();
+    (offset + end..256).for_each(|slot| slots.insert(slot));
+    slots
+}
+
 /// The slots of the frames below the one the window names at `offset`.
 fn slots_below(offset: usize) -> Slots {
     let mut slots = Slots::default();
@@ -2597,8 +2627,11 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let residuals = &self.blocks[id.0].instructions;
         let stencils = &mut self.jctx.stencils;
         let mut offset = offset;
+        let mut returned = None;
         let mut insts = Vec::new();
         for (off, res) in residuals[..runs_to(residuals)].iter().enumerate() {
+            let kills = returned.filter(|&(at, _)| at == off).map_or_else(Slots::default, |(_, end)| slots_from(end, offset));
+            returned = results_end(residuals, off).or(returned);
             let at = offset;
             offset = offset_past(res, offset);
             // The op the JIT copies for a window op: one with no stencil is called, a flush.
@@ -2653,7 +2686,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // A gas check bails out before the residual, and an unlinked patchable jump's exit
             // after its edge. See Note [Snapshots].
             let bails = Bails { before: gas_checked(residuals, off), after: matches!(res, Residual::PatchableJump(_)) };
-            insts.push(Inst { bails, kind });
+            insts.push(Inst { kills, bails, kind });
         }
         insts
     }
@@ -2729,6 +2762,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             let events = region.blocks[b].events.iter().map(|event| match event {
                 Event::Read(slot) => format!("r{slot}"),
                 Event::Write(slot) => format!("w{slot}"),
+                Event::Kill(slot) => format!("k{slot}"),
                 Event::Flush => "flush".into(),
                 Event::Leave => "leave".into(),
                 Event::Edge(to) => format!("->{}", ids[*to].0),

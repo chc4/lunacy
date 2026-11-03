@@ -34,6 +34,9 @@ pub enum Event {
     Read(usize),
     /// A window write of the slot.
     Write(usize),
+    /// A write of the slot with a value nothing uses: the frame a return leaves above its caller's
+    /// top.
+    Kill(usize),
     /// A residual that clobbers the window or reads the stack.
     Flush,
     /// An exit to the interpreter, which reads the stack.
@@ -250,8 +253,16 @@ impl Policy {
 // setting a cell that may be the home, or an edge into a block observing it. A
 // block entered with a dirty value of a slot it doesn't observe writes the slot
 // before anything sees the value, so the edge drops the value instead of storing
-// it. Within a block, a slot it writes before anything may observe its home is
-// dead from the last thing that may, and the window drops it there too.
+// it.
+//
+// A value's stack home is used where a slot naming it is read, which reloads it
+// if no register holds it then; where the stack is read while a slot names it;
+// where a jump goes into a block observing a slot naming it; and
+// where its line jumps into a cold path that uses its home. A dirty value is
+// stored where it loses its register only with such a use ahead, so one whose
+// slots are rewritten before anything observes them is let go. A return writes
+// the slots above its caller's top with values nothing uses, the callee's dead
+// frame: no register holds them and nothing stores them.
 
 /// What a region's traces do, from their dataflow: where each block's trace goes on, the values
 /// its slots name, and where each is used, written and observed. See Notes [Value numbering] and
@@ -268,9 +279,6 @@ pub struct HotPath {
     /// The slots whose stack homes each block may read from its start before it writes them. See
     /// Note [Window liveness].
     pub observed: Vec<Slots>,
-    /// The slots dead at the start of each block's residuals: the block writes them before
-    /// anything may observe their stack homes. See Note [Window liveness].
-    pub kills: Vec<Vec<Slots>>,
     /// The slots each loop's header is brought written since the last flush by its back edges:
     /// those the loop writes.
     pub brought: Vec<Slots>,
@@ -285,6 +293,9 @@ pub struct HotPath {
     /// Where ops read each value along each line it is on in one form, as `uses` has them, and
     /// whether unboxed.
     pub forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher>,
+    /// Where each value's stack home is used along each line it is on, as `uses` has them. See
+    /// Note [Window liveness].
+    pub homes: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
 }
 
 /// A run of events along which slots name values, one after another. See Note [Value numbering].
@@ -306,6 +317,8 @@ pub struct Number {
     pub last: usize,
     /// The value's number: the lowest of those it is one value with.
     pub value: u32,
+    /// Whether a kill begins it: nothing uses it.
+    pub dead: bool,
 }
 
 /// What a block's slots name at one of its events.
@@ -385,6 +398,8 @@ ascent::ascent! {
     relation events(BlockId, usize);
     relation read(BlockId, usize, usize);
     relation write(BlockId, usize, usize);
+    // The writes of values nothing uses.
+    relation kill(BlockId, usize, usize);
     relation flush(BlockId, usize);
     relation jump(BlockId, usize, BlockId);
     relation exit(BlockId, usize, Slots);
@@ -536,23 +551,8 @@ ascent::ascent! {
     written_by(*b, *i, Slots::default()) <-- reads_stack(b, i);
     written_by(*b, *i, Slots::default()) <-- jump(b, i, _);
     written_by(*b, *i, Slots::of(*slot)) <-- written_by(b, i, _), write(b, k, slot), if k < i;
-    // The slots dead at the start of each residual: the block writes them later, and nothing before
-    // the write may observe their stack homes, a read of one, an op setting a cell that may be its
-    // home, a store of the window or a jump. See Note [Window liveness].
+    // The first event of each residual.
     relation residual_start(BlockId, usize, usize);
-    relation stop(BlockId, usize, usize);
-    stop(*b, *i, *slot) <-- read(b, i, slot);
-    relation barrier(BlockId, usize);
-    barrier(*b, *i) <-- reads_stack(b, i);
-    barrier(*b, *i) <-- jump(b, i, _);
-    relation stopped(BlockId, usize, usize, usize);
-    stopped(*b, *j, *slot, *i) <-- write(b, j, slot), stop(b, i, slot), if i < j;
-    stopped(*b, *j, *slot, *i) <-- write(b, j, slot), barrier(b, i), if i < j;
-    relation last_stop(BlockId, usize, usize, usize);
-    last_stop(*b, *j, *slot, last) <-- write(b, j, slot), agg last = max(i) in stopped(b, j, slot, i);
-    lattice killed(BlockId, usize, Slots);
-    killed(*b, *r, Slots::of(*slot)) <-- residual_start(b, r, p), write(b, j, slot), if p <= j, last_stop(b, j, slot, last), if last < p;
-    killed(*b, *r, Slots::of(*slot)) <-- residual_start(b, r, p), write(b, j, slot), if p <= j, !stopped(b, j, slot, _);
     lattice observed(BlockId, Slots);
     observed(*b, Slots::of(*slot)) <-- read(b, _, slot), !writes_slot(b, slot);
     observed(*b, Slots::of(*slot)) <-- read(b, i, slot), first_write_at(b, slot, first), if i < first;
@@ -593,7 +593,7 @@ ascent::ascent! {
     used(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         segment(b, slot, first, last, value), if first <= i && i <= last;
     used(*value, *line, (*k, *i)) <-- dirty_at(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
-        segment(b, slot, first, last, value), if first <= i && i <= last;
+        segment(b, slot, first, last, value), if first <= i && i <= last, !born_dead(value);
     relation live_into(BlockId, usize);
     live_into(*t, *slot) <-- trace(tr, k, t), let line = Line::Trace(*tr), segment(t, slot, 0, _, value), used(value, line, at), if *at >= (*k, 0);
     live_into(*t, *slot) <-- trace(tr, k, t), let line = Line::Trace(*tr), segment(t, slot, 0, _, value), used_off(value, line, at), if *at >= (*k, 0);
@@ -607,6 +607,21 @@ ascent::ascent! {
     // so that the back edges carry them dirty, and the edges into the loop pay for them instead.
     used(*value, line, (*k, 0)) <-- header(h), trace(t, k, h), let line = Line::Trace(*t), brought(h, written), observed(h, seen),
         segment(h, slot, 0, _, value), if written.contains(*slot) && seen.contains(*slot);
+
+    // The values a kill begins, which nothing uses.
+    relation born_dead(u32);
+    born_dead(*value) <-- kill(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi, let at = (*k, *i + 1),
+        begins(line, slot, from, value), if *from == at;
+    // Where each value's stack home is used along a line it is on. See Note [Window liveness].
+    relation home_used(u32, Line, (usize, usize));
+    home_used(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+        segment(b, slot, first, last, value), if first <= i && i <= last;
+    home_used(*value, *line, (*k, *i)) <-- reads_stack(b, i), span(line, b, k, lo, hi), if lo <= i && i < hi,
+        segment(b, slot, first, last, value), if first <= i && i <= last, !born_dead(value);
+    home_used(*value, *line, (*k, *i)) <-- jump(b, i, t), observed(t, seen), span(line, b, k, lo, hi), if lo <= i && i < hi,
+        segment(b, slot, first, last, value), if first <= i && i <= last && seen.contains(*slot);
+    home_used(*value, line, (*k, *e)) <-- valued(cold, _, from, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
+        home_used(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
 }
 
 // The values a window or emitted op makes that the residual after it along its line reads, which
@@ -747,6 +762,10 @@ impl Region {
                 match *event {
                     Event::Read(slot) => program.read.push((id(b), i, slot)),
                     Event::Write(slot) => program.write.push((id(b), i, slot)),
+                    Event::Kill(slot) => {
+                        program.write.push((id(b), i, slot));
+                        program.kill.push((id(b), i, slot));
+                    }
                     Event::Flush => program.flush.push((id(b), i)),
                     Event::Edge(target) => program.jump.push((id(b), i, id(target))),
                     Event::Exit(slots) => program.exit.push((id(b), i, slots)),
@@ -788,11 +807,12 @@ impl Region {
         for &(value, Dual(first)) in &program.value {
             first_of.insert(value, first);
         }
+        let dead: HashSet<u32, FxBuildHasher> = program.born_dead.iter().map(|&(value,)| value).collect();
         let mut runs: HashSet<(BlockId, usize, usize), FxBuildHasher> = HashSet::default();
         let mut numbers = vec![Vec::new(); n];
         for &(b, slot, start, last, value) in &program.segment {
             assert!(runs.insert((b, slot, start)), "a run of {slot}'s events with two values");
-            numbers[index[&b]].push(Number { slot, start, last, value: first_of[&value] });
+            numbers[index[&b]].push(Number { slot, start, last, value: first_of[&value], dead: dead.contains(&value) });
         }
         for block in &mut numbers {
             block.sort_unstable_by_key(|number| (number.slot, number.start));
@@ -822,7 +842,7 @@ impl Region {
             }
             places
         };
-        let (uses, leaving) = (placed(&program.used), placed(&program.used_off));
+        let (uses, leaving, homes) = (placed(&program.used), placed(&program.used_off), placed(&program.home_used));
         let mut forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher> = HashMap::default();
         for &(value, line, (k, event), unboxed) in &program.read_form {
             forms.entry((first_of[&value], line_of(&line))).or_default().push(((k, before(block_on(&line, k), event)), unboxed));
@@ -834,11 +854,7 @@ impl Region {
         let brought = by_block(&program.brought);
         let stale = by_block(&program.dirty_start);
         let observed = by_block(&program.observed);
-        let mut kills: Vec<Vec<Slots>> = self.blocks.iter().map(|block| vec![Slots::default(); block.firsts.len() - 1]).collect();
-        for &(b, r, slots) in &program.killed {
-            kills[index[&b]][r] = slots;
-        }
-        HotPath { next, jumps, numbers, stale, observed, kills, brought, uses, leaving, forms }
+        HotPath { next, jumps, numbers, stale, observed, brought, uses, leaving, forms, homes }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest
