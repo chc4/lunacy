@@ -1477,7 +1477,9 @@ pub enum CallEntry {
 // calls deep each block's code is as it compiles it, so each way out of JIT code unwinds as many:
 // a region's exits per depth, and an exit through a snapshot by the depth the snapshot records.
 // Entered from the interpreter inside inlined calls, JIT code takes their entries onto the native
-// stack first (`RunState::adopt_inlined`).
+// stack first (`RunState::adopt_inlined`). A return with a count of results known statically
+// writes its caller's slots past them, its frame among them, with values nothing uses: the
+// caller's context knows nothing of them after it, and JIT code stores none of them.
 //
 // The callee's hash keys are the caller's (Note [Hash witnesses]): its frame has its
 // caller's witnesses, and its entry context the caller's hash keys at their indexes, an argument's
@@ -6425,17 +6427,14 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             };
         }
         known.top = if c == 0 { returned.map(|returned| call + returned) } else { None };
-        // A parameter the callee's code never wrote holds what it was passed still: its slot past
-        // the results holds the caller's value. See Note [Inlined calls].
-        for &(n, root) in &continuation.args {
-            let slot = call + 1 + n as usize;
-            if slot >= call + count && slot < slots && ctx.values.members(Loc::root(Root::Arg(n))).contains(&Root::Slot(n as u16)) {
-                known.values.assign(Root::Slot(slot as u16), Loc::root(root));
-                known.types[slot] = match ctx.slot(n as usize) {
-                    CType::Witnessed(of, _) => CType::Type(of),
-                    ctype => ctype,
-                };
+        // The return writes every slot past a count of results known statically, its caller's top,
+        // with a value nothing uses. See Note [Inlined calls].
+        if b != 0 || c != 0 {
+            let dead: Vec<(usize, CType)> = (call + count..slots).map(|slot| (slot, CType::Unknown)).collect();
+            for &(slot, _) in &dead {
+                known.effect(Effect::Write(slot));
             }
+            known.set_types(owner, dead, &self.single_use);
         }
         known.values.settle();
         (known, effects)
