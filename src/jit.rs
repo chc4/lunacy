@@ -1939,26 +1939,13 @@ impl JitContext {
 }
 
 impl<'src, 'intern> Specializer<'src, 'intern> {
-    /// The region entered at `id`, whose code is `depth` inlined calls deep, its frame `offset`
-    /// slots past the window's (`offset_past`): its traces are built and traced (`just trace-sql`),
-    /// and it is left to the interpreter. Whether it was compiled.
-    pub fn jit_compile(&mut self, id: BlockId, _owner: &mut Owner, _depth: usize, offset: usize, selects: bool) -> bool {
+    /// JIT compile the region entered at `id`, whose code is `depth` inlined calls deep, its frame
+    /// `offset` slots past the window's (`offset_past`). Whether it was compiled: not with no
+    /// trace policy.
+    pub fn jit_compile(&mut self, id: BlockId, owner: &mut Owner, depth: usize, offset: usize, selects: bool) -> bool {
         let Some(policy) = self.jctx.trace_policy else { return false };
-        #[cfg(feature = "tracing")]
-        crate::tracing::begin("jit", "compile", &[("block_id", id.0.into())]);
-        // See Note [Region selection].
-        self.jctx.region_set = selects.then(|| self.select_region(id));
-        window_dump!(self.jctx, "== region entered at block {}", id.0);
-        // Nothing has code, so no thunk's window is waiting to be linked into the region.
-        self.trace_region(id, policy, offset, Contents::default());
-        self.jctx.region_set = None;
-        #[cfg(feature = "tracing")]
-        {
-            let source = unsafe { String::from_utf8_lossy((*self.proto).source.data).to_string().replace("\0", "") };
-            let line = unsafe { (*self.proto).line_defined };
-            crate::tracing::end("jit", "compile", &[("source", source.as_str().into()), ("line", (line as u64).into())]);
-        }
-        false
+        self.compile_region(id, owner, depth, offset, selects, policy);
+        true
     }
 
     /// JIT compile the region entered at `id`, whose code is `depth` inlined calls deep, its frame
@@ -2048,7 +2035,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             plans = Plans { allocation: crate::window_alloc::allocate(&input), index: ids.iter().enumerate().map(|(b, &id)| (id, b)).collect() };
             #[cfg(feature = "check_allocations")]
             if let Err(error) = crate::window_alloc::check(&input, &plans.allocation) {
-                panic!("region entered at block {}: {error}", id.0);
+                panic!("region entered at block {}: {error}\n{input:?}\n{:?}", id.0, plans.allocation);
             }
             let window = plans.allocation.blocks[0].entry.clone();
             let loads = window.loads();
@@ -3052,22 +3039,23 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             let shifted = inline_shift(res).map(Residual::ExecWindow);
             let keeps_window = window(res) || inline_guard(res) || jump(res) || matches!(res, Residual::Thunk(_) | Residual::Tripped(_) | Residual::GuardWitness { .. })
                 || shifted.is_some() || keeps_frame(res) || matches!(res, Residual::Enter(_) | Residual::Leave(_));
-            if window(res) && prev.is_some_and(|p| window(p)) {
-                // Inside a run of window residuals, charged for with its first.
-            } else {
+            // Inside a run of window residuals, charged for with its first.
+            let charged = !(window(res) && prev.is_some_and(|p| window(p)));
+            if charged {
                 let label = insts[off];
                 dynasm!(ops
                     ; => label
                 );
-                #[cfg(feature = "gas")]
-                if gas_checked(&block.instructions, off) {
-                    emit_gas_check(ops, off, block.instructions[off..].iter().take_while(|r| window(r)).count().max(1), plans.snapshot(&id, off, Bail::Before));
-                }
             }
             let counted = window_count!(self.jctx, ops, placed.before);
             window_dump!(self.jctx, "      {}{counted}", emits_line(&placed.before));
             for &emit in &placed.before {
                 emit_window_move(ops, emit, offset.get());
+            }
+            // After the code before it, as every bailout before a residual is.
+            #[cfg(feature = "gas")]
+            if charged && gas_checked(&block.instructions, off) {
+                emit_gas_check(ops, off, block.instructions[off..].iter().take_while(|r| window(r)).count().max(1), plans.snapshot(&id, off, Bail::Before));
             }
             let call = res;
             if shifted.is_some() {

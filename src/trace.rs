@@ -463,6 +463,11 @@ ascent::ascent! {
     // enters it. See Note [Value numbering].
     relation handed(Line, usize, (usize, usize));
     handed(Line::Trace(*t), *slot, (*k, *e)) <-- trace(t, k, b), step(b, n), !entered_by(n, b), end(b, e), lined(Line::Trace(*t), slot);
+    // And the slots the next block's context joins to others, whatever enters it: the class may hold
+    // on that edge alone, as one a branch learns does.
+    handed(Line::Trace(*t), *slot, (*k, *e)) <-- trace(t, k, b), step(b, n), shares(n, slot), end(b, e), lined(Line::Trace(*t), slot);
+    relation shares(BlockId, usize);
+    shares(*b, *slot) <-- class(b, slot, c), class(b, other, c), if other != slot;
     cut(*line, *slot, *at) <-- handed(line, slot, at);
     // Where each value a slot names along a line starts, at the line's start or after a cut, and
     // its last position: the slot's next cut, else the line's end.
@@ -504,7 +509,7 @@ ascent::ascent! {
     entered_once(*n, *b, *i) <-- jumps_into(n, c), if *c == 1, jump(b, i, n), !header(n), !entry(n);
     relation entered_by(BlockId, BlockId);
     entered_by(*n, *b) <-- entered_once(n, b, _);
-    joined(*ours, *theirs) <-- entered_once(n, b, i), segment(n, slot, 0, _, ours), segment(b, slot, start, last, theirs), if start <= i && i <= last;
+    joined(*ours, *theirs) <-- entered_once(n, b, i), segment(n, slot, 0, _, ours), !shares(n, slot), segment(b, slot, start, last, theirs), if start <= i && i <= last;
     value(*output, *first) <-- joined(output, input), value(input, first);
     value(*input, *first) <-- joined(output, input), value(output, first);
     // The slots that may be written since the last flush at each block's start, along any edge

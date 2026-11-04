@@ -119,7 +119,7 @@ pub struct Inst {
 /// Where an instruction may leave for the interpreter. The allocation has a snapshot for each.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Bails {
-    /// Before it runs, the interpreter running it.
+    /// Before it runs, once its code before it has: the interpreter running it.
     pub before: bool,
     /// After it runs, the interpreter going on past it; for a jump, after its edge's code.
     pub after: bool,
@@ -700,10 +700,10 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
                 leaving.run(&allocation.snapshots[&(b, i, bail)], what)?;
                 leaving.all_stored(&slots, &|| format!("{}, bailing out {bail:?}", what()))
             };
+            state.run(&placed.before, &what)?;
             if bails.before {
                 bail(&state, Bail::Before, &what)?;
             }
-            state.run(&placed.before, &what)?;
             match (&inst.kind, &placed.at) {
                 (Kind::Window { operands, skips, copy, stack }, at) => {
                     for slot in stack.reads.iter() {
@@ -1157,15 +1157,16 @@ impl<'a> Planner<'a> {
             }
         }
         let mut emits = SmallVec::new();
-        // An unflushed value let go is stored if anything uses its stack home after the op takes its
-        // inputs: the op's bailout after it runs, or anything after it.
-        let after = self.input.blocks[b].insts[i].bails().after;
+        // An unflushed value let go is stored if anything uses its stack home once this code has
+        // run: a bailout before the op, which runs the op from the stack; or, unless the op rewrites
+        // its slot, its bailout after it runs, or anything after it.
+        let bails = self.input.blocks[b].insts[i].bails();
         for slot in window.unflushed().collect::<SmallVec<[usize; WINDOW]>>() {
             let value = window.value(slot).expect("an unflushed slot's value");
-            if survives(&want, value) || rewritten.contains(slot) {
+            if survives(&want, value) {
                 continue;
             }
-            if !after && !self.home_used(value, b, i + 1) {
+            if !bails.before && (rewritten.contains(slot) || !bails.after && !self.home_used(value, b, i + 1)) {
                 window.kill(slot);
                 continue;
             }
@@ -1286,9 +1287,6 @@ impl<'a> Planner<'a> {
             }
             let start = window.clone();
             let bails = inst.bails();
-            if bails.before {
-                snapshots.push(((b, i, Bail::Before), start.stores()));
-            }
             let mut out = SmallVec::new();
             let mut stack = Slots::default();
             let (before, at, written) = match &inst.kind {
@@ -1323,10 +1321,18 @@ impl<'a> Planner<'a> {
                 }
                 Kind::StackWrite(_) | Kind::Neutral => (SmallVec::new(), At::Nowhere, Written::default()),
             };
+            // The window its code before it leaves, which a flush's stores leave current.
+            if bails.before {
+                snapshots.push(((b, i, Bail::Before), window.stores()));
+            }
             // The values the instruction's events start: its outputs unflushed, but those whose
             // stack homes it writes itself, and the slots it writes on the stack or flushes current
-            // there; and those it kills, dead.
+            // there; and those it kills, dead. A run going on with the value its slot holds, as a
+            // cold path's first does, changes nothing.
             while let Some(number) = runs.next_if(|number| number.start <= firsts[i + 1]) {
+                if window.value(number.slot) == Some(number.value) {
+                    continue;
+                }
                 match number.dead {
                     true => window.kill(number.slot),
                     false => window.name(number.slot, number.value, !written.unflushed.contains(number.slot) || stack.contains(number.slot)),
@@ -1603,7 +1609,8 @@ mod tests {
     }
 
     /// A random region of up to 7 blocks over 6 slots, of every kind of instruction, every block
-    /// reachable from the first, entered with random contents half the time. No block's context
+    /// reachable from the first, entered with random contents half the time. A block may jump to
+    /// one of its targets from inside it alone, leaving code after a trace's jump into it. No block's context
     /// claims slots equal, as a random region's paths needn't make them so. An instruction kills a
     /// slot only where its block writes the slot after it with no code reading it, and no jump,
     /// before, as a correct program's return does: bailouts, leaves and flushes may come between.
@@ -1647,10 +1654,17 @@ mod tests {
                         _ => Kind::Guard(x),
                     });
                 }
-                if targets[b].is_empty() {
+                // One target jumped to from inside the block alone, so that a trace going on into it
+                // leaves a cold path after its jump.
+                let mut rest = targets[b].clone();
+                if !rest.is_empty() && rng.below(3) == 0 {
+                    let early = rest.remove(rng.below(rest.len()));
+                    kinds.insert(rng.below(kinds.len() + 1), jump(&[early]));
+                }
+                if rest.is_empty() {
                     kinds.push(Kind::Leave);
                 } else {
-                    let mut last: SmallVec<[Target; 2]> = targets[b].iter().map(|&to| Target::Block(to)).collect();
+                    let mut last: SmallVec<[Target; 2]> = rest.iter().map(|&to| Target::Block(to)).collect();
                     match rng.below(6) {
                         0 => last.push(Target::Cold),
                         1 => last.push(Target::Compiled(random_contents(rng, &(0..SLOTS).map(Slots::of).collect::<Vec<_>>()))),
@@ -2058,6 +2072,25 @@ mod tests {
         let ran = along(&input, &allocated(&input), &[0, 2]);
         let ((_, _), edge) = ran.jumps.iter().find(|((from, to), _)| (*from, *to) == (0, 2)).expect("the side exit");
         assert!(edge.iter().all(|emit| matches!(emit, Emit::Store { .. })), "0 -> 2: {edge:?}");
+    }
+
+    /// A block's cold path goes on with the values its slots name at its trace's jump, unflushed
+    /// ones still unflushed: its edge into a block reading the stack stores them.
+    #[test]
+    fn a_cold_path_keeps_values_unflushed() {
+        // 0 makes slot 0's value and goes on to 1, its trace's next block, or else to 2, which
+        // flushes.
+        let input = region(vec![vec![out(0), jump(&[1]), jump(&[2])], vec![test(0), Kind::Leave], vec![Kind::Flush, Kind::Leave]], &[((0, 1), 100), ((0, 2), 1)]);
+        let ran = along(&input, &allocated(&input), &[0, 2]);
+        let ((_, _), edge) = ran.jumps.iter().find(|((from, to), _)| (*from, *to) == (0, 2)).expect("the cold path's edge");
+        assert_eq!(stores_of(edge, 0), 1, "0 -> 2: {edge:?}");
+    }
+
+    /// A flush gives every slot a value of its own: slots a copy made one value before it aren't
+    /// after it.
+    #[test]
+    fn a_flush_ends_a_copy() {
+        allocated(&region(vec![vec![Kind::Flush, copy(4, 27), Kind::Flush, test(5), Kind::Leave]], &[]));
     }
 
     /// A guard of a value a register holds tests that register, with no store or load.
