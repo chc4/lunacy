@@ -1039,22 +1039,34 @@ impl<'a> Planner<'a> {
         if i < self.hots[b] { self.places[b].0 } else { self.traced.traces.len() + b }
     }
 
-    /// The worth of `value` on `line` from `place` on.
-    fn worth_from(&self, value: u32, line: usize, place: (usize, usize)) -> Worth {
-        let next = |uses: &HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>| {
-            let at = uses.get(&(value, line))?;
+    /// The worth of `value` on `line` from `place` on, by its next place of `own` in its line's
+    /// own code, else its next use at an edge leaving the line.
+    fn worth_by(&self, own: &HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>, value: u32, line: usize, place: (usize, usize)) -> Worth {
+        let next = |at: &HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>| {
+            let at = at.get(&(value, line))?;
             at.get(at.partition_point(|&p| p < place)).copied()
         };
-        match (next(&self.traced.hot.uses), next(&self.traced.hot.leaving)) {
+        match (next(own), next(&self.traced.hot.leaving)) {
             (Some(at), _) => (0, at),
             (None, Some(at)) => (1, at),
             (None, None) => (2, (usize::MAX, usize::MAX)),
         }
     }
 
-    /// The worth of `value` after instruction `i` of block `b`.
+    /// The worth of `value` on `line` from `place` on, by its uses.
+    fn worth_from(&self, value: u32, line: usize, place: (usize, usize)) -> Worth {
+        self.worth_by(&self.traced.hot.uses, value, line, place)
+    }
+
+    /// The worth of `value` after instruction `i` of block `b`, by its uses.
     fn worth(&self, value: u32, b: usize, i: usize) -> Worth {
         self.worth_from(value, self.line(b, i), (self.places[b].1, 2 * i + 1))
+    }
+
+    /// The rank of `value` after instruction `i` of block `b` among the values a register is given
+    /// up by: its worth by its reads.
+    fn rank(&self, value: u32, b: usize, i: usize) -> Worth {
+        self.worth_by(&self.traced.hot.reads, value, self.line(b, i), (self.places[b].1, 2 * i + 1))
     }
 
     /// Whether anything uses the stack home of `value` from instruction `i` of block `b` on, along
@@ -1121,25 +1133,20 @@ impl<'a> Planner<'a> {
         entry
     }
 
-    /// A register for a value worth `worth` after instruction `i` of block `b`, in the register
-    /// window `want` will be, of those not in `taken`: one holding nothing worth keeping, else the
-    /// one whose value is worth least, a flushed one before an unflushed one, if that is worth less
-    /// than `worth`; with no `worth`, whatever value it holds.
-    fn free(&self, want: &[Option<(u32, bool)>; WINDOW], window: &Contents, taken: &[usize], b: usize, i: usize, worth: Option<Worth>) -> Option<usize> {
+    /// A register for a value of rank `rank` after instruction `i` of block `b`, in the register
+    /// window `want` will be, of those not in `taken`: one holding nothing, else one holding a
+    /// value nothing uses, else the one whose value ranks least, a flushed one before an unflushed
+    /// one, if that ranks below `rank`; with no `rank`, whatever value it holds.
+    fn free(&self, want: &[Option<(u32, bool)>; WINDOW], window: &Contents, taken: &[usize], b: usize, i: usize, rank: Option<Worth>) -> Option<usize> {
+        let unused = |value: u32| self.worth(value, b, i).0 == 2;
         let key = |reg: usize| match want[reg] {
-            None => (3, (0, 0), false),
-            Some((value, _)) => {
-                let worth = self.worth(value, b, i);
-                (worth.0, worth.1, window.of(value).is_none_or(|named| named.unflushed == 0))
-            }
+            None => (2, (0, (0, 0)), false),
+            Some((value, _)) => (u8::from(unused(value)), self.rank(value, b, i), window.of(value).is_none_or(|named| named.unflushed == 0)),
         };
         let reg = (0..WINDOW).filter(|reg| !taken.contains(reg)).max_by_key(|&reg| (key(reg), std::cmp::Reverse(reg)))?;
-        match (want[reg], worth) {
+        match (want[reg], rank) {
             (None, _) | (_, None) => Some(reg),
-            (Some((value, _)), Some(worth)) => {
-                let theirs = self.worth(value, b, i);
-                (theirs > worth || theirs.0 == 2).then_some(reg)
-            }
+            (Some((value, _)), Some(rank)) => (unused(value) || self.rank(value, b, i) > rank).then_some(reg),
         }
     }
 
@@ -1148,11 +1155,12 @@ impl<'a> Planner<'a> {
     /// used after it kept outside `outputs`, where it fits, and the unflushed values let go stored.
     fn settle(&self, window: &mut Contents, mut want: [Option<(u32, bool)>; WINDOW], operands: &[usize], outputs: &[usize], rewritten: &Slots, b: usize, i: usize) -> SmallVec<[Emit; 16]> {
         let survives = |want: &[Option<(u32, bool)>; WINDOW], value: u32| (0..WINDOW).any(|reg| !outputs.contains(&reg) && want[reg].is_some_and(|(v, _)| v == value));
-        let mut needed: SmallVec<[(Worth, u32, bool); 2 * WINDOW]> = window.regs.iter().chain(want.iter()).flatten().map(|&(value, unboxed)| (self.worth(value, b, i), value, unboxed)).filter(|&(worth, _, _)| worth.0 < 2).collect();
-        needed.sort_unstable_by_key(|&(worth, value, _)| (worth, value));
+        // The values used after it, by rank.
+        let mut needed: SmallVec<[(Worth, u32, bool); 2 * WINDOW]> = window.regs.iter().chain(want.iter()).flatten().filter(|&&(value, _)| self.worth(value, b, i).0 < 2).map(|&(value, unboxed)| (self.rank(value, b, i), value, unboxed)).collect();
+        needed.sort_unstable_by_key(|&(rank, value, _)| (rank, value));
         needed.dedup_by_key(|&mut (_, value, _)| value);
-        for (worth, value, unboxed) in needed {
-            if !survives(&want, value) && let Some(reg) = self.free(&want, window, operands, b, i, Some(worth)) {
+        for (rank, value, unboxed) in needed {
+            if !survives(&want, value) && let Some(reg) = self.free(&want, window, operands, b, i, Some(rank)) {
                 want[reg] = Some((value, unboxed));
             }
         }

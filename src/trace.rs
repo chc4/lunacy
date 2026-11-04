@@ -287,6 +287,9 @@ pub struct HotPath {
     /// `2 * r + 1` after it. A trace's line is the trace's index, and a block's cold path the count
     /// of traces and the block's index. See Note [Window liveness].
     pub uses: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
+    /// Each value's reads along each line it is on, as `uses` has them: the uses holding it in a
+    /// register saves a load for, which rank the values a register is given up by.
+    pub reads: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
     /// Each value's uses at edges leaving each line it is on, as `uses` has them: into a block that
     /// wants it, or into a block compiled already whose window holds it.
     pub leaving: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
@@ -568,12 +571,17 @@ ascent::ascent! {
     relation crossing(BlockId, usize, BlockId);
     crossing(*b, *i, *t) <-- jump(b, i, t), !step(b, t);
     crossing(*b, *i, *t) <-- jump(b, i, t), step(b, t), end(b, e), if i != e;
-    // Where each value is used along a line it is on: where a slot naming it is read; where the
-    // window is stored while a slot naming it may be dirty; and where its line jumps into a cold
-    // path that uses it. Apart from those, where an edge leaves the line into a block that wants
-    // it, or into a block compiled already whose window holds a slot naming it. A block wants the
-    // value a slot names at its start if it is used there or after along the block's trace.
+    // Where each value is used along a line it is on: where it is read there; where the window is
+    // stored while a slot naming it may be dirty; and where its line jumps into a cold path that
+    // uses it. Apart from those, where an edge leaves the line into a block that wants it, or into
+    // a block compiled already whose window holds a slot naming it. A block wants the value a slot
+    // names at its start if it is used there or after along the block's trace.
     relation used(u32, Line, (usize, usize));
+    // Where each value is read along a line it is on, which holding it in a register saves a load
+    // for: where a slot naming it is read; where its line jumps into a cold path that reads it; and
+    // at a loop's header, below.
+    relation read_at(u32, Line, (usize, usize));
+    used(*value, *line, *at) <-- read_at(value, line, at);
     relation used_off(u32, Line, (usize, usize));
     // Where each value is read along a line it is on by an op taking it in one form, and whether
     // unboxed.
@@ -581,7 +589,7 @@ ascent::ascent! {
     relation read_form(u32, Line, (usize, usize), bool);
     read_form(*value, *line, (*k, *i), *unboxed) <-- read_in(b, i, unboxed), read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         segment(b, slot, first, last, value), if first <= i && i <= last;
-    used(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+    read_at(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         segment(b, slot, first, last, value), if first <= i && i <= last;
     used(*value, *line, (*k, *i)) <-- dirty_at(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         segment(b, slot, first, last, value), if first <= i && i <= last, !born_dead(value);
@@ -594,9 +602,12 @@ ascent::ascent! {
         segment(b, slot, first, last, value), if first <= i && i <= last;
     used(*value, line, (*k, *e)) <-- valued(cold, _, from, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
         used(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
+    read_at(*value, line, (*k, *e)) <-- valued(cold, _, from, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
+        read_at(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
     // A loop's header is entered with the values its back edges bring written that it may observe,
-    // so that the back edges carry them dirty, and the edges into the loop pay for them instead.
-    used(*value, line, (*k, 0)) <-- header(h), trace(t, k, h), let line = Line::Trace(*t), brought(h, written), observed(h, seen),
+    // so that the back edges carry them dirty, and the edges into the loop pay for them instead:
+    // its back edges read them from its entry window.
+    read_at(*value, line, (*k, 0)) <-- header(h), trace(t, k, h), let line = Line::Trace(*t), brought(h, written), observed(h, seen),
         segment(h, slot, 0, _, value), if written.contains(*slot) && seen.contains(*slot);
 
     // The values a kill begins, which nothing uses.
@@ -833,7 +844,7 @@ impl Region {
             }
             places
         };
-        let (uses, leaving, homes) = (placed(&program.used), placed(&program.used_off), placed(&program.home_used));
+        let (uses, reads, leaving, homes) = (placed(&program.used), placed(&program.read_at), placed(&program.used_off), placed(&program.home_used));
         let mut forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher> = HashMap::default();
         for &(value, line, (k, event), unboxed) in &program.read_form {
             forms.entry((first_of[&value], line_of(&line))).or_default().push(((k, before(block_on(&line, k), event)), unboxed));
@@ -845,7 +856,7 @@ impl Region {
         let brought = by_block(&program.brought);
         let stale = by_block(&program.dirty_start);
         let observed = by_block(&program.observed);
-        HotPath { next, jumps, numbers, stale, observed, brought, uses, leaving, forms, homes }
+        HotPath { next, jumps, numbers, stale, observed, brought, uses, reads, leaving, forms, homes }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest
