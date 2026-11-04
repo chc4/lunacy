@@ -2031,8 +2031,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // A thunk waiting to be linked into the block is the one whose path got it hot, so
             // the region is planned entered with its window. See Note [Thunk stitching].
             let linked = self.jctx.waiting.get(&id).and_then(|sites| sites.last()).map(|site| site.window.clone()).unwrap_or_default();
-            let (ids, input, _) = self.trace_region(id, policy, offset, linked);
-            plans = Plans { allocation: crate::window_alloc::allocate(&input), index: ids.iter().enumerate().map(|(b, &id)| (id, b)).collect() };
+            let (ids, input) = self.trace_region(id, policy, offset, linked);
+            let traced = self.traced_region(id, &ids, &input);
+            plans = Plans { allocation: crate::window_alloc::allocate(&traced), index: ids.iter().enumerate().map(|(b, &id)| (id, b)).collect() };
             #[cfg(feature = "check_allocations")]
             if let Err(error) = crate::window_alloc::check(&input, &plans.allocation) {
                 panic!("region entered at block {}: {error}\n{input:?}\n{:?}", id.0, plans.allocation);
@@ -2543,10 +2544,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     }
 
     /// The region compiled from `entry`, entered with the window `entered`: the blocks reachable
-    /// from it not compiled yet, by their ids, as the allocator takes them, and its traces, which
-    /// are traced with their edges' weights and the loops' headers. See Note [Trace register
-    /// allocation].
-    fn trace_region(&mut self, entry: BlockId, policy: Policy, offset: usize, entered: Contents) -> (Vec<BlockId>, Input, crate::window_alloc::Traced) {
+    /// from it not compiled yet, by their ids, and as the allocator takes them. See Note [Trace
+    /// register allocation].
+    fn trace_region(&mut self, entry: BlockId, policy: Policy, offset: usize, entered: Contents) -> (Vec<BlockId>, Input) {
         let mut ids = vec![entry];
         // Each block's frame offset (`offset_past`), the entry's `offset`.
         let mut offsets = vec![offset];
@@ -2599,13 +2599,19 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 insts: self.insts(block, offset, &index),
             });
         }
-        let input = Input { blocks, entered, policy };
-        let traced = crate::window_alloc::traced(&input);
+        (ids, Input { blocks, entered, policy })
+    }
+
+    /// The region entered at `entry` whose blocks are `ids` and allocator's input `input`, its
+    /// traces, which are traced with their edges' weights and the loops' headers, and what it does
+    /// along them.
+    fn traced_region<'a>(&mut self, entry: BlockId, ids: &[BlockId], input: &'a Input) -> crate::window_alloc::Traced<'a> {
+        let traced = crate::window_alloc::traced(input);
         self.jctx.region_headers = traced.region.loop_headers().map(|header| ids[header]).collect();
         window_dump!(self.jctx, "traces {}", traced.traces.iter().map(|trace| trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | "));
         #[cfg(feature = "tracing")]
-        self.trace_traced(entry, &ids, &input, &traced);
-        (ids, input, traced)
+        self.trace_traced(entry, ids, &traced);
+        traced
     }
 
     /// Block `id`'s residuals, its frame at `offset`, as the allocator takes them, the region's
@@ -2682,8 +2688,8 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     /// blocks, which of them head loops, its traces, and how often its ops
     /// make a value only the next residual along its line reads, for `just trace-sql`.
     #[cfg(feature = "tracing")]
-    fn trace_traced(&self, entry: BlockId, ids: &[BlockId], input: &Input, traced: &crate::window_alloc::Traced) {
-        let crate::window_alloc::Traced { region, traces, hot } = traced;
+    fn trace_traced(&self, entry: BlockId, ids: &[BlockId], traced: &crate::window_alloc::Traced) {
+        let crate::window_alloc::Traced { input, region, traces, hot } = traced;
         // A window op's accumulator input is its last read operand and its output its first
         // written one, and an emitted op takes any input and leaves its output there.
         let mut probe = crate::trace::AccumulatorProbe::default();

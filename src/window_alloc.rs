@@ -792,22 +792,23 @@ fn op(state: &mut State, operands: &[Operand], regs: &[usize], copy: bool, what:
     Ok(())
 }
 
-/// The region, its traces, and what it does along them, as the allocator works them out from its
-/// input. See Notes [Trace register allocation] and [Value numbering].
-pub struct Traced {
+/// The region of an input, its traces, and what it does along them, as the allocator works them
+/// out from it. See Notes [Trace register allocation] and [Value numbering].
+pub struct Traced<'a> {
+    pub input: &'a Input,
     pub region: Region,
     pub traces: Vec<Vec<usize>>,
     pub hot: HotPath,
 }
 
 /// `input`'s region, its traces, and what it does along them.
-pub fn traced(input: &Input) -> Traced {
+pub fn traced(input: &Input) -> Traced<'_> {
     let region = Region::new(input.blocks.iter().map(events).collect());
     let traces = region.traces(input.policy);
     let mut entering = Slots::default();
     input.entered.unflushed().for_each(|slot| entering.insert(slot));
     let hot = region.hot_path(&traces, &entering);
-    Traced { region, traces, hot }
+    Traced { input, region, traces, hot }
 }
 
 /// A block's events: what each of its instructions reads and writes, and where it goes.
@@ -1003,7 +1004,7 @@ struct Written {
 /// values are a block's value numbers. See Note [Window allocation].
 struct Planner<'a> {
     input: &'a Input,
-    traced: &'a Traced,
+    traced: &'a Traced<'a>,
     headers: Vec<bool>,
     /// Each block's trace and place in it.
     places: Vec<(usize, usize)>,
@@ -1012,7 +1013,7 @@ struct Planner<'a> {
 }
 
 impl<'a> Planner<'a> {
-    fn new(input: &'a Input, traced: &'a Traced) -> Self {
+    fn new(input: &'a Input, traced: &'a Traced<'a>) -> Self {
         let n = input.blocks.len();
         let mut places = vec![(0, 0); n];
         for (t, trace) in traced.traces.iter().enumerate() {
@@ -1360,10 +1361,10 @@ impl<'a> Planner<'a> {
     }
 }
 
-/// Allocate the window of `input`'s region. See Note [Window allocation].
-pub fn allocate(input: &Input) -> Allocation {
-    let traced = traced(input);
-    let planner = Planner::new(input, &traced);
+/// Allocate the window of the region `traced` is of. See Note [Window allocation].
+pub fn allocate(traced: &Traced) -> Allocation {
+    let input = traced.input;
+    let planner = Planner::new(input, traced);
     let n = input.blocks.len();
     let mut entries: Vec<Option<Contents>> = vec![None; n];
     // The window of the heaviest jump into each block from a trace planned already.
@@ -1489,7 +1490,7 @@ mod tests {
 
     /// `input`'s allocation, which must check.
     fn allocated(input: &Input) -> Allocation {
-        let allocation = allocate(input);
+        let allocation = allocate(&traced(input));
         if let Err(error) = check(input, &allocation) {
             panic!("{error}\n{input:?}\n{allocation:?}");
         }
@@ -1850,7 +1851,7 @@ mod tests {
         for _ in 0..1000 {
             let input = random_input(&mut rng);
             let allocation = allocated(&input);
-            let Traced { region, traces, hot } = traced(&input);
+            let Traced { region, traces, hot, .. } = traced(&input);
             let headers: Vec<usize> = region.loop_headers().collect();
             for pair in traces.iter().flat_map(|trace| trace.windows(2)) {
                 let (b, to) = (pair[0], pair[1]);
