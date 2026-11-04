@@ -1,0 +1,85 @@
+[package]
+edition = "2021"
+rust-version = "1.85"
+name = "ascent"
+version = "0.8.1"
+authors = ["Arash Sahebolamri"]
+build = false
+autolib = false
+autobins = false
+autotests = false
+autobenches = false
+description = "Logic programming in Rust"
+homepage = "https://s-arash.github.io/ascent/"
+readme = "README.MD"
+keywords = [
+    "logic-programming",
+    "program-analysis",
+    "Datalog",
+    "procedural-macro",
+]
+categories = ["compilers"]
+license = "MIT"
+repository = "https://github.com/s-arash/ascent"
+
+[features]
+default = ["par"]
+par = [
+    "dashmap",
+    "hashbrown/rayon",
+    "once_cell",
+    "rayon",
+]
+segment-codegen = []
+wasm-bindgen = []
+# Time each program's evaluation for its summaries: its SCCs, index updates and index merges.
+# The clock is read twice per merge, which is a system call on hosts whose clocksource is HPET.
+profiling = []
+
+[lib]
+name = "ascent"
+path = "src/lib.rs"
+
+[dependencies.ascent_base]
+version = "0.8.1"
+
+[dependencies.ascent_macro]
+version = "0.8.1"
+path = "../ascent-macro-rs"
+
+[dependencies.boxcar]
+version = "0.1.0"
+
+[dependencies.cfg-if]
+version = "1.0"
+
+[dependencies.dashmap]
+version = "5.5"
+features = [
+    "raw-api",
+    "rayon",
+]
+optional = true
+
+[dependencies.hashbrown]
+version = "0.14"
+features = ["raw"]
+
+[dependencies.once_cell]
+version = "1.13.1"
+optional = true
+
+[dependencies.pastey]
+version = "0.2"
+
+[dependencies.rayon]
+version = "1.5"
+optional = true
+
+[dependencies.rustc-hash]
+version = "2.0"
+
+[dependencies.web-time]
+version = "1.1.0"
+
+[dev-dependencies]

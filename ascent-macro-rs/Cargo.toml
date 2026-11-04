@@ -1,0 +1,57 @@
+[package]
+edition = "2021"
+name = "ascent_macro"
+version = "0.8.1"
+authors = ["Arash Sahebolamri"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "implementation of ascent macros"
+readme = false
+license = "MIT"
+repository = "https://github.com/s-arash/ascent"
+
+[lib]
+name = "ascent_macro"
+path = "src/lib.rs"
+proc-macro = true
+
+[dependencies.ascent_base]
+version = "0.8.1"
+
+[dependencies.derive-syn-parse]
+version = "0.2.0"
+
+[dependencies.duplicate]
+version = "2.0"
+default-features = false
+
+[dependencies.itertools]
+version = "0.15"
+
+[dependencies.petgraph]
+version = "0.8"
+
+[dependencies.proc-macro2]
+version = "1.0"
+
+[dependencies.quote]
+version = "1.0"
+
+[dependencies.syn]
+version = "2.0.57"
+features = [
+    "derive",
+    "full",
+    "extra-traits",
+    "visit-mut",
+]
+
+[dev-dependencies.crossbeam]
+version = "0.8"
+
+[dev-dependencies.rayon]
+version = "1.5"
