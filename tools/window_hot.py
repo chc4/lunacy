@@ -13,7 +13,7 @@ import argparse
 import re
 from collections import Counter
 
-BLOCK = re.compile(r'^block (\d+) hotness (\d+)(?: pc (\d+))? entered with (\{[^}]*\})')
+BLOCK = re.compile(r'^block (\d+) hotness (\d+)(?: pc (\d+))? entered with (.*)$')
 RESIDUAL = re.compile(r'^  [ \d]{2}\d (.*)$')
 COUNTED = re.compile(r'^\s*(.*?) #(\d+)$')
 COUNT = re.compile(r'^count #(\d+) (\d+)$')
