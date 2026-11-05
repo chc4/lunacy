@@ -368,11 +368,10 @@ impl Contents {
         let wants: SmallVec<[(Loc, From<u32>); WINDOW]> = (0..WINDOW)
             .filter_map(|reg| {
                 let (value, unboxed) = to.regs[reg]?;
-                // The value is taken from one of its slots that is live here. When all of them are
-                // dead nothing reads it, and its home fills the register so that the code entered
-                // stores a value there rather than garbage.
+                // A slot `to` finds the value by, which holds a value here: one this window may
+                // let die is no source for `to`.
                 let home = to.of(value)?.home;
-                let slot = if self.dead.contains(home) { to.names(value).find(|&slot| !self.dead.contains(slot)).unwrap_or(home) } else { home };
+                let slot = if self.dead.contains(home) { to.names(value).find(|&slot| !self.dead.contains(slot))? } else { home };
                 // A value no register holds here is current on its slots' stack homes.
                 let from = match self.value(slot) {
                     Some(ours) if self.holding(ours, unboxed).is_some() => From::Held(ours),
@@ -2127,10 +2126,10 @@ mod tests {
         assert!(guard.before.is_empty() && matches!(guard.at, At::Guard(Some(_))), "the guard: {guard:?}");
     }
 
-    /// A jump fills the registers of the code it enters with values all of whose slots are dead at
-    /// the jump, as a return's are above its caller's top, from their stack homes.
+    /// The checker rejects a jump into code entered with a register holding a value whose slots
+    /// the jump has killed, which no edge can fill.
     #[test]
-    fn a_dead_value_is_loaded_into_the_register_entered_with_it() {
+    fn the_checker_rejects_a_register_holding_a_killed_value() {
         let mut from = Contents::default();
         from.name(0, 0, true);
         let mut state = State::entered(&from, &[], 0);
@@ -2141,7 +2140,7 @@ mod tests {
         to.name(0, 1, false);
         let what = || format!("{from} to {to}: {:?}", from.transfer(&to));
         state.run(&from.transfer(&to), &what).unwrap();
-        state.establishes(&to, &[], &Slots::of(0), &what).unwrap();
+        assert!(state.establishes(&to, &[], &Slots::of(0), &what).is_err(), "{}", what());
     }
 
     /// Filling a window from the stack loads each value once, however many of its registers hold

@@ -419,12 +419,18 @@ ascent::ascent! {
     started_by_end(*b, *r) <-- end(b, e), residual_start(b, r, first), if first <= e;
     relation ending(BlockId, usize);
     ending(*b, last) <-- end(b, _), agg last = max(r) in started_by_end(b, r);
-    // The slots a block writes after its last flush.
+    // The slots a block leaves written after its last flush. A slot whose last write is a kill
+    // leaves the block dead, not written.
     relation final_flush(BlockId, usize);
     final_flush(*b, f) <-- flush(b, _), agg f = max(i) in flush(b, i);
+    relation last_write_at(BlockId, usize, usize);
+    last_write_at(*b, *slot, last) <-- writes_slot(b, slot), agg last = max(i) in write(b, i, slot);
+    lattice killed_at_end(BlockId, Slots);
+    killed_at_end(*b, Slots::default()) <-- events(b, _);
+    killed_at_end(*b, Slots::of(*slot)) <-- last_write_at(b, slot, last), kill(b, last, slot);
     lattice written_after_flush(BlockId, Slots);
-    written_after_flush(*b, Slots::of(*slot)) <-- write(b, i, slot), final_flush(b, f), if i > f;
-    written_after_flush(*b, Slots::of(*slot)) <-- write(b, _, slot), !final_flush(b, _);
+    written_after_flush(*b, Slots::of(*slot)) <-- last_write_at(b, slot, last), !kill(b, last, slot), final_flush(b, f), if last > f;
+    written_after_flush(*b, Slots::of(*slot)) <-- last_write_at(b, slot, last), !kill(b, last, slot), !final_flush(b, _);
 
     // The values each block's slots name. See Note [Value numbering].
     relation copy(BlockId, usize, usize, usize);
@@ -519,14 +525,14 @@ ascent::ascent! {
     // into it. See Note [Window liveness].
     lattice dirty_end(BlockId, Slots);
     dirty_end(*b, *slots) <-- written_after_flush(b, slots);
-    dirty_end(*b, *slots) <-- dirty_start(b, slots), !final_flush(b, _);
+    dirty_end(*b, slots.without(killed)) <-- dirty_start(b, slots), !final_flush(b, _), killed_at_end(b, killed);
     // The slots written on the way to each block's end since the last flush and the last loop
     // header. A loop's back edges bring its header written what the loop writes, and not what
     // entered the loop dirty.
     lattice since_header_start(BlockId, Slots);
     lattice since_header_end(BlockId, Slots);
     since_header_end(*b, *slots) <-- written_after_flush(b, slots);
-    since_header_end(*b, *slots) <-- since_header_start(b, slots), !final_flush(b, _);
+    since_header_end(*b, slots.without(killed)) <-- since_header_start(b, slots), !final_flush(b, _), killed_at_end(b, killed);
     since_header_start(*n, *slots) <-- since_header_end(b, slots), edge(b, n, _), !header(n);
     lattice brought(BlockId, Slots);
     brought(*h, *slots) <-- header(h), edge(b, h, _), if h.0 <= b.0, since_header_end(b, slots);
@@ -906,7 +912,7 @@ pub(crate) mod tests {
         )
     }
 
-    use Event::{Edge as E, Flush as F, Read as R, Write as W};
+    use Event::{Edge as E, Flush as F, Kill as K, Read as R, Write as W};
 
     /// The first event of each residual of a block whose `events` are each of a residual of their
     /// own.
@@ -1033,6 +1039,11 @@ pub(crate) mod tests {
         assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5, 6]));
         // Nor 7 when the loop reads it.
         let r = region(&[&[W(7), E(1)], &[R(7), E(2)], &[W(5), E(1)]], &[]);
+        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
+        // Nor 8, which a return kills after the loop writes it, in the block writing it or after.
+        let r = region(&[&[E(1)], &[R(3), E(2)], &[W(8), W(5), K(8), E(1)]], &[]);
+        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
+        let r = region(&[&[E(1)], &[W(8), W(5), E(2)], &[K(8), R(5), E(1)]], &[]);
         assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
     }
 
