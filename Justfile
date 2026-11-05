@@ -577,8 +577,8 @@ gas-bisect source signature='' reference='lua5.1':
     luac5.1 -o working/gas-bisect.bin {{source}}
     {{SAMPLED}} python3 tools/gas_bisect.py working/gas-bisect.bin {{source}} target/release/lunacy --signature "{{signature}}" --reference {{reference}}
 
-# `gas-bisect` of a benchmark run `times` times, as `bench` runs it: its bundled source, which
-# calls its `run_iter`, in working/<benchmark>.gas.lua.
+# Runs `gas-bisect` on a benchmark run `times` times, as `bench` runs it. Its bundled source ends
+# with a call to `run_iter` and goes in working/<benchmark>.gas.lua.
 gas-bisect-bench benchmark times='1' signature='' reference='lua5.1':
     mkdir -p working
     ln -sfn ../lua_benchmarking/benchdata working/benchdata
@@ -640,7 +640,7 @@ _luauc benchmark:
     mkdir -p working
     { python3 tools/bundle_bench.py {{benchmark}}; printf '\nrun_iter(tonumber((...)))\n'; } > working/{{benchmark}}.luau
 
-# A benchmark run in the release build, with `RUN_FEATURES` too, as in
+# Runs a benchmark in the release build. `RUN_FEATURES` adds features, as in
 # `just RUN_FEATURES=check_allocations run collisiondetector 35`.
 RUN_FEATURES := ""
 run benchmark *args:
@@ -760,8 +760,8 @@ baseline benchmark times='10':
     just _luac {{benchmark}}
     time lua5.1 bench.lua -- working/{{benchmark}}.bin {{times}}
 
-# A benchmark run `times` times under gdb, with `gdb_args` (say "-batch -x commands.gdb" for a
-# backtrace where it crashes), built with `features` too.
+# Runs a benchmark `times` times under gdb, built with `features` too. `gdb_args` such as
+# "-batch -x commands.gdb" run it without a prompt.
 gdb-benchmark benchmark times='1' gdb_args='' features='':
     just _luac {{benchmark}}
     {{SHARED}} cargo build --release --bin bench --features "{{features}}"
