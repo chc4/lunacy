@@ -438,16 +438,16 @@ ascent::ascent! {
     relation class(BlockId, usize, u32);
     relation touched(BlockId, usize);
     touched(*b, *slot) <-- read(b, _, slot);
-    touched(*b, *slot) <-- write(b, _, slot);
+    touched(*b, *slot) <-- write(b, i, slot), !kill(b, i, slot);
     touched(*b, slot) <-- exit(b, _, slots), for slot in slots.iter();
     // Every line names values for every slot the region names, so that a trace goes on with the
-    // window of the edge into it.
+    // window of the edge into it. A kill alone doesn't name its slot, as nothing reads its value.
     relation named(usize);
     named(*slot) <-- touched(_, slot);
     named(slot) <-- entering(_, slots), for slot in slots.iter();
     // The events after which a slot names a new value: after a flush every slot.
     relation renamed(BlockId, usize, usize);
-    renamed(*b, *slot, *i) <-- write(b, i, slot);
+    renamed(*b, *slot, *i) <-- write(b, i, slot), named(slot);
     renamed(*b, *slot, *i) <-- flush(b, i), named(slot);
     // The events before which a block's are on its trace: up to its jump into the next block of its
     // trace, or all of the trace's last block's.
@@ -495,13 +495,13 @@ ascent::ascent! {
     begins(*line, *slot, (at.0, at.1 + 1), fresh()) <-- cut(line, slot, at);
     relation valued(Line, usize, (usize, usize), u32);
     valued(*line, *slot, *from, *value) <-- begins(line, slot, from, value);
-    valued(Line::Cold(*b), *slot, (*k, *l), *value) <-- trace(t, k, b), step(b, _), limit(b, l), let line = Line::Trace(*t), let jump = (*k, *l - 1),
-        range(line, slot, from, ?Dual(to)), if *from <= jump && jump <= *to, valued(line, slot, from, value);
+    valued(Line::Cold(*b), *slot, (*k, *l), *value) <-- trace(_, k, b), step(b, _), limit(b, l), segment(b, slot, first, last, value),
+        if *first < *l && *l <= *last + 1;
     // Each run of a block's events over which a slot names one value, with its first and last
     // events and its value: a range's part in each block of its line it reaches.
     relation segment(BlockId, usize, usize, usize, u32);
-    segment(*b, *slot, first, last, *value) <-- valued(line, slot, from, value), range(line, slot, from, ?Dual(to)), span(line, b, k, lo, hi),
-        if from.0 <= *k && *k <= to.0, let first = if from.0 == *k { from.1 } else { *lo }, let last = if to.0 == *k { to.1 } else { *hi - 1 },
+    segment(*b, *slot, first, last, *value) <-- valued(line, slot, from, value), range(line, slot, from, ?Dual(to)), for k in from.0..=to.0,
+        span(line, b, k, lo, hi), let first = if from.0 == k { from.1 } else { *lo }, let last = if to.0 == k { to.1 } else { *hi - 1 },
         if first <= last;
     // The values a copy joins, and those the slots of a class name at a block's start, are one,
     // known by the lowest of their numbers.
