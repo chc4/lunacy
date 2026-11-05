@@ -191,7 +191,12 @@ pub enum Target {
     /// A block of the region, by index.
     Block(usize),
     /// A block compiled in another region, entered with this window.
-    Compiled(Contents),
+    Compiled {
+        window: Contents,
+        /// The class of each slot's value at its start, if its context knows one: slots of one class
+        /// hold one value on every edge into it.
+        classes: Vec<Option<u32>>,
+    },
     /// A block with no code: the jump exits to the interpreter, which reads every slot's stack
     /// home.
     Cold,
@@ -363,10 +368,11 @@ impl Contents {
         let wants: SmallVec<[(Loc, From<u32>); WINDOW]> = (0..WINDOW)
             .filter_map(|reg| {
                 let (value, unboxed) = to.regs[reg]?;
-                // A slot `to` finds the value by, which holds a value here: one this window may
-                // let die is no source for `to`.
+                // The value is taken from one of its slots that is live here. When all of them are
+                // dead nothing reads it, and its home fills the register so that the code entered
+                // stores a value there rather than garbage.
                 let home = to.of(value)?.home;
-                let slot = if self.dead.contains(home) { to.names(value).find(|&slot| !self.dead.contains(slot))? } else { home };
+                let slot = if self.dead.contains(home) { to.names(value).find(|&slot| !self.dead.contains(slot)).unwrap_or(home) } else { home };
                 // A value no register holds here is current on its slots' stack homes.
                 let from = match self.value(slot) {
                     Some(ours) if self.holding(ours, unboxed).is_some() => From::Held(ours),
@@ -583,7 +589,8 @@ impl State {
 
     /// Check that the code entered with `window`, whose slots of one class of `classes` hold one
     /// value, can rely on this state: the slots its table says hold one value do, every register
-    /// holds the current value of the slots holding its value in its form, and every one of
+    /// it says holds a value holds the current value of that value's slots in its form, and every
+    /// one of
     /// `slots` it has neither unflushed nor dead is current on the stack.
     fn establishes(&mut self, window: &Contents, classes: &[Option<u32>], slots: &Slots, what: &dyn Fn() -> String) -> Result<(), String> {
         let class = |slot: usize| classes.get(slot).copied().flatten();
@@ -610,6 +617,9 @@ impl State {
         for reg in 0..WINDOW {
             let Some((value, unboxed)) = window.regs[reg] else { continue };
             let held = *self.half(Loc { reg, unboxed });
+            if held.is_none() {
+                return Err(format!("{}: {} holds no value, though the window entered says it does", what(), Loc { reg, unboxed }));
+            }
             one(self, named.get(&value).map_or(&[], Vec::as_slice), held).map_err(|error| format!("{error}, in {}", Loc { reg, unboxed }))?;
         }
         for names in named.values() {
@@ -641,7 +651,7 @@ fn named(input: &Input) -> Slots {
                 Kind::StackWrite(written) => slots.union(written),
                 Kind::Jump(targets) => {
                     for target in targets {
-                        if let Target::Compiled(window) = target {
+                        if let Target::Compiled { window, .. } = target {
                             add(&mut slots, window);
                         }
                     }
@@ -757,7 +767,7 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
                         }
                         match target {
                             &Target::Block(to) => jumping.establishes(&allocation.blocks[to].entry, &input.blocks[to].classes, &slots, &what)?,
-                            Target::Compiled(window) => jumping.establishes(window, &[], &slots, &what)?,
+                            Target::Compiled { window, classes } => jumping.establishes(window, classes, &slots, &what)?,
                             Target::Cold => jumping.all_stored(&slots, &what)?,
                         }
                     }
@@ -850,7 +860,7 @@ fn events(block: &BlockIn) -> Block {
             Kind::Flush => events.push(Event::Flush),
             Kind::Jump(targets) => events.extend(targets.iter().map(|target| match target {
                 &Target::Block(to) => Event::Edge(to),
-                Target::Compiled(window) => Event::Exit(window.held()),
+                Target::Compiled { window, .. } => Event::Exit(window.held()),
                 Target::Cold => Event::Exit(Slots::default()),
             })),
             Kind::Neutral => {}
@@ -1092,9 +1102,15 @@ impl<'a> Planner<'a> {
         self.worth_from(value, t, (k, 0)).0 < 2
     }
 
+    /// The worth of `value` from block `b`'s start by its reads: what a loop's header holds it for.
+    fn read_from(&self, value: u32, b: usize) -> Worth {
+        let (t, k) = self.places[b];
+        self.worth_by(&self.traced.hot.reads, value, t, (k, 0))
+    }
+
     /// Block `b`'s entry window, from the window `from` that brings it: the values `from` holds
-    /// that `b` wants, in their registers, in their forms if `b` goes on along a trace and isn't a
-    /// loop's header. See Note [Window allocation].
+    /// that `b` wants, or for a loop's header, that the loop reads; in their registers, in their
+    /// forms if `b` goes on along a trace and isn't a loop's header. See Note [Window allocation].
     fn entry(&self, from: &Contents, b: usize, continues: bool) -> Contents {
         let start: BTreeMap<usize, u32> = self.traced.hot.numbers[b].iter().filter(|number| number.start == 0).map(|number| (number.slot, number.value)).collect();
         let header = self.headers[b];
@@ -1102,7 +1118,8 @@ impl<'a> Planner<'a> {
         let mut held: SmallVec<[u32; WINDOW]> = SmallVec::new();
         for reg in 0..WINDOW {
             let Some((ours, unboxed)) = from.regs[reg] else { continue };
-            let Some(value) = from.names(ours).filter_map(|slot| start.get(&slot).copied()).find(|&value| self.wants(value, b) && !held.contains(&value)) else { continue };
+            let kept = |value: u32| if header { self.read_from(value, b).0 < 2 } else { self.wants(value, b) };
+            let Some(value) = from.names(ours).filter_map(|slot| start.get(&slot).copied()).find(|&value| kept(value) && !held.contains(&value)) else { continue };
             held.push(value);
             let unboxed = if continues && !header { unboxed } else { self.next_form(value, b).unwrap_or(unboxed) };
             entry.regs[reg] = Some((value, unboxed));
@@ -1111,7 +1128,7 @@ impl<'a> Planner<'a> {
             // The values the loop reads that the window doesn't bring, loaded on the way in, those
             // read soonest first.
             let (t, k) = self.places[b];
-            let mut loaded: Vec<(Worth, u32)> = start.values().filter(|value| !held.contains(value)).map(|&value| (self.worth_from(value, t, (k, 0)), value)).filter(|&((tier, _), _)| tier == 0).collect();
+            let mut loaded: Vec<(Worth, u32)> = start.values().filter(|value| !held.contains(value)).map(|&value| (self.worth_by(&self.traced.hot.reads, value, t, (k, 0)), value)).filter(|&((tier, _), _)| tier == 0).collect();
             loaded.sort_unstable();
             loaded.dedup();
             let free: SmallVec<[usize; WINDOW]> = (0..WINDOW).filter(|&reg| entry.regs[reg].is_none()).collect();
@@ -1322,7 +1339,7 @@ impl<'a> Planner<'a> {
                                 jumped.push(Jumped { at: i, target: j, to, window: start.clone(), after: bails.after });
                                 SmallVec::new()
                             }
-                            Target::Compiled(contents) => edge(&start, contents, bails.after),
+                            Target::Compiled { window: contents, .. } => edge(&start, contents, bails.after),
                             Target::Cold => start.stores().into_iter().collect(),
                         });
                     }
@@ -1676,7 +1693,7 @@ mod tests {
                     let mut last: SmallVec<[Target; 2]> = rest.iter().map(|&to| Target::Block(to)).collect();
                     match rng.below(6) {
                         0 => last.push(Target::Cold),
-                        1 => last.push(Target::Compiled(random_contents(rng, &(0..SLOTS).map(Slots::of).collect::<Vec<_>>()))),
+                        1 => last.push(Target::Compiled { window: random_contents(rng, &(0..SLOTS).map(Slots::of).collect::<Vec<_>>()), classes: Vec::new() }),
                         _ => {}
                     }
                     kinds.push(Kind::Jump(last));
@@ -1842,8 +1859,8 @@ mod tests {
     /// The jump a trace goes on into its next block by moves no value from one register to
     /// another: the block is entered with the values the window holds at the jump, where they are.
     /// It may store values the block isn't entered with unflushed. Into a loop's header, it may
-    /// also load what the loop reads, and convert a value in its register into the form the loop
-    /// takes it in.
+    /// also fill registers with what the loop reads, from the stack or from other registers, and
+    /// convert a value in its register into the form the loop takes it in.
     #[test]
     fn a_trace_goes_on_with_no_moves() {
         let mut rng = Rng(0x9e3779b97f4a7c15);
@@ -1862,7 +1879,7 @@ mod tests {
                 let allowed = |emit: &Emit| match emit {
                     Emit::Store { .. } => true,
                     Emit::Load { .. } => headers.contains(&to),
-                    Emit::Move { dst, src } => headers.contains(&to) && dst.reg == src.reg,
+                    Emit::Move { .. } => headers.contains(&to),
                 };
                 assert!(edge.iter().all(allowed), "{b} -> {to} goes on along its trace and moves: {edge:?}");
                 checked += 1;
@@ -2084,15 +2101,14 @@ mod tests {
     }
 
     /// A block's cold path goes on with the values its slots name at its trace's jump, unflushed
-    /// ones still unflushed: its edge into a block reading the stack stores them.
+    /// ones still unflushed: its exit to the interpreter stores them.
     #[test]
     fn a_cold_path_keeps_values_unflushed() {
-        // 0 makes slot 0's value and goes on to 1, its trace's next block, or else to 2, which
-        // flushes.
-        let input = region(vec![vec![out(0), jump(&[1]), jump(&[2])], vec![test(0), Kind::Leave], vec![Kind::Flush, Kind::Leave]], &[((0, 1), 100), ((0, 2), 1)]);
-        let ran = along(&input, &allocated(&input), &[0, 2]);
-        let ((_, _), edge) = ran.jumps.iter().find(|((from, to), _)| (*from, *to) == (0, 2)).expect("the cold path's edge");
-        assert_eq!(stores_of(edge, 0), 1, "0 -> 2: {edge:?}");
+        // 0 makes slot 0's value and goes on to 1, its trace's next block, or else exits.
+        let input = region(vec![vec![out(0), jump(&[1]), Kind::Jump([Target::Cold].into_iter().collect())], vec![test(0), Kind::Leave]], &[]);
+        let allocation = allocated(&input);
+        let exit = &allocation.blocks[0].insts[2].out[0];
+        assert_eq!(stores_of(exit, 0), 1, "the cold path's exit: {exit:?}");
     }
 
     /// A flush gives every slot a value of its own: slots a copy made one value before it aren't
@@ -2109,6 +2125,23 @@ mod tests {
         let allocation = allocated(&input);
         let guard = &allocation.blocks[0].insts[1];
         assert!(guard.before.is_empty() && matches!(guard.at, At::Guard(Some(_))), "the guard: {guard:?}");
+    }
+
+    /// A jump fills the registers of the code it enters with values all of whose slots are dead at
+    /// the jump, as a return's are above its caller's top, from their stack homes.
+    #[test]
+    fn a_dead_value_is_loaded_into_the_register_entered_with_it() {
+        let mut from = Contents::default();
+        from.name(0, 0, true);
+        let mut state = State::entered(&from, &[], 0);
+        from.kill(0);
+        state.current.insert(0, Value::Killed);
+        let mut to = Contents::default();
+        to.regs[0] = Some((1, false));
+        to.name(0, 1, false);
+        let what = || format!("{from} to {to}: {:?}", from.transfer(&to));
+        state.run(&from.transfer(&to), &what).unwrap();
+        state.establishes(&to, &[], &Slots::of(0), &what).unwrap();
     }
 
     /// Filling a window from the stack loads each value once, however many of its registers hold

@@ -157,8 +157,8 @@ impl Region {
 pub enum Policy {
     /// Every block its own trace, allocated in postorder.
     SingleBlock,
-    /// Start at a block whose predecessors are all in traces (at first the
-    /// entry; the most frequent otherwise), and append the most frequent
+    /// Start at the most frequent block whose predecessors by forward edges are all in
+    /// traces, which is the entry at first, and append the most frequent
     /// successor while it isn't in a trace or across a back edge. See Note
     /// [Most frequent edge].
     Unidirectional,
@@ -193,9 +193,7 @@ impl Policy {
 // drop the loop's edge, whose target is placed already, and carry the trace on
 // into the exit however cold, planning the loop end's window for the exit.
 // So every neighbour is compared, and the trace ends when the most frequent
-// one can't extend it: already in a trace, across a back edge, or a loop's
-// header. A header starts its own trace, so that what its loop keeps in
-// the window is planned from the loop, not from the code entering it. An
+// one can't extend it: already in a trace, or across a back edge. An
 // edge's frequency is how often it ran recently (Note [Edge counts]). Among
 // equally frequent neighbours, one that can extend the trace comes first, then
 // the lowest id.
@@ -210,8 +208,9 @@ impl Policy {
 // ~~~~~~~~~~~~~~~~~~~~~~
 // The window holds values, which stack slots name: several slots may name one
 // value, which one register holds. A trace's blocks, each up to its jump into
-// the next, are one run of events, along which each slot the trace touches
-// names a value from the trace's start to its end. A renaming of the slot ends
+// the next, are one run of events, along which each slot the region names
+// names a value from the trace's start to its end, whether or not the trace
+// touches it, so that a trace goes on with the window of the edge into it. A renaming of the slot ends
 // the value it names there and starts a new one: a write of the slot, an op
 // setting a cell it may be the home of (Note [Window memory]), or a flush, after
 // which every slot names a new value, whatever the stack holds. Each value has a
@@ -242,8 +241,7 @@ impl Policy {
 // entry may be entered with slots dirty, as the window of a thunk linked into it
 // has them (Note [Thunk stitching]). A loop's header uses the values its back
 // edges bring written whose stack homes it observes, so that they are carried
-// round dirty. A block has dirty only the slots its trace names values for: no
-// register holds the others there, so an edge into it stores their dirty values.
+// round dirty.
 // A slot is live into a block if the value naming it at the block's start is
 // used there or after along its trace, so liveness crosses from one trace to
 // another only by the edges between them.
@@ -273,14 +271,14 @@ pub struct HotPath {
     /// The residual of each block's last jump to the block it goes on into.
     pub jumps: Vec<Option<usize>>,
     pub numbers: Vec<Vec<Number>>,
-    /// The slots each block may be entered with written since the last flush, along any edge, of
-    /// those its trace names values for. See Note [Window liveness].
+    /// The slots each block may be entered with written since the last flush, along any edge. See
+    /// Note [Window liveness].
     pub stale: Vec<Slots>,
     /// The slots whose stack homes each block may read from its start before it writes them. See
     /// Note [Window liveness].
     pub observed: Vec<Slots>,
-    /// The slots each loop's header is brought written since the last flush by its back edges, of
-    /// those their traces name values for.
+    /// The slots each loop's header is brought written since the last flush by its back edges: those
+    /// the loop writes.
     pub brought: Vec<Slots>,
     /// Each value's uses along each line it is on, by its number and the line, in order, as places
     /// on the line: a block's place on it, and a half residual, `2 * r` before residual `r` and
@@ -435,13 +433,15 @@ ascent::ascent! {
     touched(*b, *slot) <-- read(b, _, slot);
     touched(*b, *slot) <-- write(b, _, slot);
     touched(*b, slot) <-- exit(b, _, slots), for slot in slots.iter();
-    // The slots naming values along a trace: those it touches.
-    relation traced(usize, usize);
-    traced(*t, *slot) <-- trace(t, _, b), touched(b, slot);
-    // The events after which a slot names a new value: after a flush every slot its trace touches.
+    // Every line names values for every slot the region names, so that a trace goes on with the
+    // window of the edge into it.
+    relation named(usize);
+    named(*slot) <-- touched(_, slot);
+    named(slot) <-- entering(_, slots), for slot in slots.iter();
+    // The events after which a slot names a new value: after a flush every slot.
     relation renamed(BlockId, usize, usize);
     renamed(*b, *slot, *i) <-- write(b, i, slot);
-    renamed(*b, *slot, *i) <-- flush(b, i), trace(t, _, b), traced(t, slot);
+    renamed(*b, *slot, *i) <-- flush(b, i), named(slot);
     // The events before which a block's are on its trace: up to its jump into the next block of its
     // trace, or all of the trace's last block's.
     relation limit(BlockId, usize);
@@ -456,9 +456,9 @@ ascent::ascent! {
     relation bounds(Line, (usize, usize), (usize, usize));
     bounds(Line::Trace(*t), (0, 0), (*k, *l)) <-- trace(t, k, b), !step(b, _), limit(b, l);
     bounds(Line::Cold(*b), (*k, *l), (*k, *count)) <-- trace(_, k, b), step(b, _), limit(b, l), events(b, count);
-    // The slots naming values along a line: those its trace touches.
+    // The slots naming values along a line.
     relation lined(Line, usize);
-    lined(*line, *slot) <-- span(line, b, _, _, _), trace(t, _, b), traced(t, slot);
+    lined(*line, *slot) <-- span(line, _, _, _, _), named(slot);
     // A renaming on a line, at its position there.
     relation cut(Line, usize, (usize, usize));
     cut(*line, *slot, (*k, *i)) <-- span(line, b, k, lo, hi), renamed(b, slot, i), if lo <= i && i < hi;
@@ -484,7 +484,7 @@ ascent::ascent! {
     // only relations the numbering doesn't make, so that each value is numbered once. A cold path
     // starts with the values its trace's slots name at its block's jump into the next.
     relation begins(Line, usize, (usize, usize), u32);
-    begins(Line::Trace(*t), *slot, (0, 0), fresh()) <-- traced(t, slot);
+    begins(Line::Trace(*t), *slot, (0, 0), fresh()) <-- trace(t, 0, _), named(slot);
     begins(*line, *slot, (at.0, at.1 + 1), fresh()) <-- cut(line, slot, at);
     relation valued(Line, usize, (usize, usize), u32);
     valued(*line, *slot, *from, *value) <-- begins(line, slot, from, value);
@@ -520,19 +520,22 @@ ascent::ascent! {
     lattice dirty_end(BlockId, Slots);
     dirty_end(*b, *slots) <-- written_after_flush(b, slots);
     dirty_end(*b, *slots) <-- dirty_start(b, slots), !final_flush(b, _);
-    // What a loop's back edges bring its header written.
+    // The slots written on the way to each block's end since the last flush and the last loop
+    // header. A loop's back edges bring its header written what the loop writes, and not what
+    // entered the loop dirty.
+    lattice since_header_start(BlockId, Slots);
+    lattice since_header_end(BlockId, Slots);
+    since_header_end(*b, *slots) <-- written_after_flush(b, slots);
+    since_header_end(*b, *slots) <-- since_header_start(b, slots), !final_flush(b, _);
+    since_header_start(*n, *slots) <-- since_header_end(b, slots), edge(b, n, _), !header(n);
     lattice brought(BlockId, Slots);
-    brought(*h, *slots) <-- header(h), edge(b, h, _), if h.0 <= b.0, dirty_end(b, slots);
+    brought(*h, *slots) <-- header(h), edge(b, h, _), if h.0 <= b.0, since_header_end(b, slots);
     lattice dirty_reaching(BlockId, Slots);
     dirty_reaching(*n, *slots) <-- edge(b, n, _), dirty_end(b, slots);
     relation entering(BlockId, Slots);
     dirty_reaching(*b, *slots) <-- entering(b, slots);
-    // A block's window holds only the slots its trace names values for, so an edge into it stores
-    // the others' dirty values.
-    lattice traced_slots(usize, Slots);
-    traced_slots(*t, Slots::of(*slot)) <-- traced(t, slot);
     lattice dirty_start(BlockId, Slots);
-    dirty_start(*b, both) <-- dirty_reaching(b, slots), trace(t, _, b), traced_slots(t, named), let both = { let mut both = *slots; both.intersect(named); both };
+    dirty_start(*b, *slots) <-- dirty_reaching(b, slots);
 
     // The slots whose stack homes may be read from each block's start before they are written.
     // See Note [Window liveness].
@@ -680,17 +683,16 @@ impl Region {
         // The hottest block first, and among equally hot ones the lowest id.
         let hotter = |b: usize| (self.blocks[b].weight, std::cmp::Reverse(self.blocks[b].id), b);
         let mut placed = vec![false; n];
-        let mut header = vec![false; n];
-        self.loop_headers().for_each(|b| header[b] = true);
         let mut traces: Vec<Vec<usize>> = Vec::new();
         if policy == Policy::SingleBlock {
             return self.postorder.iter().map(|&b| vec![b]).collect();
         }
-        // Every block, and those whose predecessors are all placed, hottest first; each is popped
-        // past once placed.
+        // Every block, and the blocks whose predecessors by forward edges are all placed, hottest
+        // first. A block already placed is skipped when it is popped.
         let mut every: BinaryHeap<_> = (0..n).map(hotter).collect();
         let mut ready = BinaryHeap::new();
-        let mut unplaced_preds: Vec<usize> = self.preds.iter().map(|preds| preds.len()).collect();
+        // A block's predecessors by forward edges: one by a back edge comes after it.
+        let mut unplaced_preds: Vec<usize> = (0..n).map(|b| self.preds[b].iter().filter(|&&p| self.forward(p, b)).count()).collect();
         let hottest = |heap: &mut BinaryHeap<(u64, std::cmp::Reverse<usize>, usize)>, placed: &[bool]| {
             while heap.peek().is_some_and(|&(_, _, b)| placed[b]) {
                 heap.pop();
@@ -700,7 +702,7 @@ impl Region {
         loop {
             if let Some(trace) = traces.last() {
                 for &b in trace {
-                    for &s in &self.succs[b] {
+                    for &s in self.succs[b].iter().filter(|&&s| self.forward(b, s)) {
                         unplaced_preds[s] -= 1;
                         if unplaced_preds[s] == 0 && !placed[s] {
                             ready.push(hotter(s));
@@ -717,7 +719,7 @@ impl Region {
             placed[start] = true;
             let mut trace = std::collections::VecDeque::from([start]);
             if policy == Policy::Bidirectional {
-                let prepends = |placed: &[bool], head: usize, p: usize| !placed[p] && !header[head] && self.blocks[p].ran && self.blocks[head].ran;
+                let prepends = |placed: &[bool], head: usize, p: usize| !placed[p] && self.blocks[p].ran && self.blocks[head].ran;
                 let mut head = start;
                 while let Some(p) = self.preds[head]
                     .iter()
@@ -733,7 +735,7 @@ impl Region {
             }
             let mut last = start;
             let extends = |placed: &[bool], last: usize, s: usize| {
-                !placed[s] && !header[s] && self.forward(last, s) && self.blocks[last].ran && self.blocks[s].ran
+                !placed[s] && self.forward(last, s) && self.blocks[last].ran && self.blocks[s].ran
             };
             while let Some(s) = self.succs[last]
                 .iter()
@@ -936,11 +938,6 @@ pub(crate) mod tests {
             }
         }
         assert!(trace_of.iter().all(|&t| t != usize::MAX), "{policy:?}: a block in no trace: {traces:?}");
-        let headers: Vec<usize> = region.loop_headers().collect();
-        let header = |b: usize| headers.contains(&b);
-        for trace in &traces {
-            assert!(trace[1..].iter().all(|&b| !header(b)), "{policy:?}: a loop header inside a trace: {traces:?}");
-        }
         match policy {
             Policy::SingleBlock => {
                 assert!(traces.iter().all(|trace| trace.len() == 1));
@@ -965,7 +962,7 @@ pub(crate) mod tests {
                     // ended is colder than one that couldn't.
                     let last = *trace.last().unwrap();
                     let (open, closed): (Vec<usize>, Vec<usize>) =
-                        region.succs(last).iter().partition(|&&s| region.forward(last, s) && !header(s) && trace_of[s] > t && ran(last) && ran(s));
+                        region.succs(last).iter().partition(|&&s| region.forward(last, s) && trace_of[s] > t && ran(last) && ran(s));
                     for s in open {
                         assert!(
                             closed.iter().any(|&c| edge(last, c) > edge(last, s)),
@@ -975,7 +972,7 @@ pub(crate) mod tests {
                     if policy == Policy::Bidirectional {
                         let head = trace[0];
                         let preds = region.preds[head].iter().copied().filter(|&p| region.forward(p, head));
-                        let (open, closed): (Vec<usize>, Vec<usize>) = preds.partition(|&p| !header(head) && trace_of[p] > t && ran(p) && ran(head));
+                        let (open, closed): (Vec<usize>, Vec<usize>) = preds.partition(|&p| trace_of[p] > t && ran(p) && ran(head));
                         for p in open {
                             assert!(
                                 closed.iter().any(|&c| edge(c, head) > edge(p, head)),
@@ -1005,8 +1002,8 @@ pub(crate) mod tests {
         // 0 enters the loop 1 -> 2 -> 3 -> 1, which exits from 1 to 4.
         let r = region(&[&[E(1)], &[R(1), E(2), E(4)], &[W(1), E(3)], &[E(1)], &[]], &[(4, 30)]);
         let traces = check(&r, Policy::Unidirectional);
-        // The header starts the loop's trace.
-        assert_eq!(traces[..2], [vec![0], vec![1, 2, 3]]);
+        // The trace goes on from the code entering the loop round to its back edge.
+        assert_eq!(traces[0], vec![0, 1, 2, 3]);
         for policy in POLICIES {
             check(&r, policy);
         }
@@ -1018,9 +1015,9 @@ pub(crate) mod tests {
         slots
     }
 
-    /// A loop's header is brought written what its back edges bring written since the last flush,
-    /// on every path round it: a value only read isn't, nor one a flush stores after the write, and
-    /// one written before the loop only if the loop names its slot.
+    /// A loop's header is brought written what the loop writes after its last flush, on every path
+    /// round it: a value only read isn't, nor one a flush stores after the write, nor one written
+    /// before the loop.
     #[test]
     fn a_loop_brings_its_header_what_it_writes() {
         // 0 enters the loop 1 -> 2 -> 3 -> 1: 1 reads 3, 2 reads 5, and 3 writes 5.
@@ -1031,13 +1028,12 @@ pub(crate) mod tests {
         // The header's own write before a flush-free way round counts.
         let r = region(&[&[E(1)], &[W(5), R(2), E(2)], &[R(5), E(1)]], &[]);
         assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
-        // Both ways round 1 -> 2 -> 1 and 1 -> 3 -> 1, the colder too, and not 7, which 0 writes and
-        // the loop never names.
+        // Both ways round 1 -> 2 -> 1 and 1 -> 3 -> 1, the colder too, and not 7, which 0 writes.
         let r = region(&[&[W(7), E(1)], &[R(3), E(2), E(3)], &[W(5), E(1)], &[W(6), E(1)]], &[(3, 1)]);
         assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5, 6]));
-        // 7, which 0 writes and the loop reads, comes round unstored.
+        // Nor 7 when the loop reads it.
         let r = region(&[&[W(7), E(1)], &[R(7), E(2)], &[W(5), E(1)]], &[]);
-        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5, 7]));
+        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
     }
 
     /// A block after another in its trace is entered with the values the other's slots name as it
@@ -1075,14 +1071,21 @@ pub(crate) mod tests {
         assert_ne!(value(0, 1, 3), value(0, 1, 0));
     }
 
-    /// Traces are planned hottest first, by their hottest block.
+    /// Traces are planned hottest first, by their hottest block, whatever order they are built in.
     #[test]
     fn the_hottest_trace_is_visited_first() {
-        // 0 -> 1 -> 2 -> 1, and 2 out to 3, colder; the loop's blocks are the hottest.
-        let r = region(&[&[E(1)], &[R(5), E(2)], &[R(6), E(1), E(3)], &[R(7)]], &[(0, 30), (1, 0), (2, 0), (3, 60)]);
+        // 0 -> 1 -> 2 is three traces because 1 never ran. 2 is the hottest and is built last.
+        let block = |id: usize, events: &[Event], weight: u64, ran: bool| {
+            let weights = events.iter().filter_map(|event| match *event {
+                Event::Edge(to) => Some((to, weight)),
+                _ => None,
+            }).collect();
+            Block { events: events.to_vec(), weight, weights, id, ran, firsts: residuals(events), ..Block::default() }
+        };
+        let r = Region::new(vec![block(0, &[E(1)], 10, true), block(1, &[E(2)], 10, false), block(2, &[R(5)], 100, true)]);
         let traces = r.traces(Policy::Unidirectional);
-        assert_eq!(traces, vec![vec![0], vec![1, 2], vec![3]]);
-        assert_eq!(r.visiting_order(&traces).collect::<Vec<_>>(), vec![1, 0, 2]);
+        assert_eq!(traces, vec![vec![0], vec![1], vec![2]]);
+        assert_eq!(r.visiting_order(&traces).next(), Some(2));
     }
 
     /// An edge back that didn't run recently enters no loop's header.

@@ -1048,6 +1048,13 @@ fn slots_from(end: usize, offset: usize) -> Slots {
     slots
 }
 
+/// The class of each window slot's value in the context of block `id` of `blocks`, whose frame is
+/// at `offset`: none for a block that isn't a version. See Note [Value numbering].
+fn slot_classes(blocks: &[Block], id: BlockId, offset: usize) -> Vec<Option<u32>> {
+    let Some(ctx) = &blocks[id.0].context else { return Vec::new() };
+    (0..offset + ctx.types.len()).map(|slot| slot.checked_sub(offset).and_then(|slot| ctx.values.slot_class(slot as u16))).collect()
+}
+
 /// The slots of the frames below the one the window names at `offset`.
 fn slots_below(offset: usize) -> Slots {
     let mut slots = Slots::default();
@@ -2595,7 +2602,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 // `immediate_jit`, so none counts.
                 ran: cfg!(feature = "immediate_jit") || self.blocks[block.0].jit_info.hotness.get() < INITIAL_HOTNESS,
                 weights: edge_weights[b].clone(),
-                classes: self.slot_classes(block, offset),
+                classes: slot_classes(&self.blocks, block, offset),
                 insts: self.insts(block, offset, &index),
             });
         }
@@ -2666,7 +2673,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         .iter()
                         .map(|target| match (index.get(target), self.jctx.blocks.get(target)) {
                             (Some(&i), _) => Target::Block(i),
-                            (None, Some(block)) => Target::Compiled(block.window.clone()),
+                            (None, Some(block)) => Target::Compiled { window: block.window.clone(), classes: slot_classes(&self.blocks, *target, block.offset) },
                             // A cold edge's exit. See Note [Region selection].
                             (None, None) => Target::Cold,
                         })
@@ -2793,12 +2800,6 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         }
     }
 
-    /// The class of each window slot's value in block `id`'s context, whose frame is at `offset`:
-    /// none for a block that isn't a version. See Note [Value numbering].
-    fn slot_classes(&self, id: BlockId, offset: usize) -> Vec<Option<u32>> {
-        let Some(ctx) = &self.blocks[id.0].context else { return Vec::new() };
-        (0..offset + ctx.types.len()).map(|slot| slot.checked_sub(offset).and_then(|slot| ctx.values.slot_class(slot as u16))).collect()
-    }
 
     /// JIT compile one block, returning the JIT code offset and optionally the next block to
     /// compile.
