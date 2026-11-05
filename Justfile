@@ -577,6 +577,14 @@ gas-bisect source signature='' reference='lua5.1':
     luac5.1 -o working/gas-bisect.bin {{source}}
     {{SAMPLED}} python3 tools/gas_bisect.py working/gas-bisect.bin {{source}} target/release/lunacy --signature "{{signature}}" --reference {{reference}}
 
+# `gas-bisect` of a benchmark run `times` times, as `bench` runs it: its bundled source, which
+# calls its `run_iter`, in working/<benchmark>.gas.lua.
+gas-bisect-bench benchmark times='1' signature='' reference='lua5.1':
+    mkdir -p working
+    ln -sfn ../lua_benchmarking/benchdata working/benchdata
+    { python3 tools/bundle_bench.py {{benchmark}}; printf '\nrun_iter({{times}})\n'; } > working/{{benchmark}}.gas.lua
+    just gas-bisect working/{{benchmark}}.gas.lua "{{signature}}" {{reference}}
+
 # Where JIT code stops for each gas in `range` (`from:to[:step]`), as `gas-bisect`
 # runs `source`: the residual, and the frame base the code held against the
 # interpreter's (tools/gas_bisect.py --scan).
@@ -632,9 +640,12 @@ _luauc benchmark:
     mkdir -p working
     { python3 tools/bundle_bench.py {{benchmark}}; printf '\nrun_iter(tonumber((...)))\n'; } > working/{{benchmark}}.luau
 
+# A benchmark run in the release build, with `RUN_FEATURES` too, as in
+# `just RUN_FEATURES=check_allocations run collisiondetector 35`.
+RUN_FEATURES := ""
 run benchmark *args:
     just _luac {{benchmark}}
-    time {{SHARED}} cargo run --release --bin bench -- working/{{benchmark}}.bin {{args}}
+    time {{SHARED}} cargo run --release --features "{{RUN_FEATURES}}" --bin bench -- working/{{benchmark}}.bin {{args}}
 
 [env("RUST_LOG", "debug")]
 run-debug benchmark:
@@ -749,10 +760,12 @@ baseline benchmark times='10':
     just _luac {{benchmark}}
     time lua5.1 bench.lua -- working/{{benchmark}}.bin {{times}}
 
-gdb-benchmark benchmark:
+# A benchmark run `times` times under gdb, with `gdb_args` (say "-batch -x commands.gdb" for a
+# backtrace where it crashes), built with `features` too.
+gdb-benchmark benchmark times='1' gdb_args='' features='':
     just _luac {{benchmark}}
-    {{SHARED}} cargo build --release --bin bench
-    gdb --args ./target/release/bench working/{{benchmark}}.bin
+    {{SHARED}} cargo build --release --bin bench --features "{{features}}"
+    gdb {{gdb_args}} --args ./target/release/bench working/{{benchmark}}.bin {{times}}
 
 # Profile a benchmark, built with the `flamegraph` profile (the unsafe build with
 # frame pointers) and unwound through frame pointers, as perf's default DWARF
