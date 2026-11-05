@@ -387,6 +387,7 @@ impl Lattice for Slots {
 }
 
 ascent::ascent! {
+    #![measure_rule_times]
     /// What a region's traces do, over the blocks' events by their index. See Notes [Value
     /// numbering] and [Window liveness].
     struct HotPathProgram;
@@ -797,6 +798,8 @@ impl Region {
         program.entry.push((id(0),));
         NEXT_VALUE.with(|next| next.set(0));
         program.run();
+        #[cfg(feature = "ascent_profiling")]
+        eprintln!("ascent rule times\n{}{}", program.scc_times_summary(), program.relation_sizes_summary());
         assert_eq!(NEXT_VALUE.with(Cell::get) as usize, program.begins.len(), "a value numbered more than once");
         let by_block = |facts: &[(BlockId, Slots)]| {
             let mut sets = vec![Slots::default(); n];

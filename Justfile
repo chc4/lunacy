@@ -640,6 +640,13 @@ _luauc benchmark:
     mkdir -p working
     { python3 tools/bundle_bench.py {{benchmark}}; printf '\nrun_iter(tonumber((...)))\n'; } > working/{{benchmark}}.luau
 
+# The time the trace builder's dataflow spends in each rule, summed over the regions a benchmark
+# run `times` times compiles, the `top` slowest first (tools/ascent_rule_times.py). Each rule's
+# evaluation reads the clock, which overstates rules evaluated often and cheaply.
+ascent-rule-times benchmark times='1' top='25':
+    just RUN_FEATURES=ascent_profiling run {{benchmark}} {{times}} 2> working/ascent-rule-times.txt
+    python3 tools/ascent_rule_times.py working/ascent-rule-times.txt --top {{top}}
+
 # Runs a benchmark in the release build. `RUN_FEATURES` adds features, as in
 # `just RUN_FEATURES=check_allocations run collisiondetector 35`.
 RUN_FEATURES := ""
