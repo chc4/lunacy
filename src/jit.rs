@@ -46,7 +46,11 @@ const INITIAL_HOTNESS: usize = 64;
 // it.
 //
 // A region reads its edges' counts when it compiles, to choose its blocks, its traces and its
-// fall-through jumps.
+// fall-through jumps. The counters are hashed, so an edge may read another edge's count. An edge
+// whose source's other edges out carry exactly what runs into the source, and whose target's
+// other edges in carry exactly what runs out of the target, can't have run: its count is taken as
+// zero. Flow that doesn't balance so is left as it is, as entries from outside the region, exits
+// from JIT code and halving all unbalance it.
 
 // Note [Region selection]
 // ~~~~~~~~~~~~~~~~~~~~~~~~
@@ -1077,6 +1081,33 @@ fn slots_from(end: usize, offset: usize) -> Slots {
     let mut slots = Slots::default();
     (offset + end..256).for_each(|slot| slots.insert(slot));
     slots
+}
+
+/// Zero the count of each edge between `edges`' blocks, by index, that can't have run: one its
+/// source's and target's other edges account for all the flow of. The entry's flow includes what
+/// enters it from outside, and a block's edge back to itself is its own flow, so neither is
+/// judged. See Note [Edge counts].
+fn without_borrowed_counts(edges: &mut [SmallVec<[(usize, u64); 2]>]) {
+    let n = edges.len();
+    let (mut into, mut out_of) = (vec![0u64; n], vec![0u64; n]);
+    for (from, targets) in edges.iter().enumerate() {
+        for &(to, weight) in targets {
+            out_of[from] += weight;
+            into[to] += weight;
+        }
+    }
+    let borrowed: Vec<(usize, usize)> = edges
+        .iter()
+        .enumerate()
+        .flat_map(|(from, targets)| targets.iter().map(move |&(to, weight)| (from, to, weight)))
+        .filter(|&(from, to, weight)| {
+            weight > 0 && from != 0 && to != 0 && from != to && out_of[to] > 0 && into[from] == out_of[from] - weight && out_of[to] == into[to] - weight
+        })
+        .map(|(from, to, _)| (from, to))
+        .collect();
+    for (from, to) in borrowed {
+        edges[from].iter_mut().filter(|(target, _)| *target == to).for_each(|(_, weight)| *weight = 0);
+    }
 }
 
 /// The class of each window slot's value in the context of block `id` of `blocks`, whose frame is
@@ -2617,9 +2648,12 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 if let Some(&to) = index.get(&target) && !edge_weights[from].iter().any(|&(t, _)| t == to) {
                     let weight = self.jctx.edges.recent(block, target) as u64;
                     edge_weights[from].push((to, weight));
-                    weights[to] += weight;
                 }
             }
+        }
+        without_borrowed_counts(&mut edge_weights);
+        for &(to, weight) in edge_weights.iter().flatten() {
+            weights[to] += weight;
         }
         weights[0] = weights[0].max(HOT_EDGE as u64);
         window_dump!(self.jctx, "weights {}", ids.iter().enumerate().map(|(b, id)| format!("{}={} [{}]", id.0, weights[b],
@@ -4276,6 +4310,26 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An edge whose source's and target's other edges carry all their flow reads another edge's
+    /// count, and counts as never run; flow that doesn't balance so is left alone.
+    #[test]
+    fn a_count_flow_leaves_no_room_for_is_zero() {
+        // 0 -> 1, which branches to 2 and 3; 4 -> 3 too, and 3 -> 5. 1 -> 3 reads 127 it didn't run.
+        let edges = |one_three: u64, four_three: u64| -> Vec<SmallVec<[(usize, u64); 2]>> {
+            use smallvec::smallvec;
+            vec![smallvec![(1, 52)], smallvec![(2, 52), (3, one_three)], smallvec![], smallvec![(5, 75)], smallvec![(3, four_three)], smallvec![]]
+        };
+        let mut borrowed = edges(127, 75);
+        without_borrowed_counts(&mut borrowed);
+        assert_eq!(borrowed, edges(0, 75));
+        // 1 -> 3 running a little, or 4 -> 3 short of what leaves 3, keeps its count.
+        for (one_three, four_three) in [(10, 65), (127, 70)] {
+            let mut kept = edges(one_three, four_three);
+            without_borrowed_counts(&mut kept);
+            assert_eq!(kept, edges(one_three, four_three));
+        }
+    }
 
     /// Equal values share one pool entry; each address gets its own.
     #[test]
