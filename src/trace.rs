@@ -134,22 +134,6 @@ impl Region {
     pub fn postorder(&self) -> &[usize] {
         &self.postorder
     }
-
-    /// The loops' headers: the blocks with more than one edge in, one of which ran recently from a
-    /// block made no earlier, as tier-up finds a loop's back edge (Note [Edge counts]). A join into
-    /// a version made earlier is one too.
-    pub fn loop_headers(&self) -> impl Iterator<Item = usize> + '_ {
-        (0..self.blocks.len()).filter(|&header| {
-            // The entry is also entered from outside the region.
-            let edges_in = self.preds[header].len() + usize::from(header == 0);
-            edges_in > 1 && self.preds[header].iter().any(|&latch| self.blocks[header].id <= self.blocks[latch].id && self.edge(latch, header) > 0)
-        })
-    }
-
-    /// Whether the edge from `from` to `to` goes into a block made later. Any other is a back edge.
-    fn forward(&self, from: usize, to: usize) -> bool {
-        self.blocks[to].id > self.blocks[from].id
-    }
 }
 
 /// How a region is partitioned into traces. See docs/trace-register-allocation.md.
@@ -157,14 +141,12 @@ impl Region {
 pub enum Policy {
     /// Every block its own trace, allocated in postorder.
     SingleBlock,
-    /// Start at the most frequent block whose predecessors by forward edges are all in
-    /// traces, which is the entry at first, and append the most frequent
-    /// successor while it isn't in a trace or across a back edge. See Note
-    /// [Most frequent edge].
+    /// Start at the most frequent block whose predecessors are all in traces, else the most
+    /// frequent block not in a trace, which is the entry at first, and append the most frequent
+    /// successor while it isn't in a trace. See Note [Most frequent edge].
     Unidirectional,
-    /// Start at the most frequent block not in a trace, prepend its most
-    /// frequent predecessor (not across a back edge) while it isn't in a
-    /// trace, then append as `Unidirectional`.
+    /// Start at the most frequent block not in a trace, prepend its most frequent predecessor
+    /// while it isn't in a trace, then append as `Unidirectional`.
     Bidirectional,
 }
 
@@ -193,8 +175,7 @@ impl Policy {
 // drop the loop's edge, whose target is placed already, and carry the trace on
 // into the exit however cold, planning the loop end's window for the exit.
 // So every neighbour is compared, and the trace ends when the most frequent
-// one can't extend it: already in a trace, or across a back edge. An
-// edge's frequency is how often it ran recently (Note [Edge counts]). Among
+// one can't extend it, being in a trace already. An edge's frequency is how often it ran recently (Note [Edge counts]). Among
 // equally frequent neighbours, one that can extend the trace comes first, then
 // the lowest id.
 //
@@ -203,6 +184,21 @@ impl Policy {
 // was specialized ahead of running, so a discovery thunk in it is unforced.
 // Taken into a trace, it would have the trace planned through code that
 // hasn't run, and its thunk is a hot exit if it turns out to be the way on.
+
+// Note [Loops]
+// ~~~~~~~~~~~~
+// A loop is a jump along a trace's line to a block at or before the jumping
+// one's place in the trace. That block is the loop's header, and the line from
+// the header's start to the jump is the loop, which the trace's window runs
+// round. Nothing outside the trace is consulted: a jump into an earlier block
+// of another trace is an ordinary edge between traces.
+//
+// A loop's header is entered holding the values the loop reads, and with the
+// slots the loop writes after its last flush along it written, as its back
+// edge brings them. The back edge then stores nothing, and the edges into the
+// loop store the rest once, rather than the loop on every way round. A loop's
+// header is exposed to other regions as the region's entry is (Note [Exposed
+// blocks]).
 
 // Note [Value numbering]
 // ~~~~~~~~~~~~~~~~~~~~~~
@@ -277,9 +273,13 @@ pub struct HotPath {
     /// The slots whose stack homes each block may read from its start before it writes them. See
     /// Note [Window liveness].
     pub observed: Vec<Slots>,
+    /// Whether each block is a loop's header. See Note [Loops].
+    pub headers: Vec<bool>,
     /// The slots each loop's header is brought written since the last flush by its back edges: those
     /// the loop writes.
     pub brought: Vec<Slots>,
+    /// The values the loops each header heads read along them.
+    pub loop_reads: Vec<Vec<u32>>,
     /// Each value's uses along each line it is on, by its number and the line, in order, as places
     /// on the line: a block's place on it, and a half residual, `2 * r` before residual `r` and
     /// `2 * r + 1` after it. A trace's line is the trace's index, and a block's cold path the count
@@ -395,8 +395,6 @@ ascent::ascent! {
     relation edge(BlockId, BlockId, u64);
     // Each trace's blocks, by their position in it.
     relation trace(usize, usize, BlockId);
-    // The region's loop headers.
-    relation header(BlockId);
     relation events(BlockId, usize);
     relation read(BlockId, usize, usize);
     relation write(BlockId, usize, usize);
@@ -527,16 +525,31 @@ ascent::ascent! {
     lattice dirty_end(BlockId, Slots);
     dirty_end(*b, *slots) <-- written_after_flush(b, slots);
     dirty_end(*b, slots.without(killed)) <-- dirty_start(b, slots), !final_flush(b, _), killed_at_end(b, killed);
-    // The slots written on the way to each block's end since the last flush and the last loop
-    // header. A loop's back edges bring its header written what the loop writes, and not what
-    // entered the loop dirty.
-    lattice since_header_start(BlockId, Slots);
-    lattice since_header_end(BlockId, Slots);
-    since_header_end(*b, *slots) <-- written_after_flush(b, slots);
-    since_header_end(*b, slots.without(killed)) <-- since_header_start(b, slots), !final_flush(b, _), killed_at_end(b, killed);
-    since_header_start(*n, *slots) <-- since_header_end(b, slots), edge(b, n, _), !header(n);
+    // A loop is a jump along a trace's line to a block at or before the jumping one's place on it:
+    // that block is the loop's header, and the line from the header's start to the jump the loop,
+    // its back edge. See Note [Loops].
+    relation loop_of(BlockId, usize, (usize, usize), (usize, usize));
+    loop_of(*h, *t, (*kh, 0), (*kb, *i)) <-- jump(b, i, h), span(line, b, kb, lo, hi), if let Line::Trace(t) = line, if lo <= i && i < hi,
+        trace(t, kh, h), if kh <= kb;
+    relation header(BlockId);
+    header(*h) <-- loop_of(h, _, _, _);
+    // Where along it each loop's last flush is, and the part of it after that.
+    relation loop_flush(BlockId, (usize, usize), (usize, usize));
+    loop_flush(*h, *jump, (k, *f)) <-- loop_of(h, t, start, jump), for k in start.0..=jump.0, span(Line::Trace(*t), b, k, lo, hi), flush(b, f),
+        if lo <= f && f < hi && *start <= (k, *f) && (k, *f) < *jump;
+    relation loop_since(BlockId, usize, (usize, usize), (usize, usize));
+    loop_since(*h, *t, (last.0, last.1 + 1), *jump) <-- loop_of(h, t, _, jump), agg last = max(at) in loop_flush(h, jump, at);
+    loop_since(*h, *t, *start, *jump) <-- loop_of(h, t, start, jump), !loop_flush(h, jump, _);
+    // The last write of each slot along a loop after its last flush. A loop brings its header
+    // written the slots it leaves written so, and not those it kills last, which it leaves dead.
+    relation loop_write(BlockId, (usize, usize), usize, (usize, usize));
+    loop_write(*h, *jump, *slot, (k, *i)) <-- loop_since(h, t, from, jump), for k in from.0..=jump.0, span(Line::Trace(*t), b, k, lo, hi),
+        write(b, i, slot), if lo <= i && i < hi && *from <= (k, *i) && (k, *i) < *jump;
+    relation loop_leaves_written(BlockId, usize);
+    loop_leaves_written(*h, *slot) <-- loop_since(h, t, _, jump), loop_write(h, jump, slot, _), agg last = max(at) in loop_write(h, jump, slot, at),
+        let (k, i) = last, trace(t, k, b), !kill(b, i, slot);
     lattice brought(BlockId, Slots);
-    brought(*h, *slots) <-- header(h), edge(b, h, _), if h.0 <= b.0, since_header_end(b, slots);
+    brought(*h, Slots::of(*slot)) <-- loop_leaves_written(h, slot);
     lattice dirty_reaching(BlockId, Slots);
     dirty_reaching(*n, *slots) <-- edge(b, n, _), dirty_end(b, slots);
     relation entering(BlockId, Slots);
@@ -619,6 +632,9 @@ ascent::ascent! {
     // its back edges read them from its entry window.
     read_at(*value, line, (*k, 0)) <-- header(h), trace(t, k, h), let line = Line::Trace(*t), brought(h, written), observed(h, seen),
         segment(h, slot, 0, _, value), if written.contains(*slot) && seen.contains(*slot);
+    // The values each loop reads along it, which its header holds.
+    relation loop_read(BlockId, u32);
+    loop_read(*h, *value) <-- loop_of(h, t, start, jump), read_at(value, Line::Trace(*t), at), if *start <= *at && *at < *jump;
 
     // The values a kill begins, which nothing uses.
     relation born_dead(u32);
@@ -694,12 +710,11 @@ impl Region {
         if policy == Policy::SingleBlock {
             return self.postorder.iter().map(|&b| vec![b]).collect();
         }
-        // Every block, and the blocks whose predecessors by forward edges are all placed, hottest
-        // first. A block already placed is skipped when it is popped.
+        // Every block, and the blocks whose predecessors are all placed, hottest first. A block
+        // already placed is skipped when it is popped.
         let mut every: BinaryHeap<_> = (0..n).map(hotter).collect();
         let mut ready = BinaryHeap::new();
-        // A block's predecessors by forward edges: one by a back edge comes after it.
-        let mut unplaced_preds: Vec<usize> = (0..n).map(|b| self.preds[b].iter().filter(|&&p| self.forward(p, b)).count()).collect();
+        let mut unplaced_preds: Vec<usize> = (0..n).map(|b| self.preds[b].len()).collect();
         let hottest = |heap: &mut BinaryHeap<(u64, std::cmp::Reverse<usize>, usize)>, placed: &[bool]| {
             while heap.peek().is_some_and(|&(_, _, b)| placed[b]) {
                 heap.pop();
@@ -709,7 +724,7 @@ impl Region {
         loop {
             if let Some(trace) = traces.last() {
                 for &b in trace {
-                    for &s in self.succs[b].iter().filter(|&&s| self.forward(b, s)) {
+                    for &s in &self.succs[b] {
                         unplaced_preds[s] -= 1;
                         if unplaced_preds[s] == 0 && !placed[s] {
                             ready.push(hotter(s));
@@ -731,7 +746,6 @@ impl Region {
                 while let Some(p) = self.preds[head]
                     .iter()
                     .copied()
-                    .filter(|&p| self.forward(p, head))
                     .min_by_key(|&p| (std::cmp::Reverse(self.edge(p, head)), !prepends(&placed, head, p), self.blocks[p].id))
                     .filter(|&p| prepends(&placed, head, p))
                 {
@@ -742,7 +756,7 @@ impl Region {
             }
             let mut last = start;
             let extends = |placed: &[bool], last: usize, s: usize| {
-                !placed[s] && self.forward(last, s) && self.blocks[last].ran && self.blocks[s].ran
+                !placed[s] && self.blocks[last].ran && self.blocks[s].ran
             };
             while let Some(s) = self.succs[last]
                 .iter()
@@ -793,7 +807,6 @@ impl Region {
         for (t, trace) in traces.iter().enumerate() {
             program.trace.extend(trace.iter().enumerate().map(|(at, &b)| (t, at, id(b))));
         }
-        program.header.extend(self.loop_headers().map(|b| (id(b),)));
         program.entering.push((id(0), *entering));
         program.entry.push((id(0),));
         NEXT_VALUE.with(|next| next.set(0));
@@ -864,10 +877,22 @@ impl Region {
             at.sort_unstable();
             at.dedup();
         }
+        let mut headers = vec![false; n];
+        for &(h,) in &program.header {
+            headers[index[&h]] = true;
+        }
+        let mut loop_reads = vec![Vec::new(); n];
+        for &(h, value) in &program.loop_read {
+            loop_reads[index[&h]].push(first_of[&value]);
+        }
+        for reads in &mut loop_reads {
+            reads.sort_unstable();
+            reads.dedup();
+        }
         let brought = by_block(&program.brought);
         let stale = by_block(&program.dirty_start);
         let observed = by_block(&program.observed);
-        HotPath { next, jumps, numbers, stale, observed, brought, uses, reads, leaving, forms, homes }
+        HotPath { next, jumps, numbers, stale, observed, headers, brought, loop_reads, uses, reads, leaving, forms, homes }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest
@@ -943,7 +968,6 @@ pub(crate) mod tests {
             }
             for pair in trace.windows(2) {
                 assert!(region.succs(pair[0]).contains(&pair[1]), "{policy:?}: {pair:?} isn't an edge: {traces:?}");
-                assert!(region.forward(pair[0], pair[1]), "{policy:?}: {pair:?} goes back: {traces:?}");
             }
         }
         assert!(trace_of.iter().all(|&t| t != usize::MAX), "{policy:?}: a block in no trace: {traces:?}");
@@ -961,7 +985,7 @@ pub(crate) mod tests {
                         let (a, b) = (pair[0], pair[1]);
                         let hottest_succ = region.succs(a).iter().all(|&s| edge(a, b) >= edge(a, s));
                         let hottest_pred =
-                            region.preds[b].iter().all(|&p| !region.forward(p, b) || edge(a, b) >= edge(p, b));
+                            region.preds[b].iter().all(|&p| edge(a, b) >= edge(p, b));
                         assert!(
                             hottest_succ || (policy == Policy::Bidirectional && hottest_pred),
                             "{policy:?}: {pair:?} doesn't follow the most frequent edge: {traces:?}"
@@ -971,7 +995,7 @@ pub(crate) mod tests {
                     // ended is colder than one that couldn't.
                     let last = *trace.last().unwrap();
                     let (open, closed): (Vec<usize>, Vec<usize>) =
-                        region.succs(last).iter().partition(|&&s| region.forward(last, s) && trace_of[s] > t && ran(last) && ran(s));
+                        region.succs(last).iter().partition(|&&s| trace_of[s] > t && ran(last) && ran(s));
                     for s in open {
                         assert!(
                             closed.iter().any(|&c| edge(last, c) > edge(last, s)),
@@ -980,7 +1004,7 @@ pub(crate) mod tests {
                     }
                     if policy == Policy::Bidirectional {
                         let head = trace[0];
-                        let preds = region.preds[head].iter().copied().filter(|&p| region.forward(p, head));
+                        let preds = region.preds[head].iter().copied();
                         let (open, closed): (Vec<usize>, Vec<usize>) = preds.partition(|&p| trace_of[p] > t && ran(p) && ran(head));
                         for p in open {
                             assert!(
@@ -998,12 +1022,20 @@ pub(crate) mod tests {
         traces
     }
 
-    /// The loops' headers are the blocks an edge from a block made no earlier enters.
+    /// A loop's header is the block a jump along its trace's line goes back to; a jump back into
+    /// another trace heads no loop.
     #[test]
-    fn a_loop_header_is_entered_from_a_later_block() {
-        // 0 enters the loop 1 -> 2 -> 1, whose block 2 holds the loop 2 -> 3 -> 2; 1 exits to 4.
-        let r = region(&[&[E(1)], &[R(5), W(1), E(2), E(4)], &[W(2), E(3), E(1)], &[R(6), W(3), E(2)], &[]], &[]);
-        assert_eq!(r.loop_headers().collect::<Vec<_>>(), vec![1, 2]);
+    fn a_loop_is_a_jump_back_along_a_trace() {
+        // 0 -> 1 -> 2 -> 3, and 2 back to 1 on the trace's line before its jump on.
+        let r = region(&[&[E(1)], &[R(5), E(2)], &[W(5), E(1), E(3)], &[]], &[]);
+        let traces = r.traces(Policy::Unidirectional);
+        assert_eq!(traces, vec![vec![0, 1, 2, 3]]);
+        assert_eq!(r.hot_path(&traces, &Slots::default()).headers, vec![false, true, false, false]);
+        // 0 -> 1 -> 3, and the colder 1 -> 2, a trace of its own, back to 1.
+        let r = region(&[&[E(1)], &[R(5), E(2), E(3)], &[W(5), E(1)], &[]], &[(2, 500)]);
+        let traces = r.traces(Policy::Unidirectional);
+        assert_eq!(traces, vec![vec![0, 1, 3], vec![2]]);
+        assert_eq!(r.hot_path(&traces, &Slots::default()).headers, vec![false; 4]);
     }
 
     #[test]
@@ -1024,9 +1056,9 @@ pub(crate) mod tests {
         slots
     }
 
-    /// A loop's header is brought written what the loop writes after its last flush, on every path
-    /// round it: a value only read isn't, nor one a flush stores after the write, nor one written
-    /// before the loop.
+    /// A loop's header is brought written what the loop writes after its last flush along it: a
+    /// value only read isn't, nor one a flush stores after the write, nor one written before the
+    /// loop, nor one written only on a way round through another trace.
     #[test]
     fn a_loop_brings_its_header_what_it_writes() {
         // 0 enters the loop 1 -> 2 -> 3 -> 1: 1 reads 3, 2 reads 5, and 3 writes 5.
@@ -1037,9 +1069,10 @@ pub(crate) mod tests {
         // The header's own write before a flush-free way round counts.
         let r = region(&[&[E(1)], &[W(5), R(2), E(2)], &[R(5), E(1)]], &[]);
         assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
-        // Both ways round 1 -> 2 -> 1 and 1 -> 3 -> 1, the colder too, and not 7, which 0 writes.
+        // 1 -> 2 -> 1 along the trace, and not 6, which the colder 3, a trace of its own, writes on
+        // its way back, nor 7, which 0 writes.
         let r = region(&[&[W(7), E(1)], &[R(3), E(2), E(3)], &[W(5), E(1)], &[W(6), E(1)]], &[(3, 1)]);
-        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5, 6]));
+        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
         // Nor 7 when the loop reads it.
         let r = region(&[&[W(7), E(1)], &[R(7), E(2)], &[W(5), E(1)]], &[]);
         assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
@@ -1100,15 +1133,6 @@ pub(crate) mod tests {
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0], vec![1], vec![2]]);
         assert_eq!(r.visiting_order(&traces).next(), Some(2));
-    }
-
-    /// An edge back that didn't run recently enters no loop's header.
-    #[test]
-    fn a_cold_edge_back_heads_no_loop() {
-        // 0 -> 1 -> 2, and 2 back to 1, which reads slot 3, only cold.
-        let block = |id: usize, events: &[Event], weights: &[(usize, u64)]| Block { events: events.to_vec(), weight: 1, weights: weights.iter().copied().collect(), id, ran: true, firsts: residuals(events), ..Block::default() };
-        let r = Region::new(vec![block(0, &[E(1)], &[(1, 10)]), block(1, &[R(3), E(2)], &[(2, 10)]), block(2, &[E(1)], &[(1, 0)])]);
-        assert_eq!(r.loop_headers().count(), 0);
     }
 
     /// A xorshift generator, for reproducible random regions.
@@ -1213,8 +1237,8 @@ pub(crate) mod tests {
         use std::hint::black_box;
         use std::time::Instant;
         let mut rng = Rng(0x9e3779b97f4a7c15);
-        println!("{:>6} {:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9}", "blocks", "events", "region", "traces", "headers",
-            "dataflow", "visiting", "total", "ns/event");
+        println!("{:>6} {:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9}", "blocks", "events", "region", "traces", "dataflow", "visiting",
+            "total", "ns/event");
         for n in [100, 1000, 10000] {
             let blocks = code_like_region(&mut rng, n);
             let events: usize = blocks.iter().map(|block| block.events.len()).sum();
@@ -1236,19 +1260,16 @@ pub(crate) mod tests {
                 black_box(r.traces(Policy::Unidirectional));
             });
             let traces = r.traces(Policy::Unidirectional);
-            let headers_time = time(&mut || {
-                black_box(r.loop_headers().count());
-            });
             let dataflow_time = time(&mut || {
                 black_box(r.hot_path(&traces, &Slots::default()));
             });
             let visiting_time = time(&mut || {
                 black_box(r.visiting_order(&traces).count());
             });
-            let total = region_time + traces_time + headers_time + dataflow_time + visiting_time;
+            let total = region_time + traces_time + dataflow_time + visiting_time;
             let us = |seconds: f64| format!("{:.1} us", seconds * 1e6);
-            println!("{n:>6} {events:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9.1}", us(region_time), us(traces_time),
-                us(headers_time), us(dataflow_time), us(visiting_time), us(total), total * 1e9 / events as f64);
+            println!("{n:>6} {events:>7} {:>12} {:>12} {:>12} {:>12} {:>12} {:>9.1}", us(region_time), us(traces_time), us(dataflow_time),
+                us(visiting_time), us(total), total * 1e9 / events as f64);
         }
     }
 }

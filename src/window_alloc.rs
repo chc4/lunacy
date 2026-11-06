@@ -1000,7 +1000,6 @@ struct Written {
 struct Planner<'a> {
     input: &'a Input,
     traced: &'a Traced<'a>,
-    headers: Vec<bool>,
     /// Each block's trace and place in it.
     places: Vec<(usize, usize)>,
     /// How many of each block's instructions are on its trace's line: the rest are its cold path's.
@@ -1016,8 +1015,6 @@ impl<'a> Planner<'a> {
                 places[b] = (t, k);
             }
         }
-        let mut headers = vec![false; n];
-        traced.region.loop_headers().for_each(|header| headers[header] = true);
         let hots = (0..n)
             .map(|b| {
                 let (t, k) = places[b];
@@ -1027,7 +1024,7 @@ impl<'a> Planner<'a> {
                 }
             })
             .collect();
-        Planner { input, traced, headers, places, hots }
+        Planner { input, traced, places, hots }
     }
 
     /// The line instruction `i` of block `b` is on.
@@ -1087,10 +1084,9 @@ impl<'a> Planner<'a> {
         self.worth_from(value, t, (k, 0)).0 < 2
     }
 
-    /// The worth of `value` from block `b`'s start by its reads: what a loop's header holds it for.
-    fn read_from(&self, value: u32, b: usize) -> Worth {
-        let (t, k) = self.places[b];
-        self.worth_by(&self.traced.hot.reads, value, t, (k, 0))
+    /// Whether the loops block `b` heads read `value` along them. See Note [Loops].
+    fn loop_reads(&self, value: u32, b: usize) -> bool {
+        self.traced.hot.loop_reads[b].binary_search(&value).is_ok()
     }
 
     /// Block `b`'s entry window, from the window `from` that brings it: the values `from` holds
@@ -1098,12 +1094,12 @@ impl<'a> Planner<'a> {
     /// forms if `b` goes on along a trace and isn't a loop's header. See Note [Window allocation].
     fn entry(&self, from: &Contents, b: usize, continues: bool) -> Contents {
         let start: BTreeMap<usize, u32> = self.traced.hot.numbers[b].iter().filter(|number| number.start == 0).map(|number| (number.slot, number.value)).collect();
-        let header = self.headers[b];
+        let header = self.traced.hot.headers[b];
         let mut entry = Contents::default();
         let mut held: SmallVec<[u32; WINDOW]> = SmallVec::new();
         for reg in 0..WINDOW {
             let Some((ours, unboxed)) = from.regs[reg] else { continue };
-            let kept = |value: u32| if header { self.read_from(value, b).0 < 2 } else { self.wants(value, b) };
+            let kept = |value: u32| if header { self.loop_reads(value, b) } else { self.wants(value, b) };
             let Some(value) = from.names(ours).filter_map(|slot| start.get(&slot).copied()).find(|&value| kept(value) && !held.contains(&value)) else { continue };
             held.push(value);
             let unboxed = if continues && !header { unboxed } else { self.next_form(value, b).unwrap_or(unboxed) };
@@ -1113,7 +1109,7 @@ impl<'a> Planner<'a> {
             // The values the loop reads that the window doesn't bring, loaded on the way in, those
             // read soonest first.
             let (t, k) = self.places[b];
-            let mut loaded: Vec<(Worth, u32)> = start.values().filter(|value| !held.contains(value)).map(|&value| (self.worth_by(&self.traced.hot.reads, value, t, (k, 0)), value)).filter(|&((tier, _), _)| tier == 0).collect();
+            let mut loaded: Vec<(Worth, u32)> = start.values().filter(|&&value| !held.contains(&value) && self.loop_reads(value, b)).map(|&value| (self.worth_by(&self.traced.hot.reads, value, t, (k, 0)), value)).collect();
             loaded.sort_unstable();
             loaded.dedup();
             let free: SmallVec<[usize; WINDOW]> = (0..WINDOW).filter(|&reg| entry.regs[reg].is_none()).collect();
@@ -1851,8 +1847,7 @@ mod tests {
         for _ in 0..1000 {
             let input = random_input(&mut rng);
             let allocation = allocated(&input);
-            let Traced { region, traces, hot, .. } = traced(&input);
-            let headers: Vec<usize> = region.loop_headers().collect();
+            let Traced { traces, hot, .. } = traced(&input);
             for pair in traces.iter().flat_map(|trace| trace.windows(2)) {
                 let (b, to) = (pair[0], pair[1]);
                 let i = hot.jumps[b].expect("a block its trace goes on from jumps on");
@@ -1861,8 +1856,8 @@ mod tests {
                 let edge = &allocation.blocks[b].insts[i].out[j];
                 let allowed = |emit: &Emit| match emit {
                     Emit::Store { .. } => true,
-                    Emit::Load { .. } => headers.contains(&to),
-                    Emit::Move { .. } => headers.contains(&to),
+                    Emit::Load { .. } => hot.headers[to],
+                    Emit::Move { .. } => hot.headers[to],
                 };
                 assert!(edge.iter().all(allowed), "{b} -> {to} goes on along its trace and moves: {edge:?}");
                 checked += 1;

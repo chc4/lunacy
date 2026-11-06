@@ -2614,7 +2614,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
     /// along them.
     fn traced_region<'a>(&mut self, entry: BlockId, ids: &[BlockId], input: &'a Input) -> crate::window_alloc::Traced<'a> {
         let traced = crate::window_alloc::traced(input);
-        self.jctx.region_headers = traced.region.loop_headers().map(|header| ids[header]).collect();
+        self.jctx.region_headers = (0..ids.len()).filter(|&b| traced.hot.headers[b]).map(|header| ids[header]).collect();
         window_dump!(self.jctx, "traces {}", traced.traces.iter().map(|trace| trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | "));
         #[cfg(feature = "tracing")]
         self.trace_traced(entry, ids, &traced);
@@ -2754,8 +2754,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             ("moves_in", weighed(&mut probe.move_in.iter().map(|&(b, _)| b)).into()),
             ("moves_out", weighed(&mut probe.move_out.iter().map(|&(_, b)| b)).into()),
         ]);
-        let headers: Vec<usize> = region.loop_headers().collect();
-        let crate::trace::HotPath { next, numbers, .. } = hot;
+        let crate::trace::HotPath { next, numbers, headers, .. } = hot;
         let listed = |slots: &Slots| slots.iter().map(|slot| slot.to_string()).collect::<Vec<_>>().join(" ");
         for (b, &block) in ids.iter().enumerate() {
             let edges = region.succs(b).iter().map(|&to| format!("{}:{}", ids[to].0, region.edge(b, to))).collect::<Vec<_>>().join(" ");
@@ -2776,7 +2775,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 ("pc", self.blocks[block.0].pc.into()),
                 ("weight", region.blocks[b].weight.into()),
                 ("edges", edges.as_str().into()),
-                ("header", u64::from(headers.contains(&b)).into()),
+                ("header", u64::from(headers[b]).into()),
                 ("next", next[b].map_or_else(String::new, |n| ids[n].0.to_string()).as_str().into()),
                 ("events", events.as_str().into()),
                 ("residuals", residuals.as_str().into()),
