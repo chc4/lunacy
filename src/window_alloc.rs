@@ -2122,6 +2122,27 @@ mod tests {
         assert!(state.establishes(&to, &[], &Slots::of(0), &what).is_err(), "{}", what());
     }
 
+    /// A value a trace carries into a block another jump also enters is kept in its register on
+    /// the way there, for the block using it: neither stored nor loaded again.
+    #[test]
+    fn a_trace_carries_a_value_into_a_join() {
+        // 0 makes slot 0's value and goes on to 1, which goes on to 2, which 3 also jumps to.
+        let input = region(vec![vec![out(0), jump(&[1, 3])], vec![jump(&[2])], vec![test(0), Kind::Leave], vec![jump(&[2])]], &[((0, 3), 0), ((3, 2), 0)]);
+        let allocation = allocated(&input);
+        let code: Vec<Emit> = allocation.blocks[..3].iter().flat_map(|block| block.insts.iter()).flat_map(|inst| inst.before.iter().chain(inst.out.first().into_iter().flatten())).copied().collect();
+        assert_eq!((stores_of(&code, 0), loads(&code)), (0, 0), "{code:?}");
+        // As when 0 reads slot 0, loading it, and 2 uses it only by its jump to a block compiled
+        // already, entered with it in a register.
+        let mut compiled = Contents::default();
+        compiled.regs[0] = Some((0, false));
+        compiled.name(0, 0, true);
+        let leave = Kind::Jump([Target::Compiled { window: compiled, classes: Vec::new() }].into_iter().collect());
+        let input = region(vec![vec![test(0), jump(&[1, 3])], vec![jump(&[2])], vec![leave], vec![jump(&[2])]], &[((0, 3), 0), ((3, 2), 0)]);
+        let allocation = allocated(&input);
+        let code: Vec<Emit> = allocation.blocks[..3].iter().flat_map(|block| block.insts.iter()).flat_map(|inst| inst.before.iter().chain(inst.out.first().into_iter().flatten())).copied().collect();
+        assert_eq!(loads(&code), 1, "{code:?}");
+    }
+
     /// Filling a window from the stack loads each value once, however many of its registers hold
     /// it: the others are copied from the first.
     #[test]

@@ -627,6 +627,15 @@ ascent::ascent! {
         used(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
     read_at(*value, line, (*k, *e)) <-- valued(cold, _, from, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
         read_at(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
+    // A value a trace's jump hands on into its next block, which starts the slot with a value of
+    // its own, is used and read at the jump, or used at an edge leaving the line, where that value
+    // is along the line after: the jump carries it on in its register.
+    used(*old, *line, *at) <-- handed(line, slot, at), if let Line::Trace(t) = line, let (k, e) = *at, trace(t, k, b), step(b, n),
+        segment(n, slot, 0, _, new), used(new, line, later), if *later > *at, segment(b, slot, first, last, old), if *first <= e && e <= *last;
+    used_off(*old, *line, *at) <-- handed(line, slot, at), if let Line::Trace(t) = line, let (k, e) = *at, trace(t, k, b), step(b, n),
+        segment(n, slot, 0, _, new), used_off(new, line, later), if *later > *at, segment(b, slot, first, last, old), if *first <= e && e <= *last;
+    read_at(*old, *line, *at) <-- handed(line, slot, at), if let Line::Trace(t) = line, let (k, e) = *at, trace(t, k, b), step(b, n),
+        segment(n, slot, 0, _, new), read_at(new, line, later), if *later > *at, segment(b, slot, first, last, old), if *first <= e && e <= *last;
     // A loop's header is entered with the values its back edges bring written that it may observe,
     // so that the back edges carry them dirty, and the edges into the loop pay for them instead:
     // its back edges read them from its entry window.
