@@ -65,6 +65,12 @@ The specializer's are also views, one column per argument:
   inline_copies(site, line, pc, callee, entered, made)
       each copy of an inlined call, at `site` (its call's block and offset):
       whether its frame was entered (the base moved) and made.
+  jit_region_edge(region, source, target, recent, taken, after_exit, sharing, edges)
+      each edge between the blocks of each region the JIT traces, when the
+      region compiled: its recent count, which the region's traces follow; how
+      many times the interpreter took it in all, never halved, and how many of
+      those right after JIT code exited; the other edges sharing its counter,
+      as `source->target`; and how many edges the interpreter had taken.
   jit_region_block(region, block, pc, weight, edges, header, next, events, residuals, numbers)
       each block of each region the JIT traces, `region` the block it is
       entered at: how often it ran recently (its edges in), its edges into the
@@ -164,6 +170,7 @@ VIEWS = {
     'spec_block': ['block', 'line', 'pc', 'context', 'inline'],
     'block_summary': ['block', 'line', 'pc', 'residuals', 'code', 'context', 'hotness', 'jit_entry', 'compiled', 'returns', 'returned_from', 'unreachable'],
     'jit_region_block': ['region', 'block', 'pc', 'weight', 'edges', 'header', 'next', 'events', 'residuals', 'numbers'],
+    'jit_region_edge': ['region', 'source', 'target', 'recent', 'taken', 'after_exit', 'sharing', 'edges'],
     'jit_trace': ['region', 'trace', 'blocks', 'visit'],
     'jit_accumulator': ['region', 'made', 'chained', 'accumulated', 'window', 'moves_in', 'moves_out'],
     'jit_flush': ['region', 'block', 'offset', 'residual'],
@@ -194,7 +201,7 @@ VIEWS = {
     'field_layout': ['line', 'pc', 'lacks'],
 }
 EVENTS = {'spec_version': ('spec', 'version'), 'spec_block': ('spec', 'block'), 'block_summary': ('spec', 'block_summary'),
-          'jit_region_block': ('jit', 'region_block'), 'jit_trace': ('jit', 'trace'), 'jit_accumulator': ('jit', 'accumulator'), 'jit_flush': ('jit', 'flush'),
+          'jit_region_block': ('jit', 'region_block'), 'jit_region_edge': ('jit', 'region_edge'), 'jit_trace': ('jit', 'trace'), 'jit_accumulator': ('jit', 'accumulator'), 'jit_flush': ('jit', 'flush'),
           'contractible': ('spec', 'contractible'), 'contract': ('spec', 'contract'),
           'contract_deferred': ('spec', 'contract_deferred'), 'contract_refused': ('spec', 'contract_refused'),
           'unreachable': ('spec', 'unreachable'), 'encoding': ('spec', 'encoding'),

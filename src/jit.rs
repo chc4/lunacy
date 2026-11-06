@@ -77,11 +77,36 @@ pub struct Edges {
     counts: Box<[u16]>,
     /// Counts since the counters were last halved.
     since: u32,
+    /// How many times the interpreter took each edge, and how many of those right after JIT code
+    /// exited, never halved: what the counters approximate.
+    #[cfg(feature = "tracing")]
+    exact: HashMap<(BlockId, BlockId), (u64, u64), FxBuildHasher>,
 }
 
 impl Edges {
     fn new() -> Self {
-        Edges { counts: vec![0; EDGES].into_boxed_slice(), since: 0 }
+        Edges {
+            counts: vec![0; EDGES].into_boxed_slice(),
+            since: 0,
+            #[cfg(feature = "tracing")]
+            exact: HashMap::default(),
+        }
+    }
+
+    /// How many times the interpreter took the edge from `from` to `to`, and how many of those
+    /// right after JIT code exited.
+    #[cfg(feature = "tracing")]
+    fn exact(&self, from: BlockId, to: BlockId) -> (u64, u64) {
+        self.exact.get(&(from, to)).copied().unwrap_or_default()
+    }
+
+    /// The other edges the interpreter took that share the counter of the edge from `from` to
+    /// `to`, and how many edges it took in all.
+    #[cfg(feature = "tracing")]
+    fn sharing(&self, from: BlockId, to: BlockId) -> (Vec<(BlockId, BlockId)>, usize) {
+        let index = Self::index(from, to);
+        let sharers = self.exact.keys().copied().filter(|&edge| edge != (from, to) && Self::index(edge.0, edge.1) == index).collect();
+        (sharers, self.exact.len())
     }
 
     /// The counter of the edge from `from` to `to`.
@@ -100,6 +125,12 @@ impl Edges {
 
     /// Count the edge from `from` to `to` `by` times, and its recent count.
     pub fn count(&mut self, from: BlockId, to: BlockId, by: u16) -> u16 {
+        #[cfg(feature = "tracing")]
+        {
+            let (taken, after_exit) = self.exact.entry((from, to)).or_default();
+            *taken += 1;
+            *after_exit += u64::from(by > 1);
+        }
         let counter = &mut self.counts[Self::index(from, to)];
         *counter = counter.saturating_add(by);
         let recent = *counter;
@@ -2783,6 +2814,23 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     format!("{}@{}..{}=v{}", number.slot, number.start, number.last, number.value)
                 }).collect::<Vec<_>>().join(" ").as_str().into()),
             ]);
+        }
+        for (b, &block) in ids.iter().enumerate() {
+            for &to in region.succs(b) {
+                let (taken, after_exit) = self.jctx.edges.exact(block, ids[to]);
+                let (sharers, edges) = self.jctx.edges.sharing(block, ids[to]);
+                let sharers = sharers.iter().map(|(from, to)| format!("{}->{}", from.0, to.0)).collect::<Vec<_>>().join(" ");
+                crate::tracing::instant("jit", "region_edge", &[
+                    ("region", entry.0.into()),
+                    ("source", block.0.into()),
+                    ("target", ids[to].0.into()),
+                    ("recent", region.edge(b, to).into()),
+                    ("taken", taken.into()),
+                    ("after_exit", after_exit.into()),
+                    ("sharing", sharers.as_str().into()),
+                    ("edges", edges.into()),
+                ]);
+            }
         }
         let mut visit = vec![0; traces.len()];
         for (rank, t) in region.visiting_order(traces).enumerate() {
