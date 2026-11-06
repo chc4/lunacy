@@ -1097,14 +1097,31 @@ impl<'a> Planner<'a> {
         let header = self.traced.hot.headers[b];
         let mut entry = Contents::default();
         let mut held: SmallVec<[u32; WINDOW]> = SmallVec::new();
+        let kept = |value: u32| if header { self.loop_reads(value, b) } else { self.wants(value, b) };
+        // A register whose value two of `b`'s slots start with values of their own for keeps the
+        // first, and the others are split into registers of their own on the way in, as they are
+        // in a register already.
+        let mut split: SmallVec<[(u32, bool); WINDOW]> = SmallVec::new();
         for reg in 0..WINDOW {
             let Some((ours, unboxed)) = from.regs[reg] else { continue };
-            let kept = |value: u32| if header { self.loop_reads(value, b) } else { self.wants(value, b) };
-            let Some(value) = from.names(ours).filter_map(|slot| start.get(&slot).copied()).find(|&value| kept(value) && !held.contains(&value)) else { continue };
-            held.push(value);
-            let unboxed = if continues && !header { unboxed } else { self.next_form(value, b).unwrap_or(unboxed) };
-            entry.regs[reg] = Some((value, unboxed));
+            for value in from.names(ours).filter_map(|slot| start.get(&slot).copied()) {
+                if !kept(value) || held.contains(&value) {
+                    continue;
+                }
+                held.push(value);
+                let unboxed = if continues && !header { unboxed } else { self.next_form(value, b).unwrap_or(unboxed) };
+                match entry.regs[reg] {
+                    None => entry.regs[reg] = Some((value, unboxed)),
+                    Some(_) => split.push((value, unboxed)),
+                }
+            }
         }
+        let mut free: SmallVec<[usize; WINDOW]> = (0..WINDOW).filter(|&reg| entry.regs[reg].is_none()).collect();
+        free.sort_by_key(|&reg| from.regs[reg].is_some());
+        for (reg, value) in free.into_iter().zip(split) {
+            entry.regs[reg] = Some(value);
+        }
+        held.retain(|value| entry.regs.iter().flatten().any(|&(held, _)| held == *value));
         if header {
             // The values the loop reads that the window doesn't bring, loaded on the way in, those
             // read soonest first.
@@ -1837,9 +1854,10 @@ mod tests {
 
     /// The jump a trace goes on into its next block by moves no value from one register to
     /// another: the block is entered with the values the window holds at the jump, where they are.
-    /// It may store values the block isn't entered with unflushed. Into a loop's header, it may
-    /// also fill registers with what the loop reads, from the stack or from other registers, and
-    /// convert a value in its register into the form the loop takes it in.
+    /// It may store values the block isn't entered with unflushed, and copy a register whose value
+    /// two of the block's slots start with values of their own for into another. Into a loop's
+    /// header, it may also fill registers with what the loop reads, from the stack or from other
+    /// registers, and convert a value in its register into the form the loop takes it in.
     #[test]
     fn a_trace_goes_on_with_no_moves() {
         let mut rng = Rng(0x9e3779b97f4a7c15);
@@ -1854,10 +1872,14 @@ mod tests {
                 let Kind::Jump(targets) = &input.blocks[b].insts[i].kind else { panic!("block {b}'s instruction {i} is its trace's jump") };
                 let j = targets.iter().position(|target| matches!(target, &Target::Block(t) if t == to)).expect("the jump to the trace's next block");
                 let edge = &allocation.blocks[b].insts[i].out[j];
-                let allowed = |emit: &Emit| match emit {
+                // A copy leaves its source with its value, and no move overwrites it.
+                let sources: Vec<Loc> = edge.iter().filter_map(|emit| match *emit { Emit::Move { src, .. } => Some(src), _ => None }).collect();
+                let entry = &allocation.blocks[to].entry;
+                let copies = |dst: Loc, src: Loc| !sources.contains(&dst) && entry.regs[src.reg].is_some_and(|(_, unboxed)| unboxed == src.unboxed) && dst.unboxed == src.unboxed;
+                let allowed = |emit: &Emit| match *emit {
                     Emit::Store { .. } => true,
                     Emit::Load { .. } => hot.headers[to],
-                    Emit::Move { .. } => hot.headers[to],
+                    Emit::Move { dst, src } => hot.headers[to] || copies(dst, src),
                 };
                 assert!(edge.iter().all(allowed), "{b} -> {to} goes on along its trace and moves: {edge:?}");
                 checked += 1;
@@ -2140,6 +2162,18 @@ mod tests {
         let input = region(vec![vec![test(0), jump(&[1, 3])], vec![jump(&[2])], vec![leave], vec![jump(&[2])]], &[((0, 3), 0), ((3, 2), 0)]);
         let allocation = allocated(&input);
         let code: Vec<Emit> = allocation.blocks[..3].iter().flat_map(|block| block.insts.iter()).flat_map(|inst| inst.before.iter().chain(inst.out.first().into_iter().flatten())).copied().collect();
+        assert_eq!(loads(&code), 1, "{code:?}");
+    }
+
+    /// A register holding one value for two slots that a block another jump also enters starts
+    /// with values of their own is split into two on the way in, rather than one value dropped
+    /// and loaded again.
+    #[test]
+    fn a_join_splits_a_register_two_slots_share() {
+        // 0 copies slot 0 into slot 1 and goes on to 1, which 2 also jumps to, and which reads both.
+        let input = region(vec![vec![copy(0, 1), jump(&[1, 2])], vec![test(0), test(1), Kind::Leave], vec![jump(&[1])]], &[((0, 2), 0), ((2, 1), 0)]);
+        let allocation = allocated(&input);
+        let code: Vec<Emit> = allocation.blocks[..2].iter().flat_map(|block| block.insts.iter()).flat_map(|inst| inst.before.iter().chain(inst.out.first().into_iter().flatten())).copied().collect();
         assert_eq!(loads(&code), 1, "{code:?}");
     }
 
