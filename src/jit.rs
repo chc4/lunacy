@@ -2685,7 +2685,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             };
             // A gas check bails out before the residual, and an unlinked patchable jump's exit
             // after its edge. See Note [Snapshots].
-            let bails = Bails { before: gas_checked(residuals, off), after: matches!(res, Residual::PatchableJump(_)) };
+            let bails = Bails { before: gas_checked(residuals, off), after: false };
             insts.push(Inst { kills, bails, kind });
         }
         insts
@@ -3696,7 +3696,9 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     for emit in moves {
                         emit_window_move(ops, emit, offset.get());
                     }
-                    let snapshot = pool.snapshot(ops, Location(id, off), depth.get(), offset.get(), plans.snapshot(&id, off, Bail::After).iter().copied());
+                    // Unpatched, it exits with the window it enters its target with, which its stub
+                    // stores: the jump stores nothing, as it may be patched into one to a new block.
+                    let snapshot = pool.snapshot(ops, Location(id, off), depth.get(), offset.get(), window.stores().iter().copied());
                     let exit = ops.new_dynamic_label();
                     pool.stubs.push((exit, Stub::Exit { snapshot }));
                     let at = ops.offset().0;

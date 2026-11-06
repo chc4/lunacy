@@ -121,7 +121,7 @@ pub struct Inst {
 pub struct Bails {
     /// Before it runs, once its code before it has: the interpreter running it.
     pub before: bool,
-    /// After it runs, the interpreter going on past it; for a jump, after its edge's code.
+    /// After it runs, the interpreter going on past it. Never a jump, which goes on by its edges.
     pub after: bool,
 }
 
@@ -698,6 +698,9 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
                 return Err(format!("{}: code before a jump or a leave, not on its ways out", what()));
             }
             let bails = inst.bails();
+            if bails.after && matches!(inst.kind, Kind::Jump(_)) {
+                return Err(format!("{}: a jump bailing out after its edges", what()));
+            }
             for (bail, wanted) in [(Bail::Before, bails.before), (Bail::After, bails.after)] {
                 if wanted != allocation.snapshots.contains_key(&(b, i, bail)) {
                     return Err(format!("{}: {} {bail:?} snapshot", what(), if wanted { "a bailout with no" } else { "no bailout but a" }));
@@ -761,9 +764,6 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
                         let mut jumping = state.clone();
                         let what = || format!("block {b}, instruction {i}, the edge to {target:?}");
                         jumping.run(edge, &what)?;
-                        if bails.after {
-                            bail(&jumping, Bail::After, &what)?;
-                        }
                         match target {
                             &Target::Block(to) => jumping.establishes(&allocation.blocks[to].entry, &input.blocks[to].classes, &slots, &what)?,
                             Target::Compiled { window, classes } => jumping.establishes(window, classes, &slots, &what)?,
@@ -774,7 +774,7 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
                 (Kind::Neutral, At::Nowhere) => {}
                 (kind, at) => return Err(format!("{}: {kind:?} placed {at:?}", what())),
             }
-            if bails.after && !matches!(inst.kind, Kind::Jump(_)) {
+            if bails.after {
                 bail(&state, Bail::After, &what)?;
             }
         }
@@ -973,20 +973,6 @@ struct Jumped {
     target: usize,
     to: usize,
     window: Contents,
-    /// Whether it may leave for the interpreter after its edge's code.
-    after: bool,
-}
-
-/// The code of an edge from `window` into code entered with `to`. One that may leave for the
-/// interpreter after it stores every unflushed value first, as the edge's own target may not want
-/// them.
-fn edge(window: &Contents, to: &Contents, bails: bool) -> SmallVec<[Emit; 16]> {
-    if !bails {
-        return window.transfer(to);
-    }
-    let mut stored = window.clone();
-    stored.flush_all();
-    window.stores().into_iter().chain(stored.transfer(to)).collect()
 }
 
 /// What a code costs to run: a load or a store 4, a conversion between forms 2, a move 1.
@@ -1335,10 +1321,10 @@ impl<'a> Planner<'a> {
                     for (j, target) in targets.iter().enumerate() {
                         out.push(match target {
                             &Target::Block(to) => {
-                                jumped.push(Jumped { at: i, target: j, to, window: start.clone(), after: bails.after });
+                                jumped.push(Jumped { at: i, target: j, to, window: start.clone() });
                                 SmallVec::new()
                             }
-                            Target::Compiled { window: contents, .. } => edge(&start, contents, bails.after),
+                            Target::Compiled { window: contents, .. } => start.transfer(contents),
                             Target::Cold => start.stores().into_iter().collect(),
                         });
                     }
@@ -1366,10 +1352,8 @@ impl<'a> Planner<'a> {
             for &(reg, slot, unboxed) in &written.outputs {
                 window.regs[reg] = if stack.contains(slot) { None } else { Some((window.value(slot).expect("an output's value"), unboxed)) };
             }
-            // A jump bailing after its edge's code has stored every unflushed value there.
             if bails.after {
-                let stores = if matches!(inst.kind, Kind::Jump(_)) { SmallVec::new() } else { window.stores() };
-                snapshots.push(((b, i, Bail::After), stores));
+                snapshots.push(((b, i, Bail::After), window.stores()));
             }
             insts.push(InstOut { before, at, out });
         }
@@ -1419,7 +1403,7 @@ pub fn allocate(traced: &Traced) -> Allocation {
     let mut blocks: Vec<BlockOut> = blocks.into_iter().map(|block| block.expect("every block in a trace")).collect();
     for (b, jump) in waiting {
         let entry = entries[jump.to].as_ref().expect("every block's entry");
-        blocks[b].insts[jump.at].out[jump.target] = edge(&jump.window, entry, jump.after);
+        blocks[b].insts[jump.at].out[jump.target] = jump.window.transfer(entry);
     }
     Allocation { blocks, snapshots }
 }
@@ -1705,7 +1689,7 @@ mod tests {
             .collect();
         let mut input = region(blocks, &weights);
         for inst in input.blocks.iter_mut().flat_map(|block| block.insts.iter_mut()) {
-            inst.bails = Bails { before: rng.below(8) == 0, after: rng.below(8) == 0 };
+            inst.bails = Bails { before: rng.below(8) == 0, after: !matches!(inst.kind, Kind::Jump(_)) && rng.below(8) == 0 };
         }
         for block in &mut input.blocks {
             for i in 0..block.insts.len() {
