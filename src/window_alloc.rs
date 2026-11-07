@@ -1126,13 +1126,14 @@ impl<'a> Planner<'a> {
         held.retain(|value| entry.regs.iter().flatten().any(|&(held, _)| held == *value));
         if header {
             // The values the loop reads that the window doesn't bring, loaded on the way in, those
-            // read soonest first.
+            // read soonest first, then those of the lowest slots.
             let (t, k) = self.places[b];
-            let mut loaded: Vec<(Worth, u32)> = start.values().filter(|&&value| !held.contains(&value) && self.loop_reads(value, b)).map(|&value| (self.worth_by(&self.traced.hot.reads, value, t, (k, 0)), value)).collect();
+            let mut loaded: Vec<(Worth, usize, u32)> = start.iter().filter(|&(_, &value)| !held.contains(&value) && self.loop_reads(value, b)).map(|(&slot, &value)| (self.worth_by(&self.traced.hot.reads, value, t, (k, 0)), slot, value)).collect();
             loaded.sort_unstable();
-            loaded.dedup();
+            let mut seen: SmallVec<[u32; WINDOW]> = SmallVec::new();
+            loaded.retain(|&(_, _, value)| !seen.contains(&value) && { seen.push(value); true });
             let free: SmallVec<[usize; WINDOW]> = (0..WINDOW).filter(|&reg| entry.regs[reg].is_none()).collect();
-            for (reg, (_, value)) in free.into_iter().zip(loaded) {
+            for (reg, (_, _, value)) in free.into_iter().zip(loaded) {
                 entry.regs[reg] = Some((value, self.next_form(value, b).unwrap_or(false)));
                 held.push(value);
             }
@@ -1153,13 +1154,13 @@ impl<'a> Planner<'a> {
 
     /// A register for a value of rank `rank` after instruction `i` of block `b`, in the register
     /// window `want` will be, of those not in `taken`: one holding nothing, else one holding a
-    /// value nothing uses, else the one whose value ranks least, a flushed one before an unflushed
-    /// one, if that ranks below `rank`; with no `rank`, whatever value it holds.
+    /// value nothing uses, else the one whose value ranks least, of those the one with the fewest
+    /// unflushed slots to store, if that ranks below `rank`; with no `rank`, whatever value it holds.
     fn free(&self, want: &[Option<(u32, bool)>; WINDOW], window: &Contents, taken: &[usize], b: usize, i: usize, rank: Option<Worth>) -> Option<usize> {
         let unused = |value: u32| self.worth(value, b, i).0 == 2;
         let key = |reg: usize| match want[reg] {
-            None => (2, (0, (0, 0)), false),
-            Some((value, _)) => (u8::from(unused(value)), self.rank(value, b, i), window.of(value).is_none_or(|named| named.unflushed == 0)),
+            None => (2, (0, (0, 0)), std::cmp::Reverse(0)),
+            Some((value, _)) => (u8::from(unused(value)), self.rank(value, b, i), std::cmp::Reverse(window.of(value).map_or(0, |named| named.unflushed))),
         };
         let reg = (0..WINDOW).filter(|reg| !taken.contains(reg)).max_by_key(|&reg| (key(reg), std::cmp::Reverse(reg)))?;
         match (want[reg], rank) {
@@ -1173,11 +1174,15 @@ impl<'a> Planner<'a> {
     /// used after it kept outside `outputs`, where it fits, and the unflushed values let go stored.
     fn settle(&self, window: &mut Contents, mut want: [Option<(u32, bool)>; WINDOW], operands: &[usize], outputs: &[usize], rewritten: &Slots, b: usize, i: usize) -> SmallVec<[Emit; 16]> {
         let survives = |want: &[Option<(u32, bool)>; WINDOW], value: u32| (0..WINDOW).any(|reg| !outputs.contains(&reg) && want[reg].is_some_and(|(v, _)| v == value));
-        // The values used after it, by rank.
-        let mut needed: SmallVec<[(Worth, u32, bool); 2 * WINDOW]> = window.regs.iter().chain(want.iter()).flatten().filter(|&&(value, _)| self.worth(value, b, i).0 < 2).map(|&(value, unboxed)| (self.rank(value, b, i), value, unboxed)).collect();
-        needed.sort_unstable_by_key(|&(rank, value, _)| (rank, value));
-        needed.dedup_by_key(|&mut (_, value, _)| value);
-        for (rank, value, unboxed) in needed {
+        // The values used after it, by rank, then by the lowest slot naming them.
+        let lowest = |value: u32| window.names(value).min().unwrap_or(usize::MAX);
+        let mut needed: SmallVec<[(Worth, usize, bool, u32); 2 * WINDOW]> = window.regs.iter().chain(want.iter()).flatten()
+            .filter(|&&(value, _)| self.worth(value, b, i).0 < 2)
+            .map(|&(value, unboxed)| (self.rank(value, b, i), lowest(value), unboxed, value))
+            .collect();
+        needed.sort_unstable();
+        needed.dedup_by_key(|&mut (.., value)| value);
+        for (rank, _, unboxed, value) in needed {
             if !survives(&want, value) && let Some(reg) = self.free(&want, window, operands, b, i, Some(rank)) {
                 want[reg] = Some((value, unboxed));
             }
@@ -1300,7 +1305,7 @@ impl<'a> Planner<'a> {
     /// the block as the instruction it starts in runs.
     fn block(&self, b: usize, entry: &Contents) -> (BlockOut, Vec<Jumped>, Vec<((usize, usize), SmallVec<[Emit; WINDOW]>)>) {
         let mut runs: Vec<&Number> = self.traced.hot.numbers[b].iter().filter(|number| number.start > 0).collect();
-        runs.sort_unstable_by_key(|number| number.start);
+        runs.sort_unstable_by_key(|number| (number.start, number.slot));
         let mut runs = runs.into_iter().peekable();
         let mut window = entry.clone();
         let mut insts = Vec::new();

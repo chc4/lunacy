@@ -880,10 +880,21 @@ impl Region {
         for &(b, at) in &program.end {
             jumps[index[&b]] = Some(at / 2);
         }
-        let mut first_of: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
+        let line_of = |line: &Line| match line {
+            Line::Trace(t) => *t,
+            Line::Cold(b) => traces.len() + index[b],
+        };
+        // Each value's number is its place among the values in the order of their lines, slots and
+        // starts, and values joined into one are known by the lowest of their numbers.
+        let mut begun: Vec<(usize, usize, (usize, usize), u32)> = program.begins.iter().map(|&(line, slot, from, value)| (line_of(&line), slot, from, value)).collect();
+        begun.sort_unstable();
+        let place: HashMap<u32, u32, FxBuildHasher> = begun.iter().enumerate().map(|(n, &(.., value))| (value, n as u32)).collect();
+        let mut lowest: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
         for &(value, Dual(first)) in &program.value {
-            first_of.insert(value, first);
+            let entry = lowest.entry(first).or_insert(u32::MAX);
+            *entry = (*entry).min(place[&value]);
         }
+        let first_of: HashMap<u32, u32, FxBuildHasher> = program.value.iter().map(|&(value, Dual(first))| (value, lowest[&first])).collect();
         let dead: HashSet<u32, FxBuildHasher> = program.born_dead.iter().map(|&(value,)| value).collect();
         let mut runs: HashSet<(BlockId, usize, usize), FxBuildHasher> = HashSet::default();
         let mut numbers = vec![Vec::new(); n];
@@ -895,10 +906,6 @@ impl Region {
             block.sort_unstable_by_key(|number| (number.slot, number.start));
         }
         // Each value's uses along each line it is on.
-        let line_of = |line: &Line| match line {
-            Line::Trace(t) => *t,
-            Line::Cold(b) => traces.len() + index[b],
-        };
         let placed = |facts: &[(u32, Line, (usize, usize))]| {
             let mut places: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher> = HashMap::default();
             for &(value, line, at) in facts {
