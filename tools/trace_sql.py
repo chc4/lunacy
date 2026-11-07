@@ -162,6 +162,7 @@ The specializer's are also views, one column per argument:
 (in the devshell, whose `trace_processor_shell` it runs; `just trace-sql`)
 """
 import argparse
+import json
 import shutil
 from perfetto.trace_processor import TraceProcessor, TraceProcessorConfig
 
@@ -292,6 +293,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('query')
     ap.add_argument('--trace', default='working/lunacy.fxt')
+    ap.add_argument('--json', action='store_true', help='each row as a JSON object on a line of its own, for a script to read')
     args = ap.parse_args()
 
     result = connect(args.trace).query(args.query)
@@ -300,6 +302,10 @@ def main():
         print('(no rows)')
         return
     columns = [c for c in vars(rows[0])]
+    if args.json:
+        for r in rows:
+            print(json.dumps({c: getattr(r, c) for c in columns}))
+        return
     table = [columns] + [[str(getattr(r, c)) for c in columns] for r in rows]
     widths = [max(len(row[i]) for row in table) for i in range(len(columns))]
     for row in table:

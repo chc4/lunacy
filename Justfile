@@ -483,6 +483,32 @@ jit-profiles +runs:
         cp working/jit_samples.txt working/jit_samples-$benchmark.txt
     done
 
+# The benchmarks, as `benchmark:times`, whose window dumps `window-dumps-save` and
+# `window-dumps-diff` take by default: short runs over a spread of code.
+DUMP_RUNS := "mandelbrot:100 spectralnorm:1 table_cmpsort:10000 queens:300 collisiondetector:5 deltablue:400 ray:5 richards:2 havlak:1 life:100 nbody:2 md5:14 jsonlua_decode:20 quicksort:30000 fannkuch_redux:15"
+
+# The window dump of each of `runs` (DUMP_RUNS if none), saved under
+# target/window_dumps/<name>/ as what `window-dumps-diff` compares against.
+window-dumps-save name *runs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    mkdir -p target/window_dumps/{{name}}
+    for run in {{ if runs == "" { DUMP_RUNS } else { runs } }}; do
+        just window-dump ${run%:*} ${run#*:} > /dev/null
+        cp working/window_dump.txt target/window_dumps/{{name}}/${run%:*}.txt
+    done
+
+# Each of `runs`' window dump (DUMP_RUNS if none) against the one `window-dumps-save`
+# saved as `name`, addresses aside (tools/window_dump_diff.py): the window allocator's
+# output, unchanged or where it differs first.
+window-dumps-diff name *runs:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    for run in {{ if runs == "" { DUMP_RUNS } else { runs } }}; do
+        just window-dump ${run%:*} ${run#*:} > /dev/null
+        python3 tools/window_dump_diff.py ${run%:*} target/window_dumps/{{name}}/${run%:*}.txt working/window_dump.txt
+    done
+
 # Save a benchmark's window dump as bench/window_dumps/<benchmark>.<name>.txt, a
 # reference to compare window allocators against with `just window-dump-stats`.
 window-dump-save benchmark name times='20':
