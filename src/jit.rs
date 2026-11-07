@@ -11,7 +11,7 @@ use crate::stack::ValueStack;
 use crate::specialize::{Block, CallEntry, CType, Context, Residual, Specializer, SubPc};
 use crate::window::{stencil_body, Access, Body, Captures, Image, NextRef, StencilError, Window, EXITS, WINDOW};
 use crate::bitset::BitSet;
-use crate::window_alloc::{Allocation, At, Bail, Bails, BlockIn, BlockOut, Contents, Emit, Inst, Input, Kind, Loc, Operand, Stack, Target, SCRATCH};
+use crate::window_alloc::{Allocation, At, Bails, BlockIn, BlockOut, Contents, Emit, Inst, Input, Kind, Loc, Operand, Stack, Target, SCRATCH};
 use crate::trace::{Block as TraceBlock, Event, Policy, Region, Slots};
 use dynasmrt::relocations::{Relocation, RelocationKind, RelocationSize};
 use dynasmrt::{AssemblyOffset, DynamicLabel, DynasmApi, DynasmLabelApi, ExecutableBuffer, dynasm};
@@ -1539,17 +1539,18 @@ impl Plans {
         self.index.get(id).map(|&b| &self.allocation.blocks[b])
     }
 
-    /// The snapshot of block `id`'s residual `off` where it bails out to the interpreter, `bail`:
-    /// the stores making every slot's stack home current there.
-    fn snapshot(&self, id: &BlockId, off: usize, bail: Bail) -> &[Emit] {
+    /// The snapshot of block `id`'s bailout to the interpreter at position `at`, before or after
+    /// one of its residuals: the stores making every slot's stack home current there. See Note
+    /// [Instruction halves].
+    fn snapshot(&self, id: &BlockId, at: usize) -> &[Emit] {
         let b = self.index[id];
-        self.allocation.snapshots.get(&(b, off, bail)).unwrap_or_else(|| panic!("block {}'s residual {off} bails out {bail:?} with no snapshot: its input doesn't say it bails there", id.0))
+        self.allocation.snapshots.get(&(b, at)).unwrap_or_else(|| panic!("block {} bails out at {at} with no snapshot: its input doesn't say it bails there", id.0))
     }
 
-    /// The snapshot of a bailout from block `id`'s residual `off`, `bail`, that leaves with this
-    /// frame's base no longer in r13, where no store can be made: one with none.
-    fn no_snapshot(&self, id: &BlockId, off: usize, bail: Bail) {
-        assert!(self.snapshot(id, off, bail).is_empty(), "block {}'s residual {off} bails out {bail:?} where its frame's stack homes can't be stored", id.0);
+    /// The snapshot of block `id`'s bailout at `at` that leaves with this frame's base no longer
+    /// in r13, where no store can be made: one with none.
+    fn no_snapshot(&self, id: &BlockId, at: usize) {
+        assert!(self.snapshot(id, at).is_empty(), "block {} bails out at {at} where its frame's stack homes can't be stored", id.0);
     }
 }
 
@@ -2774,18 +2775,19 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 if matches!(inst.kind, Kind::Window { .. } | Kind::Emitted { .. }) {
                     probe.op.push((b, r));
                 }
-                let at = |event: usize| crate::trace::At { numbers: &hot.numbers[b], event };
-                for i in block.firsts[r]..block.firsts[r + 1] {
-                    match block.events[i] {
+                let (before, after) = (crate::trace::before(r), crate::trace::after(r));
+                let at = |at: usize| crate::trace::At { numbers: &hot.numbers[b], at };
+                for (i, event) in block.placed().filter(|&(i, _)| i == before || i == after) {
+                    match *event {
                         Event::Read(slot) => probe.reads.extend(at(i).value(slot).map(|value| (b, r, value))),
-                        Event::Write(slot) => probe.writes.extend(at(i + 1).value(slot).map(|value| (b, r, value))),
+                        Event::Write(slot) => probe.writes.extend(at(i).value(slot).map(|value| (b, r, value))),
                         _ => {}
                     }
                 }
                 match &inst.kind {
                     Kind::Window { operands, .. } => {
                         probe.window.push((b, r));
-                        let (before, after) = (at(block.firsts[r]), at(block.firsts[r + 1]));
+                        let (before, after) = (at(before), at(after));
                         let input = (0..operands.len()).rev().find(|&i| operands[i].access.reads());
                         for i in (0..operands.len()).filter(|&i| operands[i].access.reads()) {
                             let Some(value) = before.value(operands[i].slot) else { continue };
@@ -2831,6 +2833,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                 Event::Leave => "leave".into(),
                 Event::Edge(to) => format!("->{}", ids[*to].0),
                 Event::Exit(slots) => format!("exit({})", listed(slots)),
+                Event::Split => "|".into(),
             }).collect::<Vec<_>>().join(" ");
             let instructions = &self.blocks[block.0].instructions;
             let residuals = instructions[..runs_to(instructions)].iter().enumerate().map(|(off, res)| format!("{off}: {res:?}")).collect::<Vec<_>>().join("\n");
@@ -3143,7 +3146,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
             // After the code before it, as every bailout before a residual is.
             #[cfg(feature = "gas")]
             if charged && gas_checked(&block.instructions, off) {
-                emit_gas_check(ops, off, block.instructions[off..].iter().take_while(|r| window(r)).count().max(1), plans.snapshot(&id, off, Bail::Before));
+                emit_gas_check(ops, off, block.instructions[off..].iter().take_while(|r| window(r)).count().max(1), plans.snapshot(&id, crate::trace::before(off)));
             }
             let call = res;
             if shifted.is_some() {
@@ -3291,7 +3294,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; test al, al
                         ; jz >no_trap
                     );
-                    for &emit in plans.snapshot(&id, off, Bail::After) {
+                    for &emit in plans.snapshot(&id, crate::trace::after(off)) {
                         emit_window_move(ops, emit, offset.get());
                     }
                     dynasm!(ops
@@ -3316,7 +3319,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     };
                     let code = version.and_then(|block| self.blocks[block.0].jit_info.entry);
                     match version {
-                        None => emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::lua_call as *const () as usize, false, plans.snapshot(&id, off, Bail::Before), plans.snapshot(&id, off, Bail::After)),
+                        None => emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::lua_call as *const () as usize, false, plans.snapshot(&id, crate::trace::before(off)), plans.snapshot(&id, crate::trace::after(off))),
                         Some(version) => {
                             let site = ops.offset().0;
                             if code.is_none() {
@@ -3401,7 +3404,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                 },
                             }
                             jit_note!(self.jctx, ops, "        put back the caller's frame, or unwind");
-                            plans.no_snapshot(&id, off, Bail::After);
+                            plans.no_snapshot(&id, crate::trace::after(off));
                             dynasm!(ops
                                 ; .arch x64
                                 // A bailout in the callee: its frame's entry is written from
@@ -3428,7 +3431,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                                     ; jmp >lua_call_done
                                     ; lua_call:
                                 );
-                                emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::lua_call as *const () as usize, false, plans.snapshot(&id, off, Bail::Before), plans.snapshot(&id, off, Bail::After));
+                                emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::lua_call as *const () as usize, false, plans.snapshot(&id, crate::trace::before(off)), plans.snapshot(&id, crate::trace::after(off)));
                                 dynasm!(ops
                                     ; .arch x64
                                     ; lua_call_done:
@@ -3455,7 +3458,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             ; cmp QWORD r12 => RunState.jit_depth, 0
                             ; je >entered
                         );
-                        emit_bailout(ops, off, plans.snapshot(&id, off, Bail::Before));
+                        emit_bailout(ops, off, plans.snapshot(&id, crate::trace::before(off)));
                         dynasm!(ops
                             ; .arch x64
                             ; entered:
@@ -3495,7 +3498,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         None => {
                             // Linked to the version's code once it has some. See Note [Call
                             // linking].
-                            plans.no_snapshot(&id, off, Bail::After);
+                            plans.no_snapshot(&id, crate::trace::after(off));
                             self.jctx.region_tail_calls.push((*version, ops.offset().0));
                             dynasm!(ops
                                 ; .arch x64
@@ -3526,7 +3529,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; cmp BYTE r12 => RunState.trap, 0
                         ; jz >no_trap
                     );
-                    for &emit in plans.snapshot(&id, off, Bail::After) {
+                    for &emit in plans.snapshot(&id, crate::trace::after(off)) {
                         emit_window_move(ops, emit, offset.get());
                     }
                     dynasm!(ops
@@ -3581,7 +3584,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     // It returns a `Result<usize, LBoxed>`: in al bit 0 whether it's an
                     // error, and in rdx the count or the error. An error exits as an
                     // exec's trap does. See Note [Errors].
-                    let after = plans.snapshot(&id, off, Bail::After);
+                    let after = plans.snapshot(&id, crate::trace::after(off));
                     dynasm!(ops
                         ; .arch x64
                         ; test al, 1
@@ -3685,7 +3688,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     emit_frame_op_owning(ops, &mut self.jctx.stencils, pool, &push, Some(2));
                     self.jctx.frame_ops.push(push);
                     jit_note!(self.jctx, ops, "        enter the callee");
-                    plans.no_snapshot(&id, off, Bail::After);
+                    plans.no_snapshot(&id, crate::trace::after(off));
                     dynasm!(ops
                         ; .arch x64
                         ; lea rcx, r12 => RunState.vals
@@ -3716,7 +3719,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         ; jmp >lua_called
                         ; dynamic:
                     );
-                    emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::dynamic_call as *const () as usize, true, plans.snapshot(&id, off, Bail::Before), plans.snapshot(&id, off, Bail::After));
+                    emit_dynamic_call(ops, off, *a, *b, *c, JitHelper::dynamic_call as *const () as usize, true, plans.snapshot(&id, crate::trace::before(off)), plans.snapshot(&id, crate::trace::after(off)));
                     dynasm!(ops
                         ; .arch x64
                         ; lua_called:
@@ -3965,7 +3968,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         },
                     }
                     jit_note!(self.jctx, ops, "        put back the caller's frame, or unwind");
-                    plans.no_snapshot(&id, off, Bail::After);
+                    plans.no_snapshot(&id, crate::trace::after(off));
                     dynasm!(ops
                         ; .arch x64
                         ; cmp BYTE r12 => RunState.trap, 0
@@ -3991,7 +3994,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                             ; uninline_exit:
                         );
                         depth.set(inlined);
-                        emit_bailout(ops, off, plans.snapshot(&id, off, Bail::Before));
+                        emit_bailout(ops, off, plans.snapshot(&id, crate::trace::before(off)));
                         depth.set(inlined - 1);
                         dynasm!(ops
                             ; .arch x64
@@ -4258,7 +4261,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                         self.jctx.region_sites.push((id, off, ops.offset().0, window.clone()));
                         ops.extend(&NOP5);
                     }
-                    let stores = plans.snapshot(&id, off, Bail::Before).to_vec();
+                    let stores = plans.snapshot(&id, crate::trace::before(off)).to_vec();
                     let counted = window_count!(self.jctx, ops, stores);
                     window_dump!(self.jctx, "      exit after {}{counted}", emits_line(&stores));
                     // See Note [Snapshots].
@@ -4270,7 +4273,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
                     );
                 },
                 _ => {
-                    emit_bailout(ops, off, plans.snapshot(&id, off, Bail::Before))
+                    emit_bailout(ops, off, plans.snapshot(&id, crate::trace::before(off)))
                 }
             }; break; }
             if shifted.is_some() {

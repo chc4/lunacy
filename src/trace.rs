@@ -46,7 +46,21 @@ pub enum Event {
     /// An edge leaving the region, to a block compiled already, which wants
     /// these slots in registers.
     Exit(Slots),
+    /// The end of one half of an instruction's events. See Note [Instruction halves].
+    Split,
 }
+
+// Note [Instruction halves]
+// ~~~~~~~~~~~~~~~~~~~~~~~~~
+// An instruction's events are two halves, each ended by a split: those before it runs and those
+// after. Instruction `r` of a block is at positions `before(r)` and `after(r)` of it, `2r` and
+// `2r + 1`, and a position along a line is a block's place on it and a position in the block.
+// Before an instruction come its kills, a bailout before it, its reads, its exits and jumps, and a
+// flush, which reads every stack home; after it come its writes and a bailout after it. A value an
+// instruction writes is the slot's from its position after it, so a bailout after it stores that
+// value, and a value it kills is the slot's from its position before it, so no bailout stores it.
+// No value starts or ends between an instruction's two positions. A block's first instruction
+// kills nothing: the block is entered with what its slots name.
 
 /// A block of a region. Its weight is how often it ran recently, and each of its edges into the
 /// region has a weight of its own (Note [Most frequent edge]).
@@ -57,17 +71,43 @@ pub struct Block {
     pub weights: SmallVec<[(usize, u64); 2]>,
     pub id: usize,
     pub ran: bool,
-    /// Each copy, as the index of the event writing its output, its input's slot and its output's.
-    /// See Note [Value numbering].
+    /// Each copy, as the position of the half writing its output, its input's slot and its
+    /// output's. See Note [Value numbering].
     pub copies: Vec<(usize, usize, usize)>,
     /// The class of each slot's value at the block's start, if its context knows one.
     pub classes: Vec<Option<u32>>,
-    /// The read events of ops that take their slots' values in one form, by index, and whether
-    /// unboxed. See Note [Unboxed doubles].
-    pub forms: Vec<(usize, bool)>,
-    /// The index of each residual's first event, then the block's event count: a residual's events
-    /// run up to the next one's first.
-    pub firsts: Vec<usize>,
+    /// The reads of ops that take their slots' values in one form, by position and slot, and
+    /// whether unboxed. See Note [Unboxed doubles].
+    pub forms: Vec<(usize, usize, bool)>,
+}
+
+/// Instruction `r`'s position before it runs. See Note [Instruction halves].
+pub const fn before(r: usize) -> usize {
+    2 * r
+}
+
+/// Instruction `r`'s position after it runs. See Note [Instruction halves].
+pub const fn after(r: usize) -> usize {
+    2 * r + 1
+}
+
+impl Block {
+    /// Its events but the splits, each at the position of its half. See Note [Instruction halves].
+    pub fn placed(&self) -> impl Iterator<Item = (usize, &Event)> + '_ {
+        let mut at = 0;
+        self.events.iter().filter_map(move |event| match event {
+            Event::Split => {
+                at += 1;
+                None
+            }
+            event => Some((at, event)),
+        })
+    }
+
+    /// How many positions its instructions' halves take.
+    pub fn positions(&self) -> usize {
+        self.events.iter().filter(|event| matches!(event, Event::Split)).count()
+    }
 }
 
 pub use crate::window::Slots;
@@ -87,8 +127,15 @@ impl Region {
         let n = blocks.len();
         let mut succs: Vec<SmallVec<[usize; 2]>> = vec![SmallVec::new(); n];
         for (b, block) in blocks.iter().enumerate() {
-            assert_eq!(block.firsts.last(), Some(&block.events.len()), "block {b}'s residuals end with its events");
-            for event in &block.events {
+            assert!(matches!(block.events.last(), None | Some(Event::Split)) && block.positions() % 2 == 0, "block {b}'s instructions have two halves each");
+            for (at, event) in block.placed() {
+                let runs = at % 2 == 0;
+                match *event {
+                    Event::Write(_) => assert!(!runs, "block {b}: a write before its instruction runs, at {at}"),
+                    Event::Read(_) | Event::Flush | Event::Edge(_) | Event::Exit(_) => assert!(runs, "block {b}: {event:?} after its instruction runs, at {at}"),
+                    Event::Kill(_) => assert!(runs && at > 0, "block {b}: a kill on its first instruction, or after an instruction runs, at {at}"),
+                    Event::Leave | Event::Split => {}
+                }
                 if let Event::Edge(target) = *event {
                     assert!(target < n, "an edge to a block of the region");
                     if !succs[b].contains(&target) {
@@ -312,9 +359,9 @@ enum Line {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Number {
     pub slot: usize,
-    /// The event it starts at.
+    /// The position it starts at. See Note [Instruction halves].
     pub start: usize,
-    /// Its last event, or the block's event count for one named to the block's end.
+    /// Its last position, or the block's count of positions for one named to the block's end.
     pub last: usize,
     /// The value's number: the lowest of those it is one value with.
     pub value: u32,
@@ -322,17 +369,17 @@ pub struct Number {
     pub dead: bool,
 }
 
-/// What a block's slots name at one of its events.
+/// What a block's slots name at one of its positions.
 #[derive(Debug, Clone, Copy)]
 pub struct At<'a> {
     pub numbers: &'a [Number],
-    pub event: usize,
+    pub at: usize,
 }
 
 impl<'a> At<'a> {
     /// Each slot with a value here, and the value.
     pub fn values(self) -> impl Iterator<Item = (usize, u32)> + 'a {
-        self.numbers.iter().filter(move |number| number.start <= self.event && self.event <= number.last).map(|number| (number.slot, number.value))
+        self.numbers.iter().filter(move |number| number.start <= self.at && self.at <= number.last).map(|number| (number.slot, number.value))
     }
 
     /// The value `slot` names here, if the block numbers one.
@@ -395,6 +442,7 @@ ascent::ascent! {
     relation edge(BlockId, BlockId, u64);
     // Each trace's blocks, by their position in it.
     relation trace(usize, usize, BlockId);
+    // Each block's count of positions, and its events, at theirs. See Note [Instruction halves].
     relation events(BlockId, usize);
     relation read(BlockId, usize, usize);
     relation write(BlockId, usize, usize);
@@ -413,11 +461,6 @@ ascent::ascent! {
     // A block goes on at its last jump into the block it goes on into.
     relation end(BlockId, usize);
     end(*b, e) <-- step(b, n), agg e = max(i) in jump(b, i, n);
-    // The residual of that jump: the last starting at or before it.
-    relation started_by_end(BlockId, usize);
-    started_by_end(*b, *r) <-- end(b, e), residual_start(b, r, first), if first <= e;
-    relation ending(BlockId, usize);
-    ending(*b, last) <-- end(b, _), agg last = max(r) in started_by_end(b, r);
     // The slots a block leaves written after its last flush. A slot whose last write is a kill
     // leaves the block dead, not written.
     relation final_flush(BlockId, usize);
@@ -443,16 +486,17 @@ ascent::ascent! {
     relation named(usize);
     named(*slot) <-- touched(_, slot);
     named(slot) <-- entering(_, slots), for slot in slots.iter();
-    // The events after which a slot names a new value: after a flush every slot.
+    // The positions after which a slot names a new value: the one before a write or a kill, and a
+    // flush, after which every slot does. See Note [Instruction halves].
     relation renamed(BlockId, usize, usize);
-    renamed(*b, *slot, *i) <-- write(b, i, slot), named(slot);
+    renamed(*b, *slot, *i - 1) <-- write(b, i, slot), named(slot);
     renamed(*b, *slot, *i) <-- flush(b, i), named(slot);
-    // The events before which a block's are on its trace: up to its jump into the next block of its
-    // trace, or all of the trace's last block's.
+    // The positions before which a block's are on its trace: up to its jump into the next block of
+    // its trace, or all of the trace's last block's.
     relation limit(BlockId, usize);
     limit(*b, *e + 1) <-- step(b, _), end(b, e);
     limit(*b, *count) <-- trace(_, _, b), !step(b, _), events(b, count);
-    // Each block's events on a line, from `lo` up to `hi`, at its place `k` on the line: on its
+    // Each block's positions on a line, from `lo` up to `hi`, at its place `k` on the line: on its
     // trace up to its limit, on its own cold path after it.
     relation span(Line, BlockId, usize, usize, usize);
     span(Line::Trace(*t), *b, *k, 0, *l) <-- trace(t, k, b), limit(b, l);
@@ -495,8 +539,8 @@ ascent::ascent! {
     valued(*line, *slot, *from, *value) <-- begins(line, slot, from, value);
     valued(Line::Cold(*b), *slot, (*k, *l), *value) <-- trace(_, k, b), step(b, _), limit(b, l), segment(b, slot, first, last, value),
         if *first < *l && *l <= *last + 1;
-    // Each run of a block's events over which a slot names one value, with its first and last
-    // events and its value: a range's part in each block of its line it reaches.
+    // Each run of a block's positions over which a slot names one value, with its first and last
+    // positions and its value: a range's part in each block of its line it reaches.
     relation segment(BlockId, usize, usize, usize, u32);
     segment(*b, *slot, first, last, *value) <-- valued(line, slot, from, value), range(line, slot, from, ?Dual(to)), for k in from.0..=to.0,
         span(line, b, k, lo, hi), let first = if from.0 == k { from.1 } else { *lo }, let last = if to.0 == k { to.1 } else { *hi - 1 },
@@ -507,7 +551,7 @@ ascent::ascent! {
     value(*value, Dual(*value)) <-- begins(_, _, _, value);
     value(*ours, *first) <-- class(b, slot, class), segment(b, slot, 0, _, ours), class(b, other, class), segment(b, other, 0, _, theirs), value(theirs, first);
     relation joined(u32, u32);
-    joined(*output, *input) <-- copy(b, i, from, to), let after = *i + 1, segment(b, to, after, _, output), segment(b, from, start, last, input), if start <= i && i <= last;
+    joined(*output, *input) <-- copy(b, i, from, to), segment(b, to, i, _, output), let read = *i - 1, segment(b, from, start, last, input), if *start <= read && read <= *last;
     // A block one jump enters, from inside the region alone, starts with the values its slots
     // name at the jump.
     relation entry(BlockId);
@@ -563,20 +607,18 @@ ascent::ascent! {
     writes_slot(*b, *slot) <-- write(b, _, slot);
     relation first_write_at(BlockId, usize, usize);
     first_write_at(*b, *slot, first) <-- writes_slot(b, slot), agg first = min(i) in write(b, i, slot);
-    // The slots a block writes before each of its stores and jumps.
+    // The slots a block writes up to each of its stores and jumps.
     lattice written_by(BlockId, usize, Slots);
     written_by(*b, *i, Slots::default()) <-- reads_stack(b, i);
     written_by(*b, *i, Slots::default()) <-- jump(b, i, _);
-    written_by(*b, *i, Slots::of(*slot)) <-- written_by(b, i, _), write(b, k, slot), if k < i;
-    // The first event of each residual.
-    relation residual_start(BlockId, usize, usize);
+    written_by(*b, *i, Slots::of(*slot)) <-- written_by(b, i, _), write(b, k, slot), if k <= i;
     lattice observed(BlockId, Slots);
     observed(*b, Slots::of(*slot)) <-- read(b, _, slot), !writes_slot(b, slot);
     observed(*b, Slots::of(*slot)) <-- read(b, i, slot), first_write_at(b, slot, first), if i < first;
     observed(*b, Slots::every().without(written)) <-- reads_stack(b, i), written_by(b, i, written);
     observed(*b, slots.without(written)) <-- jump(b, i, n), observed(n, slots), written_by(b, i, written);
-    // An event that may read every slot's stack home, an exit, a bailout or a flush, and the slots
-    // that may be dirty there: written before it in its block since a flush, or dirty at the
+    // A position that may read every slot's stack home, an exit, a bailout or a flush, and the
+    // slots that may be dirty there: written up to it in its block since a flush, or dirty at the
     // block's start with no flush before it.
     relation reads_stack(BlockId, usize);
     reads_stack(*b, *i) <-- exit(b, i, _);
@@ -587,8 +629,8 @@ ascent::ascent! {
     relation last_flush_before(BlockId, usize, usize);
     last_flush_before(*b, *i, f) <-- reads_stack(b, i), agg f = max(j) in flush_before(b, i, j);
     relation dirty_at(BlockId, usize, usize);
-    dirty_at(*b, *i, *slot) <-- reads_stack(b, i), write(b, j, slot), if j < i, last_flush_before(b, i, f), if j > f;
-    dirty_at(*b, *i, *slot) <-- reads_stack(b, i), write(b, j, slot), if j < i, !flush_before(b, i, _);
+    dirty_at(*b, *i, *slot) <-- reads_stack(b, i), write(b, j, slot), if j <= i, last_flush_before(b, i, f), if j > f;
+    dirty_at(*b, *i, *slot) <-- reads_stack(b, i), write(b, j, slot), if j <= i, !flush_before(b, i, _);
     dirty_at(*b, *i, slot) <-- reads_stack(b, i), !flush_before(b, i, _), dirty_start(b, slots), for slot in slots.iter();
     // An edge leaving its block's line: any but the jump into the next block of its trace.
     relation crossing(BlockId, usize, BlockId);
@@ -608,9 +650,9 @@ ascent::ascent! {
     relation used_off(u32, Line, (usize, usize));
     // Where each value is read along a line it is on by an op taking it in one form, and whether
     // unboxed.
-    relation read_in(BlockId, usize, bool);
+    relation read_in(BlockId, usize, usize, bool);
     relation read_form(u32, Line, (usize, usize), bool);
-    read_form(*value, *line, (*k, *i), *unboxed) <-- read_in(b, i, unboxed), read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+    read_form(*value, *line, (*k, *i), *unboxed) <-- read_in(b, i, slot, unboxed), span(line, b, k, lo, hi), if lo <= i && i < hi,
         segment(b, slot, first, last, value), if first <= i && i <= last;
     read_at(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         segment(b, slot, first, last, value), if first <= i && i <= last;
@@ -647,7 +689,7 @@ ascent::ascent! {
 
     // The values a kill begins, which nothing uses.
     relation born_dead(u32);
-    born_dead(*value) <-- kill(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi, let at = (*k, *i + 1),
+    born_dead(*value) <-- kill(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi, let at = (*k, *i),
         begins(line, slot, from, value), if *from == at;
     // Where each value's stack home is used along a line it is on. See Note [Window liveness].
     relation home_used(u32, Line, (usize, usize));
@@ -791,8 +833,8 @@ impl Region {
         let mut program = HotPathProgram::default();
         for (b, block) in self.blocks.iter().enumerate() {
             program.edge.extend(self.succs[b].iter().map(|&s| (id(b), id(s), self.edge(b, s))));
-            program.events.push((id(b), block.events.len()));
-            for (i, event) in block.events.iter().enumerate() {
+            program.events.push((id(b), block.positions()));
+            for (i, event) in block.placed() {
                 match *event {
                     Event::Read(slot) => program.read.push((id(b), i, slot)),
                     Event::Write(slot) => program.write.push((id(b), i, slot)),
@@ -804,14 +846,14 @@ impl Region {
                     Event::Edge(target) => program.jump.push((id(b), i, id(target))),
                     Event::Exit(slots) => program.exit.push((id(b), i, slots)),
                     Event::Leave => program.leave.push((id(b), i)),
+                    Event::Split => unreachable!("placed events are no splits"),
                 }
             }
         }
         for (b, block) in self.blocks.iter().enumerate() {
             program.copy.extend(block.copies.iter().map(|&(at, from, to)| (id(b), at, from, to)));
-            program.read_in.extend(block.forms.iter().map(|&(at, unboxed)| (id(b), at, unboxed)));
+            program.read_in.extend(block.forms.iter().map(|&(at, slot, unboxed)| (id(b), at, slot, unboxed)));
             program.class.extend(block.classes.iter().enumerate().filter_map(|(slot, class)| Some((id(b), slot, (*class)?))));
-            program.residual_start.extend(block.firsts[..block.firsts.len() - 1].iter().enumerate().map(|(r, &first)| (id(b), r, first)));
         }
         for (t, trace) in traces.iter().enumerate() {
             program.trace.extend(trace.iter().enumerate().map(|(at, &b)| (t, at, id(b))));
@@ -835,8 +877,8 @@ impl Region {
             next[index[&b]] = Some(index[&to]);
         }
         let mut jumps = vec![None; n];
-        for &(b, residual) in &program.ending {
-            jumps[index[&b]] = Some(residual);
+        for &(b, at) in &program.end {
+            jumps[index[&b]] = Some(at / 2);
         }
         let mut first_of: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
         for &(value, Dual(first)) in &program.value {
@@ -852,24 +894,15 @@ impl Region {
         for block in &mut numbers {
             block.sort_unstable_by_key(|number| (number.slot, number.start));
         }
-        // Each value's uses along each line it is on, at the half residual before each.
+        // Each value's uses along each line it is on.
         let line_of = |line: &Line| match line {
             Line::Trace(t) => *t,
             Line::Cold(b) => traces.len() + index[b],
         };
-        let block_on = |line: &Line, k: usize| match line {
-            Line::Trace(t) => traces[*t][k],
-            Line::Cold(b) => index[b],
-        };
-        let before = |b: usize, event: usize| {
-            let firsts = &self.blocks[b].firsts;
-            let count = firsts.len() - 1;
-            2 * if event >= self.blocks[b].events.len() { count } else { firsts[..count].partition_point(|&first| first <= event) - 1 }
-        };
         let placed = |facts: &[(u32, Line, (usize, usize))]| {
             let mut places: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher> = HashMap::default();
-            for &(value, line, (k, event)) in facts {
-                places.entry((first_of[&value], line_of(&line))).or_default().push((k, before(block_on(&line, k), event)));
+            for &(value, line, at) in facts {
+                places.entry((first_of[&value], line_of(&line))).or_default().push(at);
             }
             for at in places.values_mut() {
                 at.sort_unstable();
@@ -879,8 +912,8 @@ impl Region {
         };
         let (uses, reads, leaving, homes) = (placed(&program.used), placed(&program.read_at), placed(&program.used_off), placed(&program.home_used));
         let mut forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher> = HashMap::default();
-        for &(value, line, (k, event), unboxed) in &program.read_form {
-            forms.entry((first_of[&value], line_of(&line))).or_default().push(((k, before(block_on(&line, k), event)), unboxed));
+        for &(value, line, at, unboxed) in &program.read_form {
+            forms.entry((first_of[&value], line_of(&line))).or_default().push((at, unboxed));
         }
         for at in forms.values_mut() {
             at.sort_unstable();
@@ -943,7 +976,7 @@ pub(crate) mod tests {
                         Event::Edge(target) => Some((target, weight(b) + weight(target))),
                         _ => None,
                     }).collect();
-                    Block { events: events.to_vec(), weight: weight(b), weights, id: b, ran: true, firsts: residuals(events), ..Block::default() }
+                    Block { events: instructions(events), weight: weight(b), weights, id: b, ran: true, ..Block::default() }
                 })
                 .collect(),
         )
@@ -951,10 +984,16 @@ pub(crate) mod tests {
 
     use Event::{Edge as E, Flush as F, Kill as K, Read as R, Write as W};
 
-    /// The first event of each residual of a block whose `events` are each of a residual of their
-    /// own.
-    fn residuals(events: &[Event]) -> Vec<usize> {
-        (0..=events.len()).collect()
+    /// The events of a block whose `events` are each an instruction's: a write after it runs, any
+    /// other before. See Note [Instruction halves].
+    fn instructions(events: &[Event]) -> Vec<Event> {
+        events
+            .iter()
+            .flat_map(|event| match event {
+                Event::Write(_) => [Event::Split, event.clone(), Event::Split],
+                _ => [event.clone(), Event::Split, Event::Split],
+            })
+            .collect()
     }
 
     const POLICIES: [Policy; 3] = [Policy::SingleBlock, Policy::Unidirectional, Policy::Bidirectional];
@@ -1088,7 +1127,7 @@ pub(crate) mod tests {
         // Nor 8, which a return kills after the loop writes it, in the block writing it or after.
         let r = region(&[&[E(1)], &[R(3), E(2)], &[W(8), W(5), K(8), E(1)]], &[]);
         assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
-        let r = region(&[&[E(1)], &[W(8), W(5), E(2)], &[K(8), R(5), E(1)]], &[]);
+        let r = region(&[&[E(1)], &[W(8), W(5), E(2)], &[R(5), K(8), E(1)]], &[]);
         assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
     }
 
@@ -1105,14 +1144,14 @@ pub(crate) mod tests {
             numbers[b].iter().find(|number| number.slot == slot && number.start == start).expect("a value").value
         };
         assert_eq!(value(1, 0, 0), value(0, 0, 0));
-        assert_eq!(value(1, 1, 0), value(0, 1, 2));
+        assert_eq!(value(1, 1, 0), value(0, 1, after(1)));
         assert_eq!(value(1, 2, 0), value(0, 2, 0), "carried through the block that doesn't touch it");
-        assert_ne!(value(0, 1, 0), value(0, 1, 2));
+        assert_ne!(value(0, 1, 0), value(0, 1, after(1)));
         // A slot a block writes before going on enters the next with the written value alone.
         let r = region(&[&[R(0), W(0), E(1)], &[R(0)]], &[]);
         let numbers = r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).numbers;
         let entry: Vec<u32> = numbers[1].iter().filter(|number| number.slot == 0 && number.start == 0).map(|number| number.value).collect();
-        let written = numbers[0].iter().find(|number| number.slot == 0 && number.start == 2).expect("the written value").value;
+        let written = numbers[0].iter().find(|number| number.slot == 0 && number.start == after(1)).expect("the written value").value;
         assert_eq!(entry, vec![written]);
         // A block touching no slot names the values the trace's slots name as it is entered, and a
         // write after a block's jump into the next renames its slot on its cold path alone.
@@ -1124,7 +1163,7 @@ pub(crate) mod tests {
         };
         assert_eq!(value(1, 0, 0), value(0, 0, 0));
         assert_eq!(value(1, 1, 0), value(0, 1, 0), "the trace's value, not the cold path's");
-        assert_ne!(value(0, 1, 3), value(0, 1, 0));
+        assert_ne!(value(0, 1, after(2)), value(0, 1, 0));
     }
 
     /// Traces are planned hottest first, by their hottest block, whatever order they are built in.
@@ -1136,7 +1175,7 @@ pub(crate) mod tests {
                 Event::Edge(to) => Some((to, weight)),
                 _ => None,
             }).collect();
-            Block { events: events.to_vec(), weight, weights, id, ran, firsts: residuals(events), ..Block::default() }
+            Block { events: instructions(events), weight, weights, id, ran, ..Block::default() }
         };
         let r = Region::new(vec![block(0, &[E(1)], 10, true), block(1, &[E(2)], 10, false), block(2, &[R(5)], 100, true)]);
         let traces = r.traces(Policy::Unidirectional);
@@ -1180,7 +1219,7 @@ pub(crate) mod tests {
                     for _ in 0..rng.below(3) {
                         events.push(Event::Edge(rng.below(n)));
                     }
-                    Block { firsts: residuals(&events), events, weight: rng.below(3) as u64 * 20, weights: SmallVec::new(), id: b, ran: rng.below(4) != 0, ..Block::default() }
+                    Block { events, weight: rng.below(3) as u64 * 20, weights: SmallVec::new(), id: b, ran: rng.below(4) != 0, ..Block::default() }
                 })
                 .collect();
             // The spanning tree: every block's parent jumps to it somewhere.
@@ -1189,7 +1228,9 @@ pub(crate) mod tests {
                 let parent = rng.below(b);
                 let at = rng.below(blocks[parent].events.len() + 1);
                 blocks[parent].events.insert(at, Event::Edge(b));
-                blocks[parent].firsts = residuals(&blocks[parent].events);
+            }
+            for block in &mut blocks {
+                block.events = instructions(&block.events);
             }
             // Each edge's weight, at random.
             for block in &mut blocks {
@@ -1233,7 +1274,7 @@ pub(crate) mod tests {
                         weights.push((target, rng.below(100) as u64));
                     }
                 }
-                Block { firsts: residuals(&events), events, weight: rng.below(100) as u64, weights, id: b, ran: true, ..Block::default() }
+                Block { events: instructions(&events), weight: rng.below(100) as u64, weights, id: b, ran: true, ..Block::default() }
             })
             .collect()
     }

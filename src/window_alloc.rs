@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use rustc_hash::FxBuildHasher;
 
-use crate::trace::{Block, Event, HotPath, Number, Policy, Region, Slots};
+use crate::trace::{after, before, Block, Event, HotPath, Number, Policy, Region, Slots};
 use crate::window::{Access, WINDOW};
 
 // Note [Unboxed doubles]
@@ -123,13 +123,6 @@ pub struct Bails {
     pub before: bool,
     /// After it runs, the interpreter going on past it. Never a jump, which goes on by its edges.
     pub after: bool,
-}
-
-/// One of the places an instruction may leave for the interpreter. See [`Bails`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-pub enum Bail {
-    Before,
-    After,
 }
 
 impl Inst {
@@ -402,7 +395,7 @@ pub struct Allocation {
     pub blocks: Vec<BlockOut>,
     /// Each place an instruction may leave for the interpreter, by its block, its index there and
     /// the place: the stores that make every slot's stack home current there.
-    pub snapshots: BTreeMap<(usize, usize, Bail), SmallVec<[Emit; WINDOW]>>,
+    pub snapshots: BTreeMap<(usize, usize), SmallVec<[Emit; WINDOW]>>,
 }
 
 /// A block's allocation.
@@ -701,20 +694,23 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
             if bails.after && matches!(inst.kind, Kind::Jump(_)) {
                 return Err(format!("{}: a jump bailing out after its edges", what()));
             }
-            for (bail, wanted) in [(Bail::Before, bails.before), (Bail::After, bails.after)] {
-                if wanted != allocation.snapshots.contains_key(&(b, i, bail)) {
-                    return Err(format!("{}: {} {bail:?} snapshot", what(), if wanted { "a bailout with no" } else { "no bailout but a" }));
+            if i == 0 && inst.kills.iter().next().is_some() {
+                return Err(format!("{}: a block's first instruction kills, though the block is entered with what its slots name", what()));
+            }
+            for (at, wanted) in [(before(i), bails.before), (after(i), bails.after)] {
+                if wanted != allocation.snapshots.contains_key(&(b, at)) {
+                    return Err(format!("{}: {} snapshot at {at}", what(), if wanted { "a bailout with no" } else { "no bailout but a" }));
                 }
             }
             // Leaving for the interpreter, which reads every slot that isn't dead.
-            let bail = |state: &State, bail: Bail, what: &dyn Fn() -> String| -> Result<(), String> {
+            let bail = |state: &State, at: usize, what: &dyn Fn() -> String| -> Result<(), String> {
                 let mut leaving = state.clone();
-                leaving.run(&allocation.snapshots[&(b, i, bail)], what)?;
-                leaving.all_stored(&slots, &|| format!("{}, bailing out {bail:?}", what()))
+                leaving.run(&allocation.snapshots[&(b, at)], what)?;
+                leaving.all_stored(&slots, &|| format!("{}, bailing out at {at}", what()))
             };
             state.run(&placed.before, &what)?;
             if bails.before {
-                bail(&state, Bail::Before, &what)?;
+                bail(&state, before(i), &what)?;
             }
             match (&inst.kind, &placed.at) {
                 (Kind::Window { operands, skips, copy, stack }, at) => {
@@ -775,7 +771,7 @@ pub fn check(input: &Input, allocation: &Allocation) -> Result<(), String> {
                 (kind, at) => return Err(format!("{}: {kind:?} placed {at:?}", what())),
             }
             if bails.after {
-                bail(&state, Bail::After, &what)?;
+                bail(&state, after(i), &what)?;
             }
         }
     }
@@ -820,41 +816,35 @@ pub fn traced(input: &Input) -> Traced<'_> {
     Traced { input, region, traces, hot }
 }
 
-/// A block's events: what each of its instructions reads and writes, and where it goes.
+/// A block's events: what each of its instructions reads and writes, and where it goes, in the
+/// halves before and after it runs. See Note [Instruction halves].
 fn events(block: &BlockIn) -> Block {
     let mut events = Vec::new();
-    let (mut copies, mut firsts, mut forms) = (Vec::new(), Vec::new(), Vec::new());
-    for inst in &block.insts {
-        firsts.push(events.len());
+    let (mut copies, mut forms) = (Vec::new(), Vec::new());
+    for (r, inst) in block.insts.iter().enumerate() {
+        // Before it runs.
         events.extend(inst.kills.iter().map(Event::Kill));
         // A leave's and a flush's own events read every stack home.
         if inst.bails.before && !matches!(inst.kind, Kind::Leave | Kind::Flush) {
             events.push(Event::Leave);
         }
-        let operands = |operands: &[Operand], events: &mut Vec<Event>, copies: &mut Vec<(usize, usize, usize)>, forms: &mut Vec<(usize, bool)>, copy: bool| {
-            for operand in operands.iter().filter(|operand| operand.access.reads()) {
-                // A copy takes its input in either form.
-                if !copy {
-                    forms.push((events.len(), operand.unboxed));
-                }
-                events.push(Event::Read(operand.slot));
-            }
-            for operand in operands.iter().filter(|operand| operand.access.writes()) {
-                if copy {
-                    copies.push((events.len(), operands[0].slot, operand.slot));
-                }
-                events.push(Event::Write(operand.slot));
-            }
+        let operands: &[Operand] = match &inst.kind {
+            Kind::Window { operands, .. } | Kind::Emitted { operands } => operands,
+            _ => &[],
         };
-        match &inst.kind {
-            Kind::Window { operands: ops, copy, stack, .. } => {
-                events.extend(stack.reads.iter().map(Event::Read));
-                operands(ops, &mut events, &mut copies, &mut forms, *copy);
-                events.extend(stack.writes.iter().map(Event::Write));
+        let copy = matches!(inst.kind, Kind::Window { copy: true, .. });
+        if let Kind::Window { stack, .. } = &inst.kind {
+            events.extend(stack.reads.iter().map(Event::Read));
+        }
+        for operand in operands.iter().filter(|operand| operand.access.reads()) {
+            // A copy takes its input in either form.
+            if !copy {
+                forms.push((before(r), operand.slot, operand.unboxed));
             }
-            Kind::Emitted { operands: ops } => operands(ops, &mut events, &mut copies, &mut forms, false),
+            events.push(Event::Read(operand.slot));
+        }
+        match &inst.kind {
             &Kind::Guard(slot) => events.push(Event::Read(slot)),
-            Kind::StackWrite(written) => events.extend(written.iter().map(Event::Write)),
             Kind::Leave => events.push(Event::Leave),
             Kind::Flush => events.push(Event::Flush),
             Kind::Jump(targets) => events.extend(targets.iter().map(|target| match target {
@@ -862,13 +852,26 @@ fn events(block: &BlockIn) -> Block {
                 Target::Compiled { window, .. } => Event::Exit(window.held()),
                 Target::Cold => Event::Exit(Slots::default()),
             })),
-            Kind::Neutral => {}
+            Kind::Window { .. } | Kind::Emitted { .. } | Kind::StackWrite(_) | Kind::Neutral => {}
+        }
+        events.push(Event::Split);
+        // After it runs.
+        for operand in operands.iter().filter(|operand| operand.access.writes()) {
+            if copy {
+                copies.push((after(r), operands[0].slot, operand.slot));
+            }
+            events.push(Event::Write(operand.slot));
+        }
+        match &inst.kind {
+            Kind::Window { stack, .. } => events.extend(stack.writes.iter().map(Event::Write)),
+            Kind::StackWrite(written) => events.extend(written.iter().map(Event::Write)),
+            _ => {}
         }
         if inst.bails.after && !matches!(inst.kind, Kind::Flush) {
             events.push(Event::Leave);
         }
+        events.push(Event::Split);
     }
-    firsts.push(events.len());
     Block {
         events,
         weight: block.weight,
@@ -877,7 +880,6 @@ fn events(block: &BlockIn) -> Block {
         ran: block.ran,
         copies,
         classes: block.classes.clone(),
-        firsts,
         forms,
     }
 }
@@ -1296,8 +1298,7 @@ impl<'a> Planner<'a> {
     /// Block `b`'s allocation, entered with `entry`, its jumps to blocks of the region, and its
     /// bailing instructions' snapshots. The window's symbol table takes each value numbering run of
     /// the block as the instruction it starts in runs.
-    fn block(&self, b: usize, entry: &Contents) -> (BlockOut, Vec<Jumped>, Vec<((usize, usize, Bail), SmallVec<[Emit; WINDOW]>)>) {
-        let firsts = &self.traced.region.blocks[b].firsts;
+    fn block(&self, b: usize, entry: &Contents) -> (BlockOut, Vec<Jumped>, Vec<((usize, usize), SmallVec<[Emit; WINDOW]>)>) {
         let mut runs: Vec<&Number> = self.traced.hot.numbers[b].iter().filter(|number| number.start > 0).collect();
         runs.sort_unstable_by_key(|number| number.start);
         let mut runs = runs.into_iter().peekable();
@@ -1347,13 +1348,13 @@ impl<'a> Planner<'a> {
             };
             // The window its code before it leaves, which a flush's stores leave current.
             if bails.before {
-                snapshots.push(((b, i, Bail::Before), window.stores()));
+                snapshots.push(((b, crate::trace::before(i)), window.stores()));
             }
             // The values the instruction's events start: its outputs unflushed, but those whose
             // stack homes it writes itself, and the slots it writes on the stack or flushes current
             // there; and those it kills, dead. A run going on with the value its slot holds, as a
             // cold path's first does, changes nothing.
-            while let Some(number) = runs.next_if(|number| number.start <= firsts[i + 1]) {
+            while let Some(number) = runs.next_if(|number| number.start <= after(i)) {
                 if window.value(number.slot) == Some(number.value) {
                     continue;
                 }
@@ -1366,7 +1367,7 @@ impl<'a> Planner<'a> {
                 window.regs[reg] = if stack.contains(slot) { None } else { Some((window.value(slot).expect("an output's value"), unboxed)) };
             }
             if bails.after {
-                snapshots.push(((b, i, Bail::After), window.stores()));
+                snapshots.push(((b, after(i)), window.stores()));
             }
             insts.push(InstOut { before, at, out });
         }
@@ -1533,7 +1534,7 @@ mod tests {
             for (i, (inst, placed)) in insts.iter().zip(&allocation.blocks[b].insts).enumerate() {
                 visit.extend(placed.before.iter().copied());
                 match &inst.kind {
-                    Kind::Leave => ran.leaves.push(allocation.snapshots[&(b, i, Bail::Before)].to_vec()),
+                    Kind::Leave => ran.leaves.push(allocation.snapshots[&(b, before(i))].to_vec()),
                     Kind::Jump(targets) => {
                         let taken = path.get(at + 1).and_then(|&to| targets.iter().position(|target| matches!(target, &Target::Block(t) if t == to)));
                         match taken {
@@ -1705,7 +1706,7 @@ mod tests {
             inst.bails = Bails { before: rng.below(8) == 0, after: !matches!(inst.kind, Kind::Jump(_)) && rng.below(8) == 0 };
         }
         for block in &mut input.blocks {
-            for i in 0..block.insts.len() {
+            for i in 1..block.insts.len() {
                 let slot = rng.below(SLOTS);
                 if rng.below(3) != 0 {
                     continue;
@@ -1821,7 +1822,7 @@ mod tests {
                 },
                 BlockOut { entry: entry.clone(), insts: vec![place(&[], At::Skip(0), vec![]), place(&[], At::Leave(entry.clone()), vec![])] },
             ],
-            snapshots: [((1, 1, Bail::Before), [Emit::Store { slot: 0, reg: 0, unboxed: false }].into_iter().collect())].into_iter().collect(),
+            snapshots: [((1, before(1)), [Emit::Store { slot: 0, reg: 0, unboxed: false }].into_iter().collect())].into_iter().collect(),
         };
         assert_eq!(check(&input, &right()), Ok(()));
         let scratch = Loc { reg: SCRATCH, unboxed: false };
@@ -1829,7 +1830,7 @@ mod tests {
             ("the input isn't loaded", Box::new(|a: &mut Allocation| a.blocks[0].insts[1].before.clear())),
             ("the op reads another register", Box::new(|a: &mut Allocation| a.blocks[0].insts[1].at = At::Skip(2))),
             ("the op runs where it has no stencil", Box::new(|a: &mut Allocation| a.blocks[0].insts[0].at = At::Skip(WINDOW))),
-            ("the leave doesn't store slot 0", Box::new(|a: &mut Allocation| a.snapshots.get_mut(&(1, 1, Bail::Before)).expect("the leave's").clear())),
+            ("the leave doesn't store slot 0", Box::new(|a: &mut Allocation| a.snapshots.get_mut(&(1, before(1))).expect("the leave's").clear())),
             ("the leave has no snapshot", Box::new(|a: &mut Allocation| {
                 a.snapshots.clear();
             })),
@@ -1934,7 +1935,7 @@ mod tests {
         let mut input = region(vec![vec![out(0), test(1), test(2), out(0), Kind::Leave]], &[]);
         input.blocks[0].insts[2].bails.before = true;
         let mut allocation = allocated(&input);
-        let bailing = (0, 2, Bail::Before);
+        let bailing = (0, before(2));
         let stored = stores_of(&allocation.snapshots[&bailing], 0) + (0..=2).map(|i| stores_of(&allocation.blocks[0].insts[i].before, 0)).sum::<usize>();
         assert_eq!(stored, 1, "slot 0 is stored once for the bailout: {allocation:?}");
         let snapshot = unstored(&allocation.snapshots[&bailing]);
@@ -1949,7 +1950,7 @@ mod tests {
         let mut allocation = allocated(&input);
         allocation.blocks[1].entry.kill(0);
         allocation.blocks[0].insts[1].out[0] = unstored(&allocation.blocks[0].insts[1].out[0]);
-        let bailing = (1, 0, Bail::Before);
+        let bailing = (1, before(0));
         let snapshot = unstored(&allocation.snapshots[&bailing]);
         allocation.snapshots.insert(bailing, snapshot);
         assert!(check(&input, &allocation).is_err(), "block 1's entry claims slot 0 dead: {allocation:?}");
@@ -2199,7 +2200,7 @@ mod tests {
         let mut input = region(vec![vec![out(0), test(1), out(0), Kind::Leave]], &[]);
         input.blocks[0].insts[1].bails.before = true;
         let allocation = allocated(&input);
-        let snapshot = &allocation.snapshots[&(0, 1, Bail::Before)];
+        let snapshot = &allocation.snapshots[&(0, before(1))];
         assert_eq!(stores_of(snapshot, 0), 1, "the bailout's snapshot: {snapshot:?}");
     }
 
@@ -2209,7 +2210,7 @@ mod tests {
         let mut input = region(vec![vec![out(0), out(1), out(0), Kind::Leave]], &[]);
         input.blocks[0].insts[1].bails = Bails { before: true, after: true };
         let allocation = allocated(&input);
-        let (before, after) = (&allocation.snapshots[&(0, 1, Bail::Before)], &allocation.snapshots[&(0, 1, Bail::After)]);
+        let (before, after) = (&allocation.snapshots[&(0, before(1))], &allocation.snapshots[&(0, after(1))]);
         assert_eq!((stores_of(before, 1), stores_of(after, 1)), (0, 1), "before {before:?}, after {after:?}");
     }
 }
