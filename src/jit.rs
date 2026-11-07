@@ -2682,6 +2682,7 @@ impl<'src, 'intern> Specializer<'src, 'intern> {
         let traced = crate::window_alloc::traced(input);
         self.jctx.region_headers = (0..ids.len()).filter(|&b| traced.hot.headers[b]).map(|header| ids[header]).collect();
         window_dump!(self.jctx, "traces {}", traced.traces.iter().map(|trace| trace.iter().map(|&b| ids[b].0.to_string()).collect::<Vec<_>>().join(" ")).collect::<Vec<_>>().join(" | "));
+        window_dump!(self.jctx, "loop headers {}", self.jctx.region_headers.iter().map(|header| header.0.to_string()).collect::<Vec<_>>().join(" "));
         #[cfg(feature = "tracing")]
         self.trace_traced(entry, ids, &traced);
         traced

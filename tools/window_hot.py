@@ -13,6 +13,7 @@ import argparse
 import re
 from collections import Counter
 
+REGION = re.compile(r'^== region entered at block (\d+)$')
 BLOCK = re.compile(r'^block (\d+) hotness (\d+)(?: pc (\d+))? entered with (.*)$')
 RESIDUAL = re.compile(r'^  [ \d]{2}\d (.*)$')
 COUNTED = re.compile(r'^\s*(.*?) #(\d+)$')
@@ -26,20 +27,19 @@ def kind(dst, src):
     return 'load' if src.startswith('[') else 'move'
 
 
-def main():
-    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument('dump', nargs='?', default='working/window_dump.txt')
-    ap.add_argument('--top', type=int, default=30)
-    ap.add_argument('--blocks', action='store_true', help="each block's executed loads, stores and moves instead")
-    ap.add_argument('--by', choices=['load', 'store', 'move'], help='rank by how many of these ran')
-    args = ap.parse_args()
-
+def read(dump):
+    """The counted pieces of allocator code in `dump`, by their count's id, each as its region's
+    entry block, its block (id, pc, entry window) and residual, or none outside a block, its text
+    and its emits (destination, source); and how often each count ran."""
     pieces, counts = {}, {}
-    block = residual = None
-    for line in open(args.dump):
+    region = block = residual = None
+    for line in open(dump):
         line = line.rstrip('\n')
         if m := COUNT.match(line):
             counts[int(m.group(1))] = int(m.group(2))
+            continue
+        if m := REGION.match(line):
+            region, block, residual = m.group(1), None, None
             continue
         if m := BLOCK.match(line):
             block, residual = (m.group(1), m.group(3), m.group(4)), None
@@ -51,36 +51,55 @@ def main():
             text, id = m.group(1), int(m.group(2))
             emits = EMIT.findall(text)
             if emits:
-                # A line outside a block (a region entry, a linked thunk) is its
-                # own place.
-                where = block if not line.startswith(' ') or block is None else block
-                pieces[id] = (where if line.startswith(' ') else None, residual if line.startswith(' ') else None, text, emits)
+                # A line outside a block (a region entry, a linked thunk) is its own place.
+                inside = line.startswith(' ')
+                pieces[id] = (region, block if inside else None, residual if inside else None, text, emits)
+    return pieces, counts
+
+
+def by_block(pieces, counts):
+    """The loads, stores and moves each block ran, by its region's entry and its block."""
+    ran = {}
+    for id, (region, block, _, _, emits) in pieces.items():
+        if block is None:
+            continue
+        of = ran.setdefault((region, block), Counter())
+        for dst, src in emits:
+            of[kind(dst, src)] += counts.get(id, 0)
+    return ran
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument('dump', nargs='?', default='working/window_dump.txt')
+    ap.add_argument('--top', type=int, default=30)
+    ap.add_argument('--blocks', action='store_true', help="each block's executed loads, stores and moves instead")
+    ap.add_argument('--by', choices=['load', 'store', 'move'], help='rank by how many of these ran')
+    args = ap.parse_args()
+
+    pieces, counts = read(args.dump)
 
     totals = Counter()
-    for id, (_, _, _, emits) in pieces.items():
+    for id, (_, _, _, _, emits) in pieces.items():
         for dst, src in emits:
             totals[kind(dst, src)] += counts.get(id, 0)
     print(f"executed: {totals['load']} loads, {totals['store']} stores, {totals['move']} moves")
     print()
     if args.blocks:
-        by_block = {}
-        for id, (block, _, _, emits) in pieces.items():
-            if block is None:
-                continue
-            ran = by_block.setdefault(block, Counter())
-            for dst, src in emits:
-                ran[kind(dst, src)] += counts.get(id, 0)
         print(f"{'loads':>10} {'stores':>10} {'moves':>10}  block")
         rank = (lambda ran: ran[args.by]) if args.by else (lambda ran: sum(ran.values()))
-        for block, ran in sorted(by_block.items(), key=lambda b: -rank(b[1]))[:args.top]:
+        merged = {}
+        for (_, block), ran in by_block(pieces, counts).items():
+            merged.setdefault(block, Counter()).update(ran)
+        for block, ran in sorted(merged.items(), key=lambda b: -rank(b[1]))[:args.top]:
             print(f"{ran['load']:>10} {ran['store']:>10} {ran['move']:>10}  block {block[0]} pc {block[1]} {block[2]}")
         return
     def ran(id):
-        emits = pieces[id][3]
+        emits = pieces[id][4]
         return counts.get(id, 0) * (sum(kind(dst, src) == args.by for dst, src in emits) if args.by else 1)
     hottest = sorted(pieces, key=lambda id: -ran(id))[:args.top]
     for id in hottest:
-        block, residual, text, _ = pieces[id]
+        _, block, residual, text, _ = pieces[id]
         where = f'block {block[0]} pc {block[1]} {block[2]}' if block else 'outside a block'
         print(f'{ran(id):>10}  {where}')
         if residual:
