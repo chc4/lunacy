@@ -18,7 +18,7 @@ use crate::vm::BlockId;
 // blocks are partitioned into traces: sequences of blocks where each is a
 // successor of the one before it, made after it, so that no edge between
 // consecutive blocks of a trace is a back edge (Eisl's Definition 30), with a
-// back edge one into a block made no later, as loop headers are found. Building the partition is a
+// back edge one into a block made no later. Building the partition is a
 // policy (`Policy`); allocation is correct for any partition. Each trace is then
 // planned on its own, and every edge other than one between consecutive blocks
 // of a trace is resolved at its jump.
@@ -119,6 +119,9 @@ pub struct Region {
     preds: Vec<SmallVec<[usize; 2]>>,
     /// Blocks in postorder of the depth-first walk from the entry.
     postorder: Vec<usize>,
+    /// The edges of that walk into a block still on its stack, from latch to header. See Note
+    /// [Loops].
+    back: Vec<(usize, usize)>,
 }
 
 impl Region {
@@ -150,28 +153,32 @@ impl Region {
                 preds[target].push(b);
             }
         }
-        let mut visited = vec![false; n];
+        let (mut visited, mut on_stack) = (vec![false; n], vec![false; n]);
         let mut postorder = Vec::with_capacity(n);
+        let mut back = Vec::new();
         let mut stack = vec![(0, 0)];
-        visited[0] = true;
+        (visited[0], on_stack[0]) = (true, true);
         while let Some((b, next)) = stack.last_mut() {
             let b = *b;
             match succs[b].get(*next).copied() {
                 Some(target) => {
                     *next += 1;
-                    if !visited[target] {
-                        visited[target] = true;
+                    if on_stack[target] {
+                        back.push((b, target));
+                    } else if !visited[target] {
+                        (visited[target], on_stack[target]) = (true, true);
                         stack.push((target, 0));
                     }
                 }
                 None => {
+                    on_stack[b] = false;
                     postorder.push(b);
                     stack.pop();
                 }
             }
         }
         assert_eq!(postorder.len(), n, "every block reachable from the entry");
-        Region { blocks, succs, preds, postorder }
+        Region { blocks, succs, preds, postorder, back }
     }
 
     pub fn succs(&self, b: usize) -> &[usize] {
@@ -234,18 +241,21 @@ impl Policy {
 
 // Note [Loops]
 // ~~~~~~~~~~~~
-// A loop is a jump along a trace's line to a block at or before the jumping
-// one's place in the trace. That block is the loop's header, and the line from
-// the header's start to the jump is the loop, which the trace's window runs
-// round. Nothing outside the trace is consulted: a jump into an earlier block
-// of another trace is an ordinary edge between traces.
+// A loop's back edge is an edge of the depth-first walk of the region from its
+// entry into a block still on the walk's stack. That block is the loop's
+// header, whichever traces the edge and the header are in.
 //
-// A loop's header is entered holding the values the loop reads, and with the
-// slots the loop writes after its last flush along it written, as its back
-// edge brings them. The back edge then stores nothing, and the edges into the
-// loop store the rest once, rather than the loop on every way round. A loop's
-// header is exposed to other regions as the region's entry is (Note [Exposed
-// blocks]).
+// A loop's header is entered with the slots its back edges may bring written
+// since the last flush written, and no others. The back edges then store
+// nothing, and every other edge into the header stores the rest once, rather
+// than the loop on every way round. The header holds the values read along each
+// back edge's trace up to where the edge leaves it. On the header's own trace
+// those are read from the header's start. On another trace they are read from
+// the trace's start, where a value the trace starts with stands for the value
+// its slot names at the header's start, if the header observes the slot: one it
+// doesn't is dead there, and no edge into the header need bring it.
+// A loop's header is exposed to other regions as the region's entry is (Note
+// [Exposed blocks]).
 
 // Note [Value numbering]
 // ~~~~~~~~~~~~~~~~~~~~~~
@@ -314,18 +324,15 @@ pub struct HotPath {
     /// The residual of each block's last jump to the block it goes on into.
     pub jumps: Vec<Option<usize>>,
     pub numbers: Vec<Vec<Number>>,
-    /// The slots each block may be entered with written since the last flush, along any edge. See
-    /// Note [Window liveness].
+    /// The slots each block may be entered with written since the last flush, along any edge into
+    /// it, or for a loop's header along its back edges. See Note [Window liveness] and Note [Loops].
     pub stale: Vec<Slots>,
     /// The slots whose stack homes each block may read from its start before it writes them. See
     /// Note [Window liveness].
     pub observed: Vec<Slots>,
     /// Whether each block is a loop's header. See Note [Loops].
     pub headers: Vec<bool>,
-    /// The slots each loop's header is brought written since the last flush by its back edges: those
-    /// the loop writes.
-    pub brought: Vec<Slots>,
-    /// The values the loops each header heads read along them.
+    /// The values the loops each header heads read along them. See Note [Loops].
     pub loop_reads: Vec<Vec<u32>>,
     /// Each value's uses along each line it is on, by its number and the line, in order, as places
     /// on the line: a block's place on it, and a half residual, `2 * r` before residual `r` and
@@ -572,35 +579,17 @@ ascent::ascent! {
     lattice dirty_end(BlockId, Slots);
     dirty_end(*b, *slots) <-- written_after_flush(b, slots);
     dirty_end(*b, slots.without(killed)) <-- dirty_start(b, slots), !final_flush(b, _), killed_at_end(b, killed);
-    // A loop is a jump along a trace's line to a block at or before the jumping one's place on it:
-    // that block is the loop's header, and the line from the header's start to the jump the loop,
-    // its back edge. See Note [Loops].
-    relation loop_of(BlockId, usize, (usize, usize), (usize, usize));
-    loop_of(*h, *t, (*kh, 0), (*kb, *i)) <-- jump(b, i, h), span(line, b, kb, lo, hi), if let Line::Trace(t) = line, if lo <= i && i < hi,
-        trace(t, kh, h), if kh <= kb;
+    // The region's loops, by their back edges from latch to header. See Note [Loops].
+    relation back(BlockId, BlockId);
     relation header(BlockId);
-    header(*h) <-- loop_of(h, _, _, _);
-    // Where along it each loop's last flush is, and the part of it after that.
-    relation loop_flush(BlockId, (usize, usize), (usize, usize));
-    loop_flush(*h, *jump, (k, *f)) <-- loop_of(h, t, start, jump), for k in start.0..=jump.0, span(Line::Trace(*t), b, k, lo, hi), flush(b, f),
-        if lo <= f && f < hi && *start <= (k, *f) && (k, *f) < *jump;
-    relation loop_since(BlockId, usize, (usize, usize), (usize, usize));
-    loop_since(*h, *t, (last.0, last.1 + 1), *jump) <-- loop_of(h, t, _, jump), agg last = max(at) in loop_flush(h, jump, at);
-    loop_since(*h, *t, *start, *jump) <-- loop_of(h, t, start, jump), !loop_flush(h, jump, _);
-    // The last write of each slot along a loop after its last flush. A loop brings its header
-    // written the slots it leaves written so, and not those it kills last, which it leaves dead.
-    relation loop_write(BlockId, (usize, usize), usize, (usize, usize));
-    loop_write(*h, *jump, *slot, (k, *i)) <-- loop_since(h, t, from, jump), for k in from.0..=jump.0, span(Line::Trace(*t), b, k, lo, hi),
-        write(b, i, slot), if lo <= i && i < hi && *from <= (k, *i) && (k, *i) < *jump;
-    relation loop_leaves_written(BlockId, usize);
-    loop_leaves_written(*h, *slot) <-- loop_since(h, t, _, jump), loop_write(h, jump, slot, _), agg last = max(at) in loop_write(h, jump, slot, at),
-        let (k, i) = last, trace(t, k, b), !kill(b, i, slot);
-    lattice brought(BlockId, Slots);
-    brought(*h, Slots::of(*slot)) <-- loop_leaves_written(h, slot);
+    header(*h) <-- back(_, h);
+    // A loop's header is entered written only with what its back edges bring: every other edge
+    // into it stores the rest.
     lattice dirty_reaching(BlockId, Slots);
-    dirty_reaching(*n, *slots) <-- edge(b, n, _), dirty_end(b, slots);
+    dirty_reaching(*n, *slots) <-- edge(b, n, _), !header(n), dirty_end(b, slots);
+    dirty_reaching(*h, *slots) <-- back(b, h), dirty_end(b, slots);
     relation entering(BlockId, Slots);
-    dirty_reaching(*b, *slots) <-- entering(b, slots);
+    dirty_reaching(*b, *slots) <-- entering(b, slots), !header(b);
     lattice dirty_start(BlockId, Slots);
     dirty_start(*b, *slots) <-- dirty_reaching(b, slots);
 
@@ -688,11 +677,21 @@ ascent::ascent! {
     // A loop's header is entered with the values its back edges bring written that it may observe,
     // so that the back edges carry them dirty, and the edges into the loop pay for them instead:
     // its back edges read them from its entry window.
-    read_at(*value, line, (*k, 0)) <-- header(h), trace(t, k, h), let line = Line::Trace(*t), brought(h, written), observed(h, seen),
+    read_at(*value, line, (*k, 0)) <-- header(h), trace(t, k, h), let line = Line::Trace(*t), dirty_start(h, written), observed(h, seen),
         for slot in written.iter(), if seen.contains(slot), let start = (*k, 0), run(line, slot, from, to, value), if *from <= start && start <= *to;
-    // The values each loop reads along it, which its header holds.
+    // Where along its block's trace each back edge leaves it: at its jump, or at the jump into its
+    // block's cold path, where the cold path's reads are.
+    relation back_at(BlockId, usize, (usize, usize));
+    back_at(*h, *t, (*k, *i)) <-- back(b, h), jump(b, i, h), trace(t, k, b), span(Line::Trace(*t), b, k, lo, hi), if lo <= i && i < hi;
+    back_at(*h, *t, (*k, *e)) <-- back(b, h), jump(b, i, h), trace(t, k, b), limit(b, l), if i >= l, end(b, e);
+    // The values each loop reads along its back edges' traces, which its header holds. See Note
+    // [Loops].
     relation loop_read(BlockId, u32);
-    loop_read(*h, *value) <-- loop_of(h, t, start, jump), read_at(value, Line::Trace(*t), at), if *start <= *at && *at < *jump;
+    loop_read(*h, *value) <-- back_at(h, t, at), trace(th, kh, h), if th == t && (*kh, 0) <= *at, read_at(value, Line::Trace(*t), r),
+        if (*kh, 0) <= *r && *r <= *at;
+    loop_read(*h, *ours) <-- back_at(h, t, at), trace(th, kh, h), if th != t || (*kh, 0) > *at, read_at(value, Line::Trace(*t), r), if *r <= *at,
+        run(Line::Trace(*t), slot, (0, 0), _, value), observed(h, seen), if seen.contains(*slot), let start = (*kh, 0),
+        run(Line::Trace(*th), slot, f, l, ours), if *f <= start && start <= *l;
 
     // The values a kill begins, which nothing uses.
     relation born_dead(u32);
@@ -865,6 +864,7 @@ impl Region {
         for (t, trace) in traces.iter().enumerate() {
             program.trace.extend(trace.iter().enumerate().map(|(at, &b)| (t, at, id(b))));
         }
+        program.back.extend(self.back.iter().map(|&(latch, header)| (id(latch), id(header))));
         program.entering.push((id(0), *entering));
         program.entry.push((id(0),));
         NEXT_VALUE.with(|next| next.set(0));
@@ -957,10 +957,9 @@ impl Region {
             reads.sort_unstable();
             reads.dedup();
         }
-        let brought = by_block(&program.brought);
         let stale = by_block(&program.dirty_start);
         let observed = by_block(&program.observed);
-        HotPath { next, jumps, numbers, stale, observed, headers, brought, loop_reads, uses, reads, leaving, forms, homes }
+        HotPath { next, jumps, numbers, stale, observed, headers, loop_reads, uses, reads, leaving, forms, homes }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest
@@ -1096,10 +1095,10 @@ pub(crate) mod tests {
         traces
     }
 
-    /// A loop's header is the block a jump along its trace's line goes back to; a jump back into
-    /// another trace heads no loop.
+    /// A loop's header is the block an edge goes back to while the depth-first walk from the
+    /// region's entry is still in it, whichever traces the edge and the header are in.
     #[test]
-    fn a_loop_is_a_jump_back_along_a_trace() {
+    fn a_loop_header_is_where_an_edge_goes_back_to() {
         // 0 -> 1 -> 2 -> 3, and 2 back to 1 on the trace's line before its jump on.
         let r = region(&[&[E(1)], &[R(5), E(2)], &[W(5), E(1), E(3)], &[]], &[]);
         let traces = r.traces(Policy::Unidirectional);
@@ -1109,7 +1108,10 @@ pub(crate) mod tests {
         let r = region(&[&[E(1)], &[R(5), E(2), E(3)], &[W(5), E(1)], &[]], &[(2, 500)]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0, 1, 3], vec![2]]);
-        assert_eq!(r.hot_path(&traces, &Slots::default()).headers, vec![false; 4]);
+        assert_eq!(r.hot_path(&traces, &Slots::default()).headers, vec![false, true, false, false]);
+        // 0 -> 1 -> 2 and 0 -> 2: a join, not a loop.
+        let r = region(&[&[E(1), E(2)], &[E(2)], &[]], &[]);
+        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).headers, vec![false; 3]);
     }
 
     #[test]
@@ -1130,31 +1132,47 @@ pub(crate) mod tests {
         slots
     }
 
-    /// A loop's header is brought written what the loop writes after its last flush along it: a
-    /// value only read isn't, nor one a flush stores after the write, nor one written before the
-    /// loop, nor one written only on a way round through another trace.
+    /// A loop's header is entered written with what its back edges may bring written since the
+    /// last flush, along any trace: a value only read isn't, nor one a flush stores after the
+    /// write, nor one written before the loop, nor one killed after its write.
     #[test]
     fn a_loop_brings_its_header_what_it_writes() {
+        let stale = |r: &Region| r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).stale[1];
         // 0 enters the loop 1 -> 2 -> 3 -> 1: 1 reads 3, 2 reads 5, and 3 writes 5.
-        let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), E(1)]], &[]);
-        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
-        let r = region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), F, E(1)]], &[]);
-        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], Slots::default());
+        assert_eq!(stale(&region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), E(1)]], &[])), slots(&[5]));
+        assert_eq!(stale(&region(&[&[E(1)], &[R(3), E(2)], &[R(5), E(3)], &[W(5), F, E(1)]], &[])), Slots::default());
         // The header's own write before a flush-free way round counts.
-        let r = region(&[&[E(1)], &[W(5), R(2), E(2)], &[R(5), E(1)]], &[]);
-        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
-        // 1 -> 2 -> 1 along the trace, and not 6, which the colder 3, a trace of its own, writes on
-        // its way back, nor 7, which 0 writes.
-        let r = region(&[&[W(7), E(1)], &[R(3), E(2), E(3)], &[W(5), E(1)], &[W(6), E(1)]], &[(3, 1)]);
-        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
+        assert_eq!(stale(&region(&[&[E(1)], &[W(5), R(2), E(2)], &[R(5), E(1)]], &[])), slots(&[5]));
+        // 1 -> 2 -> 1 along the trace, and 6, which the colder 3, a trace of its own, writes on its
+        // way back, but not 7, which 0 writes.
+        assert_eq!(stale(&region(&[&[W(7), E(1)], &[R(3), E(2), E(3)], &[W(5), E(1)], &[W(6), E(1)]], &[(3, 1)])), slots(&[5, 6]));
         // Nor 7 when the loop reads it.
-        let r = region(&[&[W(7), E(1)], &[R(7), E(2)], &[W(5), E(1)]], &[]);
-        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
+        assert_eq!(stale(&region(&[&[W(7), E(1)], &[R(7), E(2)], &[W(5), E(1)]], &[])), slots(&[5]));
         // Nor 8, which a return kills after the loop writes it, in the block writing it or after.
-        let r = region(&[&[E(1)], &[R(3), E(2)], &[W(8), W(5), K(8), E(1)]], &[]);
-        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
-        let r = region(&[&[E(1)], &[W(8), W(5), E(2)], &[R(5), K(8), E(1)]], &[]);
-        assert_eq!(r.hot_path(&r.traces(Policy::Unidirectional), &Slots::default()).brought[1], slots(&[5]));
+        assert_eq!(stale(&region(&[&[E(1)], &[R(3), E(2)], &[W(8), W(5), K(8), E(1)]], &[])), slots(&[5]));
+        assert_eq!(stale(&region(&[&[E(1)], &[W(8), W(5), E(2)], &[R(5), K(8), E(1)]], &[])), slots(&[5]));
+    }
+
+    /// A loop's header holds what the loop reads along each of its back edges' traces: on its own
+    /// trace from its start, on another from that trace's start, as the slot naming it there names
+    /// a value at the header's start.
+    #[test]
+    fn a_loop_header_holds_what_its_back_edges_traces_read() {
+        let start = |hot: &HotPath, b: usize, slot: usize| hot.numbers[b].iter().find(|number| number.slot == slot && number.start == 0).expect("a value").value;
+        // 0 -> 1 -> 3, and the colder 1 -> 2, a trace of its own, which reads 4 and back to 1.
+        let r = region(&[&[E(1)], &[R(5), E(2), E(3)], &[R(4), W(6), E(1)], &[R(7)]], &[(2, 500)]);
+        let traces = r.traces(Policy::Unidirectional);
+        assert_eq!(traces, vec![vec![0, 1, 3], vec![2]]);
+        let hot = r.hot_path(&traces, &Slots::default());
+        assert_eq!(hot.loop_reads[1], vec![start(&hot, 1, 4)]);
+        // 0 -> 1 -> 2 -> 3, 2 back to 1: 1 and 2 read 5 and 4 before the back edge, 3 reads 7 after.
+        let r = region(&[&[E(1)], &[R(5), E(2)], &[R(4), E(1), E(3)], &[R(7)]], &[]);
+        let traces = r.traces(Policy::Unidirectional);
+        assert_eq!(traces, vec![vec![0, 1, 2, 3]]);
+        let hot = r.hot_path(&traces, &Slots::default());
+        let mut reads = vec![start(&hot, 1, 4), start(&hot, 1, 5)];
+        reads.sort_unstable();
+        assert_eq!(hot.loop_reads[1], reads);
     }
 
     /// A block after another in its trace is entered with the values the other's slots name as it

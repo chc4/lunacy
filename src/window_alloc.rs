@@ -1138,7 +1138,7 @@ impl<'a> Planner<'a> {
                 held.push(value);
             }
         }
-        let written = if header { self.traced.hot.brought[b] } else { self.traced.hot.stale[b] };
+        let written = self.traced.hot.stale[b];
         let observed = self.traced.hot.observed[b];
         // A slot the block doesn't observe is dead at its entry, but one whose value it holds: an
         // edge into it may bring it dead.
@@ -1878,14 +1878,26 @@ mod tests {
                 let Kind::Jump(targets) = &input.blocks[b].insts[i].kind else { panic!("block {b}'s instruction {i} is its trace's jump") };
                 let j = targets.iter().position(|target| matches!(target, &Target::Block(t) if t == to)).expect("the jump to the trace's next block");
                 let edge = &allocation.blocks[b].insts[i].out[j];
-                // A copy leaves its source with its value, and no move overwrites it.
-                let sources: Vec<Loc> = edge.iter().filter_map(|emit| match *emit { Emit::Move { src, .. } => Some(src), _ => None }).collect();
+                // A copy leaves its destination with what a register no move fills holds, in the
+                // form the entry keeps that register in, whether it reads that register or another
+                // copy of it.
+                let mut copied: Vec<(Loc, Loc)> = Vec::new();
+                for emit in edge {
+                    if let Emit::Move { dst, src } = *emit {
+                        let from = copied.iter().find(|&&(copy, _)| copy == src).map_or(src, |&(_, from)| from);
+                        copied.retain(|&(copy, _)| copy != dst);
+                        copied.push((dst, from));
+                    }
+                }
                 let entry = &allocation.blocks[to].entry;
-                let copies = |dst: Loc, src: Loc| !sources.contains(&dst) && entry.regs[src.reg].is_some_and(|(_, unboxed)| unboxed == src.unboxed) && dst.unboxed == src.unboxed;
+                let filled = |loc: Loc| copied.iter().any(|&(copy, _)| copy == loc);
+                let copies = |dst: Loc| copied.iter().find(|&&(copy, _)| copy == dst).is_some_and(|&(_, from)| {
+                    !filled(from) && entry.regs[from.reg].is_some_and(|(_, unboxed)| unboxed == from.unboxed) && dst.unboxed == from.unboxed
+                });
                 let allowed = |emit: &Emit| match *emit {
                     Emit::Store { .. } => true,
                     Emit::Load { .. } => hot.headers[to],
-                    Emit::Move { dst, src } => hot.headers[to] || copies(dst, src),
+                    Emit::Move { dst, .. } => hot.headers[to] || copies(dst),
                 };
                 assert!(edge.iter().all(allowed), "{b} -> {to} goes on along its trace and moves: {edge:?}");
                 checked += 1;
