@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Total profiles' cycles by what spent them: JIT code, hash key lookups' slow paths, the
-specializer, the JIT compiler, the collector and allocator, the rest of the runtime, and the kernel.
+specializer, the window allocator, the JIT compiler, the collector and allocator, the rest of the
+runtime, and the kernel.
 
 Reads `perf report --no-children -g none --no-inline --sort dso,sym --stdio --percent-limit 0`
 output, one file per profile (`just perf-components` makes them), and scales each symbol's
@@ -9,9 +10,10 @@ profiles, the difference between them.
 
 JIT code is the `[JIT]` mapping's samples, and `[unknown]` user samples what perf can't name: JIT
 code too, mostly its stencils and helpers. Kernel samples are apart. A native symbol is a hash key
-lookup's slow path if it is one an `HrefInit` site runs on a miss, the specializer's if it names the
-specializer, its classes or its window allocator, the JIT compiler's if it names the JIT but its
-helpers (which JIT code calls), and the collector's if it names the collector or mimalloc.
+lookup's slow path if it is one an `HrefInit` site runs on a miss, the window allocator's if it names
+it or the traces it allocates along, the specializer's if it names the specializer or its classes,
+the JIT compiler's if it names the JIT but its helpers (which JIT code calls), and the collector's if
+it names the collector or mimalloc.
 """
 import argparse
 import re
@@ -19,7 +21,7 @@ from collections import defaultdict
 
 EVENTS = re.compile(r'^# Event count \(approx\.\): (\d+)')
 LINE = re.compile(r'^\s*([\d.]+)%\s+(?:\d+\s+)?(\[JIT\] tid \d+|\S+)\s+\[(.)\]\s+(.*?)\s*$')
-COMPONENTS = ['JIT code', 'JIT stencils and helpers', 'hash key slow paths', 'specializer', 'JIT compiler', 'collector and allocator', 'runtime', 'kernel']
+COMPONENTS = ['JIT code', 'JIT stencils and helpers', 'hash key slow paths', 'specializer', 'window allocator', 'JIT compiler', 'collector and allocator', 'runtime', 'kernel']
 
 
 def component(dso, mode, sym):
@@ -31,7 +33,9 @@ def component(dso, mode, sym):
         return 'JIT stencils and helpers'
     if any(name in sym for name in ('href_init_slow', 'href_init_miss', 'HrefInitAt')):
         return 'hash key slow paths'
-    if any(name in sym for name in ('specialize', 'Specializer', 'lunacy::classes', 'window_alloc')):
+    if any(name in sym for name in ('window_alloc', 'lunacy::trace::')):
+        return 'window allocator'
+    if any(name in sym for name in ('specialize', 'Specializer', 'lunacy::classes')):
         return 'specializer'
     if 'lunacy::jit::' in sym and 'JitHelper' not in sym:
         return 'JIT compiler'
