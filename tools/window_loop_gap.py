@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Where the loads, stores and moves one revision's window allocation runs differ from
+"""Where the loads, stores, moves and conversions one revision's window allocation runs differ from
 another's, from their saved window dumps (`just window-dumps-save`): in the blocks of
 the base's loops whose headers the head's dump does not list as loop headers, in the
 other blocks, outside blocks, and in regions only one dump has. Each base loop missing in the head is listed with
@@ -16,10 +16,9 @@ import os
 import re
 from collections import Counter
 
-from window_hot import by_block, kind, read
+from window_hot import KINDS, by_block, kind, read
 
 REGION = re.compile(r'^== region entered at block (\d+)$')
-KINDS = ('load', 'store', 'move')
 
 
 def loops(dump):

@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 """The allocator code a run executed most, from its `window_dump.txt` (`just
-window-dump`): how many loads, stores and moves ran in all, and the counted
+window-dump`): how many loads, stores, moves and conversions ran in all, and the counted
 pieces of allocator code that moved values, hottest first, each with its block,
 the block's pc and entry window, and the residual (or jump, exit, entry) it
-belongs to. With `--blocks`, the loads, stores and moves each block ran
+belongs to. A conversion is a move between a register holding its value boxed and
+one holding it unboxed (`x`, `xscratch`). With `--blocks`, the counts each block ran
 instead (its own code and its jumps out), hottest first. With `--by load`, `store` or
 `move`, pieces and blocks are ranked by how many of those they ran instead. With
 `--blocks --against BASE`, each block's counts in BASE and in the dump, by the block's
@@ -23,10 +24,15 @@ COUNT = re.compile(r'^count #(\d+) (\d+)$')
 EMIT = re.compile(r'(\w+|\[\d+\]) <- (\w+|\[\d+\])')
 
 
+KINDS = ('load', 'store', 'move', 'convert')
+
+
 def kind(dst, src):
     if dst.startswith('['):
         return 'store'
-    return 'load' if src.startswith('[') else 'move'
+    if src.startswith('['):
+        return 'load'
+    return 'convert' if dst.startswith('x') != src.startswith('x') else 'move'
 
 
 def read(dump):
@@ -60,7 +66,7 @@ def read(dump):
 
 
 def by_block(pieces, counts):
-    """The loads, stores and moves each block ran, by its region's entry and its block."""
+    """What each block ran of each kind, by its region's entry and its block."""
     ran = {}
     for id, (region, block, _, _, emits) in pieces.items():
         if block is None:
@@ -75,8 +81,8 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument('dump', nargs='?', default='working/window_dump.txt')
     ap.add_argument('--top', type=int, default=30)
-    ap.add_argument('--blocks', action='store_true', help="each block's executed loads, stores and moves instead")
-    ap.add_argument('--by', choices=['load', 'store', 'move'], help='rank by how many of these ran')
+    ap.add_argument('--blocks', action='store_true', help="each block's executed counts instead")
+    ap.add_argument('--by', choices=KINDS, help='rank by how many of these ran')
     ap.add_argument('--against', help="with --blocks, the dump whose blocks' counts to compare with")
     args = ap.parse_args()
 
@@ -86,7 +92,7 @@ def main():
     for id, (_, _, _, _, emits) in pieces.items():
         for dst, src in emits:
             totals[kind(dst, src)] += counts.get(id, 0)
-    print(f"executed: {totals['load']} loads, {totals['store']} stores, {totals['move']} moves")
+    print(f"executed: {totals['load']} loads, {totals['store']} stores, {totals['move']} moves, {totals['convert']} conversions")
     print()
     rank = (lambda ran: ran[args.by]) if args.by else (lambda ran: sum(ran.values()))
     if args.blocks and args.against:
@@ -97,18 +103,18 @@ def main():
             return ran
         base, head = by_id(*read(args.against)), by_id(pieces, counts)
         change = lambda b: abs(rank(head.get(b, Counter())) - rank(base.get(b, Counter())))
-        print(f"{'loads':>21} {'stores':>21} {'moves':>21}  block (base -> dump)")
+        print(''.join(f"{kind + 's':>22}" for kind in KINDS) + "  block (base -> dump)")
         for b in sorted(set(base) | set(head), key=lambda b: -change(b))[:args.top]:
             was, now = base.get(b, Counter()), head.get(b, Counter())
-            print(''.join(f"{f'{was[kind]} -> {now[kind]}':>22}" for kind in ('load', 'store', 'move')) + f"  block {b[0]} pc {b[1]}")
+            print(''.join(f"{f'{was[kind]} -> {now[kind]}':>22}" for kind in KINDS) + f"  block {b[0]} pc {b[1]}")
         return
     if args.blocks:
-        print(f"{'loads':>10} {'stores':>10} {'moves':>10}  block")
+        print(''.join(f"{kind + 's':>12}" for kind in KINDS) + "  block")
         merged = {}
         for (_, block), ran in by_block(pieces, counts).items():
             merged.setdefault(block, Counter()).update(ran)
         for block, ran in sorted(merged.items(), key=lambda b: -rank(b[1]))[:args.top]:
-            print(f"{ran['load']:>10} {ran['store']:>10} {ran['move']:>10}  block {block[0]} pc {block[1]} {block[2]}")
+            print(''.join(f"{ran[kind]:>12}" for kind in KINDS) + f"  block {block[0]} pc {block[1]} {block[2]}")
         return
     def ran(id):
         emits = pieces[id][4]
