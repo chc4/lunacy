@@ -5,9 +5,11 @@ pieces of allocator code that moved values, hottest first, each with its block,
 the block's pc and entry window, and the residual (or jump, exit, entry) it
 belongs to. With `--blocks`, the loads, stores and moves each block ran
 instead (its own code and its jumps out), hottest first. With `--by load`, `store` or
-`move`, pieces and blocks are ranked by how many of those they ran instead.
+`move`, pieces and blocks are ranked by how many of those they ran instead. With
+`--blocks --against BASE`, each block's counts in BASE and in the dump, by the block's
+id, ranked by how much they changed.
 
-    window_hot.py [working/window_dump.txt] [--top N] [--blocks] [--by load|store|move]
+    window_hot.py [working/window_dump.txt] [--top N] [--blocks [--against BASE]] [--by load|store|move]
 """
 import argparse
 import re
@@ -75,6 +77,7 @@ def main():
     ap.add_argument('--top', type=int, default=30)
     ap.add_argument('--blocks', action='store_true', help="each block's executed loads, stores and moves instead")
     ap.add_argument('--by', choices=['load', 'store', 'move'], help='rank by how many of these ran')
+    ap.add_argument('--against', help="with --blocks, the dump whose blocks' counts to compare with")
     args = ap.parse_args()
 
     pieces, counts = read(args.dump)
@@ -85,9 +88,22 @@ def main():
             totals[kind(dst, src)] += counts.get(id, 0)
     print(f"executed: {totals['load']} loads, {totals['store']} stores, {totals['move']} moves")
     print()
+    rank = (lambda ran: ran[args.by]) if args.by else (lambda ran: sum(ran.values()))
+    if args.blocks and args.against:
+        def by_id(pieces, counts):
+            ran = {}
+            for (_, block), of in by_block(pieces, counts).items():
+                ran.setdefault((block[0], block[1]), Counter()).update(of)
+            return ran
+        base, head = by_id(*read(args.against)), by_id(pieces, counts)
+        change = lambda b: abs(rank(head.get(b, Counter())) - rank(base.get(b, Counter())))
+        print(f"{'loads':>21} {'stores':>21} {'moves':>21}  block (base -> dump)")
+        for b in sorted(set(base) | set(head), key=lambda b: -change(b))[:args.top]:
+            was, now = base.get(b, Counter()), head.get(b, Counter())
+            print(''.join(f"{f'{was[kind]} -> {now[kind]}':>22}" for kind in ('load', 'store', 'move')) + f"  block {b[0]} pc {b[1]}")
+        return
     if args.blocks:
         print(f"{'loads':>10} {'stores':>10} {'moves':>10}  block")
-        rank = (lambda ran: ran[args.by]) if args.by else (lambda ran: sum(ran.values()))
         merged = {}
         for (_, block), ran in by_block(pieces, counts).items():
             merged.setdefault(block, Counter()).update(ran)
