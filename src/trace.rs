@@ -300,9 +300,8 @@ impl Policy {
 //
 // A value is worth its register where holding it there saves a load: at a read
 // of a slot naming it, and at its line's jump into a cold path that reads it.
-// A loop's back edge reads the values it brings its header written whose stack
-// homes the header observes, so that they are carried round dirty. A value is
-// live wherever it is worth its register.
+// A value is live wherever it is worth its register. The allocator adds the
+// jumps into blocks whose entries it has planned (Note [Window allocation]).
 //
 // A slot's stack home is observed from a block's start if something may read it
 // before the slot is written: a read of the slot, a store of the window, an op
@@ -328,6 +327,8 @@ pub struct HotPath {
     pub next: Vec<Option<usize>>,
     /// The residual of each block's last jump to the block it goes on into.
     pub jumps: Vec<Option<usize>>,
+    /// The residual of each trace's last jump, by its last block, and the block it goes into.
+    pub last_jumps: Vec<Option<(usize, usize)>>,
     pub numbers: Vec<Vec<Number>>,
     /// The slots each block may be entered with written since the last flush, along any edge into
     /// it, or for a loop's header along its back edges. See Note [Window liveness] and Note [Loops].
@@ -651,8 +652,8 @@ ascent::ascent! {
     // [Window liveness].
     relation live_at(u32, Line, (usize, usize));
     // Where each value is worth its register along a line it is on, which holding it there saves a
-    // load for: where a slot naming it is read; where its line jumps into a cold path that reads
-    // it; and at a loop's back edges, below.
+    // load for: where a slot naming it is read; and where its line jumps into a cold path that
+    // reads it.
     relation worth_at(u32, Line, (usize, usize));
     live_at(*value, *line, *at) <-- worth_at(value, line, at);
     relation live_off(u32, Line, (usize, usize));
@@ -692,12 +693,6 @@ ascent::ascent! {
         run(line, slot, from, to, old), if *from <= *at && *at <= *to;
     worth_at(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), _, new), worth_at(new, line, later), if *later > *at,
         run(line, slot, from, to, old), if *from <= *at && *at <= *to;
-    // A loop's back edge reads the values it may bring its header written whose stack homes the
-    // header may observe, from the header's entry window, so that it carries them dirty and the
-    // edges into the loop pay for them instead.
-    worth_at(*value, *line, (*k, *i)) <-- back(b, h), jump(b, i, h), observed(h, seen), dirty_end(b, written), span(line, b, k, lo, hi),
-        if lo <= i && i < hi, for slot in written.iter(), if seen.contains(slot), run(line, slot, from, to, value),
-        if *from <= (*k, *i) && (*k, *i) <= *to;
     // Where along its block's trace each back edge leaves it: at its jump, or at the jump into its
     // block's cold path, where the cold path's reads are.
     relation back_at(BlockId, usize, (usize, usize));
@@ -916,6 +911,10 @@ impl Region {
         for &(b, at) in &program.end {
             jumps[index[&b]] = Some(at / 2);
         }
+        let mut last_jumps = vec![None; n];
+        for &(b, at, to) in &program.last_jump {
+            last_jumps[index[&b]] = Some((at / 2, index[&to]));
+        }
         let line_of = |line: &Line| match line {
             Line::Trace(t) => *t,
             Line::Cold(b) => traces.len() + index[b],
@@ -988,7 +987,7 @@ impl Region {
         }
         let stale = by_block(&program.dirty_start);
         let observed = by_block(&program.observed);
-        HotPath { next, jumps, numbers, stale, observed, headers, loop_reads, live, worth, live_off, forms, home_reads }
+        HotPath { next, jumps, last_jumps, numbers, stale, observed, headers, loop_reads, live, worth, live_off, forms, home_reads }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest

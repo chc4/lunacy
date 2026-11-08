@@ -906,7 +906,10 @@ fn events(block: &BlockIn) -> Block {
 // A block a trace goes on into is entered with the values the window holds at the jump into it
 // that the block wants, in their registers and forms. A trace's first block is entered so from
 // the window of the heaviest edge into it from a trace planned before it, the region's entry
-// from the window it is entered with. A loop's header holds those of the values the loop reads
+// from the window it is entered with. Once a block's entry is planned, each jump into it makes the
+// values its entry holds worth their registers at the jump: at a trace's own jumps, into its next
+// block and its last, as its own code does, and at any other as an edge leaving the trace. A
+// loop's back edges so carry round dirty what its header holds. A loop's header holds those of the values the loop reads
 // that are worth most, loading on the way in those the window doesn't bring, and holds each in
 // the form its next read wants. A block's entry has unflushed
 // the slots it may be entered with written, a loop's header in those its back edges bring
@@ -971,6 +974,9 @@ fn resolve<I: Copy + Eq>(holding: &[(Loc, I)], wants: &[(Loc, From<I>)], emits: 
 /// else at an edge leaving the line, else nowhere, and the place; less is sooner.
 type Next = (u8, (usize, usize));
 
+/// Places along lines by value and line, as `HotPath::live` has them.
+type Places = HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>;
+
 /// A jump to a block of the region, waiting for the block's entry to be known.
 struct Jumped {
     at: usize,
@@ -1008,6 +1014,11 @@ struct Planner<'a> {
     places: Vec<(usize, usize)>,
     /// How many of each block's instructions are on its trace's line: the rest are its cold path's.
     hots: Vec<usize>,
+    /// The jumps into each block of the region, by their block and instruction.
+    jumps_into: Vec<Vec<(usize, usize)>>,
+    /// Where each value is worth its register at a jump into a block whose entry is planned: at its
+    /// trace's own jumps, and at edges leaving its line. See Note [Window allocation].
+    entered: [Places; 2],
 }
 
 impl<'a> Planner<'a> {
@@ -1028,7 +1039,41 @@ impl<'a> Planner<'a> {
                 }
             })
             .collect();
-        Planner { input, traced, places, hots }
+        let mut jumps_into = vec![Vec::new(); n];
+        for (b, block) in input.blocks.iter().enumerate() {
+            for (i, inst) in block.insts.iter().enumerate() {
+                if let Kind::Jump(targets) = &inst.kind {
+                    for target in targets {
+                        if let &Target::Block(to) = target && !jumps_into[to].contains(&(b, i)) {
+                            jumps_into[to].push((b, i));
+                        }
+                    }
+                }
+            }
+        }
+        Planner { input, traced, places, hots, jumps_into, entered: Default::default() }
+    }
+
+    /// Block `to`'s entry is planned as `entry`: each jump into it makes the values the slots
+    /// `entry` holds name at the jump worth their registers there.
+    fn planned(&mut self, to: usize, entry: &Contents) {
+        let held = entry.held();
+        for &(b, i) in &self.jumps_into[to] {
+            let hot = &self.traced.hot;
+            let own = (hot.next[b] == Some(to) && hot.jumps[b] == Some(i)) || hot.last_jumps[b] == Some((i, to));
+            let line = self.line(b, i);
+            let place = (self.places[b].1, before(i));
+            for slot in held.iter() {
+                let Some(number) = hot.numbers[b].iter().find(|number| number.slot == slot && number.start <= place.1 && place.1 <= number.last) else { continue };
+                if number.dead {
+                    continue;
+                }
+                let at = self.entered[usize::from(!own)].entry((number.value, line)).or_default();
+                if let Err(index) = at.binary_search(&place) {
+                    at.insert(index, place);
+                }
+            }
+        }
     }
 
     /// The line instruction `i` of block `b` is on.
@@ -1036,14 +1081,16 @@ impl<'a> Planner<'a> {
         if i < self.hots[b] { self.places[b].0 } else { self.traced.traces.len() + b }
     }
 
-    /// Where `value` on `line` is next from `place` on, by its next place of `own` in its line's own
-    /// code, else where it is next live at an edge leaving the line.
-    fn next_by(&self, own: &HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>, value: u32, line: usize, place: (usize, usize)) -> Next {
-        let next = |at: &HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>| {
-            let at = at.get(&(value, line))?;
-            at.get(at.partition_point(|&p| p < place)).copied()
+    /// Where `value` on `line` is next from `place` on, by its soonest next place of `own` in its
+    /// line's own code, else of `off` at an edge leaving the line.
+    fn next_by(&self, own: &[&Places], off: &[&Places], value: u32, line: usize, place: (usize, usize)) -> Next {
+        let next = |of: &[&Places]| {
+            of.iter().filter_map(|at| {
+                let at = at.get(&(value, line))?;
+                at.get(at.partition_point(|&p| p < place)).copied()
+            }).min()
         };
-        match (next(own), next(&self.traced.hot.live_off)) {
+        match (next(own), next(off)) {
             (Some(at), _) => (0, at),
             (None, Some(at)) => (1, at),
             (None, None) => (2, (usize::MAX, usize::MAX)),
@@ -1052,7 +1099,7 @@ impl<'a> Planner<'a> {
 
     /// Where `value` on `line` is next live from `place` on.
     fn liveness_from(&self, value: u32, line: usize, place: (usize, usize)) -> Next {
-        self.next_by(&self.traced.hot.live, value, line, place)
+        self.next_by(&[&self.traced.hot.live], &[&self.traced.hot.live_off], value, line, place)
     }
 
     /// Where `value` is next live after instruction `i` of block `b`.
@@ -1060,10 +1107,16 @@ impl<'a> Planner<'a> {
         self.liveness_from(value, self.line(b, i), (self.places[b].1, 2 * i + 1))
     }
 
-    /// The worth of `value` after instruction `i` of block `b`, which ranks the values a register
-    /// is given up by: where holding it in a register next saves a load.
+    /// The worth of `value` on `line` from `place` on, which ranks the values a register is given
+    /// up by: where holding it in a register next saves a load.
+    fn worth_from(&self, value: u32, line: usize, place: (usize, usize)) -> Next {
+        let [own, off] = &self.entered;
+        self.next_by(&[&self.traced.hot.worth, own], &[&self.traced.hot.live_off, off], value, line, place)
+    }
+
+    /// The worth of `value` after instruction `i` of block `b`.
     fn worth(&self, value: u32, b: usize, i: usize) -> Next {
-        self.next_by(&self.traced.hot.worth, value, self.line(b, i), (self.places[b].1, 2 * i + 1))
+        self.worth_from(value, self.line(b, i), (self.places[b].1, 2 * i + 1))
     }
 
     /// Whether anything reads the stack home of `value` from instruction `i` of block `b` on,
@@ -1107,7 +1160,7 @@ impl<'a> Planner<'a> {
         let mut reads: Vec<(Next, usize, u32)> = Vec::new();
         if header {
             let (t, k) = self.places[b];
-            reads = start.iter().filter(|&(_, &value)| self.loop_reads(value, b)).map(|(&slot, &value)| (self.next_by(&self.traced.hot.worth, value, t, (k, 0)), slot, value)).collect();
+            reads = start.iter().filter(|&(_, &value)| self.loop_reads(value, b)).map(|(&slot, &value)| (self.worth_from(value, t, (k, 0)), slot, value)).collect();
             reads.sort_unstable();
             let mut seen: SmallVec<[u32; WINDOW]> = SmallVec::new();
             reads.retain(|&(_, _, value)| !seen.contains(&value) && { seen.push(value); true });
@@ -1391,7 +1444,7 @@ impl<'a> Planner<'a> {
 /// Allocate the window of the region `traced` is of. See Note [Window allocation].
 pub fn allocate(traced: &Traced) -> Allocation {
     let input = traced.input;
-    let planner = Planner::new(input, traced);
+    let mut planner = Planner::new(input, traced);
     let n = input.blocks.len();
     let mut entries: Vec<Option<Contents>> = vec![None; n];
     // The window of the heaviest jump into each block from a trace planned already.
@@ -1404,7 +1457,9 @@ pub fn allocate(traced: &Traced) -> Allocation {
             let entry = match k {
                 0 => {
                     let hint = if b == 0 { input.entered.clone() } else { hints[b].take().map(|(_, window)| window).unwrap_or_default() };
-                    planner.entry(&hint, b, false)
+                    let entry = planner.entry(&hint, b, false);
+                    planner.planned(b, &entry);
+                    entry
                 }
                 _ => entries[b].clone().expect("a block entered by the jump of the one before it in its trace"),
             };
@@ -1415,7 +1470,9 @@ pub fn allocate(traced: &Traced) -> Allocation {
                 let to = jump.to;
                 // The trace goes on by the jump to its next block that ends its line.
                 if trace.get(k + 1) == Some(&to) && jump.at + 1 == planner.hots[b] {
-                    entries[to] = Some(planner.entry(&jump.window, to, true));
+                    let entry = planner.entry(&jump.window, to, true);
+                    planner.planned(to, &entry);
+                    entries[to] = Some(entry);
                 } else if entries[to].is_none() {
                     let weight = input.blocks[b].weights.iter().find(|&&(target, _)| target == to).map_or(0, |&(_, weight)| weight);
                     if hints[to].as_ref().is_none_or(|&(heaviest, _)| weight > heaviest) {
@@ -2084,6 +2141,21 @@ mod tests {
         let input = region(vec![first, vec![Kind::Leave], vec![test(WINDOW - 1), Kind::Leave]], &[((0, 1), 100), ((0, 2), 1)]);
         let ran = along(&input, &allocated(&input), &[0, 1]);
         assert_eq!(loads(&everything(&ran)), WINDOW, "each value read on the trace is loaded once: {ran:?}");
+    }
+
+    /// A jump into a block whose entry is planned keeps what that entry holds over values nothing
+    /// ahead reads: a loop's back edge brings its header's values in their registers.
+    #[test]
+    fn a_jump_into_a_planned_block_keeps_what_it_holds() {
+        // 0 enters the loop 1 -> 2 -> 1: 1 reads 0, and 2 reads 1 to 6, which the header holds with
+        // 0, then makes 7 and 8, which nothing reads, before going back.
+        let mut back: Vec<Kind> = (1..WINDOW - 1).map(test).collect();
+        back.push(out(WINDOW - 1));
+        back.push(out(WINDOW));
+        back.push(jump(&[1]));
+        let input = region(vec![vec![jump(&[1])], vec![test(0), jump(&[2, 3])], back, vec![Kind::Leave]], &[((1, 2), 100), ((1, 3), 1), ((2, 1), 100)]);
+        let ran = along(&input, &allocated(&input), &[0, 1, 2, 1]);
+        assert_eq!(loads_of(&everything(&ran), 0), 1, "slot 0 is loaded once, not on the back edge: {ran:?}");
     }
 
     /// Slots an op writes on the stack itself, and a stack write's, are read from the stack after
