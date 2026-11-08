@@ -626,10 +626,20 @@ ascent::ascent! {
     dirty_at(*b, *i, *slot) <-- reads_stack(b, i), write(b, j, slot), if j <= i, last_flush_before(b, i, f), if j > f;
     dirty_at(*b, *i, *slot) <-- reads_stack(b, i), write(b, j, slot), if j <= i, !flush_before(b, i, _);
     dirty_at(*b, *i, slot) <-- reads_stack(b, i), !flush_before(b, i, _), dirty_start(b, slots), for slot in slots.iter();
-    // An edge leaving its block's line: any but the jump into the next block of its trace.
+    // A trace's last jump is its last block's last jump to the block it would go on into: the
+    // trace's own code, as its jumps into its next blocks are.
+    relation way_on(BlockId, BlockId);
+    relation last_jump(BlockId, usize, BlockId);
+    last_jump(*b, e, *s) <-- way_on(b, s), agg e = max(i) in jump(b, i, s);
+    // An edge leaving its block's line: any but the jump into the next block of its trace, and its
+    // trace's last jump.
     relation crossing(BlockId, usize, BlockId);
-    crossing(*b, *i, *t) <-- jump(b, i, t), !step(b, t);
+    crossing(*b, *i, *t) <-- jump(b, i, t), !step(b, t), !last_jump(b, i, t);
     crossing(*b, *i, *t) <-- jump(b, i, t), step(b, t), end(b, e), if i != e;
+    // The blocks an edge from another trace enters.
+    relation entered_across(BlockId);
+    entered_across(*t) <-- crossing(_, _, t);
+    entered_across(*t) <-- last_jump(_, _, t);
     // Where each value is used along a line it is on: where it is read there; where the window is
     // stored while a slot naming it may be dirty; and where its line jumps into a cold path that
     // uses it. Apart from those, where an edge leaves the line into a block that wants it, or into
@@ -655,11 +665,13 @@ ascent::ascent! {
     // The slots whose values at the start of a block an edge from another trace enters are used
     // there or after along its trace.
     relation live_into(BlockId, usize);
-    live_into(*t, *slot) <-- crossing(_, _, t), trace(tr, k, t), let line = Line::Trace(*tr), named(slot), let start = (*k, 0),
+    live_into(*t, *slot) <-- entered_across(t), trace(tr, k, t), let line = Line::Trace(*tr), named(slot), let start = (*k, 0),
         run(line, slot, from, to, value), if *from <= start && start <= *to, used(value, line, at), if *at >= start;
-    live_into(*t, *slot) <-- crossing(_, _, t), trace(tr, k, t), let line = Line::Trace(*tr), named(slot), let start = (*k, 0),
+    live_into(*t, *slot) <-- entered_across(t), trace(tr, k, t), let line = Line::Trace(*tr), named(slot), let start = (*k, 0),
         run(line, slot, from, to, value), if *from <= start && start <= *to, used_off(value, line, at), if *at >= start;
     used_off(*value, *line, (*k, *i)) <-- crossing(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+        run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to;
+    used(*value, *line, (*k, *i)) <-- last_jump(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to;
     used_off(*value, *line, (*k, *i)) <-- exit(b, i, slots), for slot in slots.iter(), span(line, b, k, lo, hi), if lo <= i && i < hi,
         run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to;
@@ -760,6 +772,12 @@ impl Region {
     /// The weight of the edge from block `from` to block `to`: none if it has none.
     pub fn edge(&self, from: usize, to: usize) -> u64 {
         self.blocks[from].weights.iter().find(|&&(target, _)| target == to).map_or(0, |&(_, weight)| weight)
+    }
+
+    /// Block `b`'s most frequent successor, and among equally frequent ones the lowest id: the
+    /// block a trace ending at `b` would go on into, if it could extend the trace.
+    fn way_on(&self, b: usize) -> Option<usize> {
+        self.succs[b].iter().copied().min_by_key(|&s| (std::cmp::Reverse(self.edge(b, s)), self.blocks[s].id))
     }
 
     /// The region's traces, in the order they are allocated.
@@ -868,6 +886,8 @@ impl Region {
         }
         for (t, trace) in traces.iter().enumerate() {
             program.trace.extend(trace.iter().enumerate().map(|(at, &b)| (t, at, id(b))));
+            let last = *trace.last().expect("a trace has a block");
+            program.way_on.extend(self.way_on(last).map(|s| (id(last), id(s))));
         }
         program.back.extend(self.back.iter().map(|&(latch, header)| (id(latch), id(header))));
         program.entering.push((id(0), *entering));
@@ -1182,6 +1202,21 @@ pub(crate) mod tests {
         let mut reads = vec![start(&hot, 1, 4), start(&hot, 1, 5)];
         reads.sort_unstable();
         assert_eq!(hot.loop_reads[1], reads);
+    }
+
+    /// A trace's last jump, into the block it would go on into, is the trace's own code: a value
+    /// that block wants is used there along the trace, not at an edge leaving it.
+    #[test]
+    fn a_traces_last_jump_is_its_own() {
+        // 0 -> 1 -> 2 and back to 1, which reads 5.
+        let r = region(&[&[E(1)], &[R(5), E(2)], &[W(6), E(1)]], &[]);
+        let traces = r.traces(Policy::Unidirectional);
+        assert_eq!(traces, vec![vec![0, 1, 2]]);
+        let hot = r.hot_path(&traces, &Slots::default());
+        let value = hot.numbers[2].iter().find(|number| number.slot == 5 && number.start == 0).expect("a value").value;
+        let jump = (2, before(1));
+        assert!(hot.uses[&(value, 0)].contains(&jump), "{:?}", hot.uses[&(value, 0)]);
+        assert!(hot.leaving.get(&(value, 0)).is_none_or(|at| !at.contains(&jump)));
     }
 
     /// A block after another in its trace is entered with the values the other's slots name as it
