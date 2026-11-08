@@ -107,8 +107,8 @@ pub struct BlockIn {
 /// An instruction of a block.
 #[derive(Debug, Clone)]
 pub struct Inst {
-    /// The slots it writes values nothing uses at its start: the frame a return leaves above its
-    /// caller's top. No register holds them, and no store makes their stack homes current.
+    /// The slots it writes values that are never live at its start: the frame a return leaves
+    /// above its caller's top. No register holds them, and no store makes their stack homes current.
     pub kills: Slots,
     /// Where it may leave for the interpreter, which reads every slot's stack home, besides where
     /// its kind does: a leave before it runs, a flush before and after.
@@ -890,23 +890,25 @@ fn events(block: &BlockIn) -> Block {
 // built (Note [Trace register allocation]). The pass keeps the window as the code will have it:
 // the value each register holds and its form, the slots whose stack homes are unflushed, and the
 // slots whose values are dead. What it knows of the code ahead comes from the trace builder's
-// dataflow: where each value is next used, in a register and on the stack, the slots each block
-// may be entered with written, and those it observes (Note [Window liveness]).
+// dataflow: where each value is live, where it is worth its register, and where its stack home is
+// read, the slots each block may be entered with written, and those it observes (Note [Window
+// liveness]).
 //
-// A value is worth its register until its next use along its line, a use in the trace's own code
-// before one only at an edge leaving it. Before an op, its inputs go into its operands'
-// registers, and each value used after the op that the op would overwrite moves to a register
-// the op leaves alone: one holding nothing used again, else the one holding the value used
-// latest, which is let go, or the moved value is let go if it is used latest itself. A window op
-// runs at the `SKIP` whose code costs least. An unflushed value let go is stored if anything
-// uses its stack home ahead, unless the op rewrites its slot. A value an instruction kills holds
-// no register and is never stored.
+// A value keeps a register only while it is live. A live value is worth its register until the
+// next place along its line it is worth it, one in the trace's own code before one only at an
+// edge leaving it. Before an op, its inputs go into its operands' registers, and each value live
+// after the op that the op would overwrite moves to a register the op leaves alone: one holding
+// nothing live, else the one holding the value worth least, which is let go, or the moved value
+// is let go if it is worth least itself. A window op runs at the `SKIP` whose code costs least.
+// An unflushed value let go is stored if its stack home is read ahead, unless the op rewrites its
+// slot. A value an instruction kills holds no register and is never stored.
 //
 // A block a trace goes on into is entered with the values the window holds at the jump into it
 // that the block wants, in their registers and forms. A trace's first block is entered so from
 // the window of the heaviest edge into it from a trace planned before it, the region's entry
-// from the window it is entered with. A loop's header also loads on the way in the values the
-// loop reads, and holds each in the form its next read wants. A block's entry has unflushed
+// from the window it is entered with. A loop's header holds those of the values the loop reads
+// that are worth most, loading on the way in those the window doesn't bring, and holds each in
+// the form its next read wants. A block's entry has unflushed
 // the slots it may be entered with written, a loop's header in those its back edges bring
 // written. Every other jump moves its window into its target's.
 
@@ -965,9 +967,9 @@ fn resolve<I: Copy + Eq>(holding: &[(Loc, I)], wants: &[(Loc, From<I>)], emits: 
     }
 }
 
-/// How much a value's register is worth after a point: its next use in its line's own code, else
-/// its next use at an edge leaving the line, else none; less is worth more.
-type Worth = (u8, (usize, usize));
+/// Where a value is next live, or next worth its register, after a point: in its line's own code,
+/// else at an edge leaving the line, else nowhere, and the place; less is sooner.
+type Next = (u8, (usize, usize));
 
 /// A jump to a block of the region, waiting for the block's entry to be known.
 struct Jumped {
@@ -1034,41 +1036,41 @@ impl<'a> Planner<'a> {
         if i < self.hots[b] { self.places[b].0 } else { self.traced.traces.len() + b }
     }
 
-    /// The worth of `value` on `line` from `place` on, by its next place of `own` in its line's
-    /// own code, else its next use at an edge leaving the line.
-    fn worth_by(&self, own: &HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>, value: u32, line: usize, place: (usize, usize)) -> Worth {
+    /// Where `value` on `line` is next from `place` on, by its next place of `own` in its line's own
+    /// code, else where it is next live at an edge leaving the line.
+    fn next_by(&self, own: &HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>, value: u32, line: usize, place: (usize, usize)) -> Next {
         let next = |at: &HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>| {
             let at = at.get(&(value, line))?;
             at.get(at.partition_point(|&p| p < place)).copied()
         };
-        match (next(own), next(&self.traced.hot.leaving)) {
+        match (next(own), next(&self.traced.hot.live_off)) {
             (Some(at), _) => (0, at),
             (None, Some(at)) => (1, at),
             (None, None) => (2, (usize::MAX, usize::MAX)),
         }
     }
 
-    /// The worth of `value` on `line` from `place` on, by its uses.
-    fn worth_from(&self, value: u32, line: usize, place: (usize, usize)) -> Worth {
-        self.worth_by(&self.traced.hot.uses, value, line, place)
+    /// Where `value` on `line` is next live from `place` on.
+    fn liveness_from(&self, value: u32, line: usize, place: (usize, usize)) -> Next {
+        self.next_by(&self.traced.hot.live, value, line, place)
     }
 
-    /// The worth of `value` after instruction `i` of block `b`, by its uses.
-    fn worth(&self, value: u32, b: usize, i: usize) -> Worth {
-        self.worth_from(value, self.line(b, i), (self.places[b].1, 2 * i + 1))
+    /// Where `value` is next live after instruction `i` of block `b`.
+    fn liveness(&self, value: u32, b: usize, i: usize) -> Next {
+        self.liveness_from(value, self.line(b, i), (self.places[b].1, 2 * i + 1))
     }
 
-    /// The rank of `value` after instruction `i` of block `b` among the values a register is given
-    /// up by: its worth by its reads.
-    fn rank(&self, value: u32, b: usize, i: usize) -> Worth {
-        self.worth_by(&self.traced.hot.reads, value, self.line(b, i), (self.places[b].1, 2 * i + 1))
+    /// The worth of `value` after instruction `i` of block `b`, which ranks the values a register
+    /// is given up by: where holding it in a register next saves a load.
+    fn worth(&self, value: u32, b: usize, i: usize) -> Next {
+        self.next_by(&self.traced.hot.worth, value, self.line(b, i), (self.places[b].1, 2 * i + 1))
     }
 
-    /// Whether anything uses the stack home of `value` from instruction `i` of block `b` on, along
-    /// its line. See Note [Window liveness].
-    fn home_used(&self, value: u32, b: usize, i: usize) -> bool {
-        let homes = self.traced.hot.homes.get(&(value, self.line(b, i)));
-        homes.and_then(|at| at.last()).is_some_and(|&last| last >= (self.places[b].1, 2 * i))
+    /// Whether anything reads the stack home of `value` from instruction `i` of block `b` on,
+    /// along its line. See Note [Window liveness].
+    fn home_read(&self, value: u32, b: usize, i: usize) -> bool {
+        let reads = self.traced.hot.home_reads.get(&(value, self.line(b, i)));
+        reads.and_then(|at| at.last()).is_some_and(|&last| last >= (self.places[b].1, 2 * i))
     }
 
     /// The form the next op reading `value` in one form along block `b`'s trace from its start
@@ -1079,11 +1081,11 @@ impl<'a> Planner<'a> {
         reads.get(reads.partition_point(|&(place, _)| place < (k, 0))).map(|&(_, unboxed)| unboxed)
     }
 
-    /// Whether block `b` wants `value`, which a slot holds at its start. See Note [Window
-    /// liveness].
+    /// Whether block `b` wants `value`, which a slot holds at its start: whether it is live there or
+    /// after along `b`'s trace. See Note [Window liveness].
     fn wants(&self, value: u32, b: usize) -> bool {
         let (t, k) = self.places[b];
-        self.worth_from(value, t, (k, 0)).0 < 2
+        self.liveness_from(value, t, (k, 0)).0 < 2
     }
 
     /// Whether the loops block `b` heads read `value` along them. See Note [Loops].
@@ -1102,10 +1104,10 @@ impl<'a> Planner<'a> {
         let mut held: SmallVec<[u32; WINDOW]> = SmallVec::new();
         // A loop's header holds the values the loop reads that are read soonest along its trace,
         // then those of the lowest slots, as many as the window has registers.
-        let mut reads: Vec<(Worth, usize, u32)> = Vec::new();
+        let mut reads: Vec<(Next, usize, u32)> = Vec::new();
         if header {
             let (t, k) = self.places[b];
-            reads = start.iter().filter(|&(_, &value)| self.loop_reads(value, b)).map(|(&slot, &value)| (self.worth_by(&self.traced.hot.reads, value, t, (k, 0)), slot, value)).collect();
+            reads = start.iter().filter(|&(_, &value)| self.loop_reads(value, b)).map(|(&slot, &value)| (self.next_by(&self.traced.hot.worth, value, t, (k, 0)), slot, value)).collect();
             reads.sort_unstable();
             let mut seen: SmallVec<[u32; WINDOW]> = SmallVec::new();
             reads.retain(|&(_, _, value)| !seen.contains(&value) && { seen.push(value); true });
@@ -1157,43 +1159,44 @@ impl<'a> Planner<'a> {
         entry
     }
 
-    /// A register for a value of rank `rank` after instruction `i` of block `b`, in the register
+    /// A register for a value worth `worth` after instruction `i` of block `b`, in the register
     /// window `want` will be, of those not in `taken`: one holding nothing, else one holding a
-    /// value nothing uses, else the one whose value ranks least, of those the one with the fewest
-    /// unflushed slots to store, if that ranks below `rank`; with no `rank`, whatever value it holds.
-    fn free(&self, want: &[Option<(u32, bool)>; WINDOW], window: &Contents, taken: &[usize], b: usize, i: usize, rank: Option<Worth>) -> Option<usize> {
-        let unused = |value: u32| self.worth(value, b, i).0 == 2;
+    /// value no longer live, else the one whose value is worth least, of those the one with the
+    /// fewest unflushed slots to store, if that is worth less than `worth`; with no `worth`,
+    /// whatever value it holds.
+    fn free(&self, want: &[Option<(u32, bool)>; WINDOW], window: &Contents, taken: &[usize], b: usize, i: usize, worth: Option<Next>) -> Option<usize> {
+        let unused = |value: u32| self.liveness(value, b, i).0 == 2;
         let key = |reg: usize| match want[reg] {
             None => (2, (0, (0, 0)), std::cmp::Reverse(0)),
-            Some((value, _)) => (u8::from(unused(value)), self.rank(value, b, i), std::cmp::Reverse(window.of(value).map_or(0, |named| named.unflushed))),
+            Some((value, _)) => (u8::from(unused(value)), self.worth(value, b, i), std::cmp::Reverse(window.of(value).map_or(0, |named| named.unflushed))),
         };
         let reg = (0..WINDOW).filter(|reg| !taken.contains(reg)).max_by_key(|&reg| (key(reg), std::cmp::Reverse(reg)))?;
-        match (want[reg], rank) {
+        match (want[reg], worth) {
             (None, _) | (_, None) => Some(reg),
-            (Some((value, _)), Some(rank)) => (unused(value) || self.rank(value, b, i) > rank).then_some(reg),
+            (Some((value, _)), Some(worth)) => (unused(value) || self.worth(value, b, i) > worth).then_some(reg),
         }
     }
 
     /// The code bringing `window`'s registers to `want` before instruction `i` of block `b` runs,
     /// its operands in `operands`, it overwriting `outputs` and rewriting `rewritten`: each value
-    /// used after it kept outside `outputs`, where it fits, and the unflushed values let go stored.
+    /// live after it kept outside `outputs`, where it fits, and the unflushed values let go stored.
     fn settle(&self, window: &mut Contents, mut want: [Option<(u32, bool)>; WINDOW], operands: &[usize], outputs: &[usize], rewritten: &Slots, b: usize, i: usize) -> SmallVec<[Emit; 16]> {
         let survives = |want: &[Option<(u32, bool)>; WINDOW], value: u32| (0..WINDOW).any(|reg| !outputs.contains(&reg) && want[reg].is_some_and(|(v, _)| v == value));
-        // The values used after it, by rank, then by the lowest slot naming them.
+        // The values live after it, those worth most first, then by the lowest slot naming them.
         let lowest = |value: u32| window.names(value).min().unwrap_or(usize::MAX);
-        let mut needed: SmallVec<[(Worth, usize, bool, u32); 2 * WINDOW]> = window.regs.iter().chain(want.iter()).flatten()
-            .filter(|&&(value, _)| self.worth(value, b, i).0 < 2)
-            .map(|&(value, unboxed)| (self.rank(value, b, i), lowest(value), unboxed, value))
+        let mut needed: SmallVec<[(Next, usize, bool, u32); 2 * WINDOW]> = window.regs.iter().chain(want.iter()).flatten()
+            .filter(|&&(value, _)| self.liveness(value, b, i).0 < 2)
+            .map(|&(value, unboxed)| (self.worth(value, b, i), lowest(value), unboxed, value))
             .collect();
         needed.sort_unstable();
         needed.dedup_by_key(|&mut (.., value)| value);
-        for (rank, _, unboxed, value) in needed {
-            if !survives(&want, value) && let Some(reg) = self.free(&want, window, operands, b, i, Some(rank)) {
+        for (worth, _, unboxed, value) in needed {
+            if !survives(&want, value) && let Some(reg) = self.free(&want, window, operands, b, i, Some(worth)) {
                 want[reg] = Some((value, unboxed));
             }
         }
         let mut emits = SmallVec::new();
-        // An unflushed value let go is stored if anything uses its stack home once this code has
+        // An unflushed value let go is stored if anything reads its stack home once this code has
         // run: a bailout before the op, which runs the op from the stack; or, unless the op rewrites
         // its slot, its bailout after it runs, or anything after it.
         let bails = self.input.blocks[b].insts[i].bails();
@@ -1202,7 +1205,7 @@ impl<'a> Planner<'a> {
             if survives(&want, value) {
                 continue;
             }
-            if !bails.before && (rewritten.contains(slot) || !bails.after && !self.home_used(value, b, i + 1)) {
+            if !bails.before && (rewritten.contains(slot) || !bails.after && !self.home_read(value, b, i + 1)) {
                 window.kill(slot);
                 continue;
             }
@@ -1270,7 +1273,7 @@ impl<'a> Planner<'a> {
 
     /// Instruction `i` of block `b`, an emitted op on `operands`: the code before it, its operands'
     /// registers, and where it leaves its outputs. Each input stays where a register holds it in
-    /// its form, else takes a free one; each output takes the register of an input not used after
+    /// its form, else takes a free one; each output takes the register of an input not live after
     /// it, else a free one.
     fn emitted_op(&self, window: &mut Contents, b: usize, i: usize, operands: &[Operand]) -> (SmallVec<[Emit; 16]>, At, Written) {
         let mut want = window.regs;
@@ -1288,7 +1291,7 @@ impl<'a> Planner<'a> {
                 }
             } else {
                 let spent = regs.iter().copied().zip(operands).find(|&(reg, input)| {
-                    input.access.reads() && !operands.iter().zip(&regs).any(|(other, &r)| r == reg && other.access.writes()) && self.worth(want[reg].expect("an input").0, b, i).0 == 2
+                    input.access.reads() && !operands.iter().zip(&regs).any(|(other, &r)| r == reg && other.access.writes()) && self.liveness(want[reg].expect("an input").0, b, i).0 == 2
                 });
                 match spent {
                     Some((reg, _)) => reg,
@@ -1990,7 +1993,7 @@ mod tests {
         assert_eq!(stores_of(&everything(&ran), 3) + snapshots.iter().map(|snapshot| stores_of(snapshot, 3)).sum::<usize>(), 0, "{allocation:?}");
     }
 
-    /// A value no longer in a register is stored only if something uses its stack home later: one
+    /// A value no longer in a register is stored only if something reads its stack home later: one
     /// whose slot the next block rewrites before it observes it isn't, though nothing in its own
     /// block rewrites it.
     #[test]
@@ -2050,7 +2053,7 @@ mod tests {
         }
     }
 
-    /// A block entered from several places holds at its entry only values used along its trace:
+    /// A block entered from several places holds at its entry only values live along its trace:
     /// no edge into it loads one that isn't.
     #[test]
     fn entry_windows_hold_only_wanted_values() {
@@ -2067,8 +2070,8 @@ mod tests {
         }
     }
 
-    /// When the window is full, a value used further along the trace keeps its register before
-    /// one used only on an edge leaving it, even if that edge comes sooner.
+    /// When the window is full, a value worth its register further along the trace keeps it before
+    /// one worth it only on an edge leaving it, even if that edge comes sooner.
     #[test]
     fn the_trace_comes_before_edges_leaving_it() {
         // 0 reads 0 to 7, filling the window, then makes 8, which needs a register; an edge to 2,
@@ -2176,7 +2179,7 @@ mod tests {
         let allocation = allocated(&input);
         let code: Vec<Emit> = allocation.blocks[..3].iter().flat_map(|block| block.insts.iter()).flat_map(|inst| inst.before.iter().chain(inst.out.first().into_iter().flatten())).copied().collect();
         assert_eq!((stores_of(&code, 0), loads(&code)), (0, 0), "{code:?}");
-        // As when 0 reads slot 0, loading it, and 2 uses it only by its jump to a block compiled
+        // As when 0 reads slot 0, loading it, and 2 needs it only at its jump to a block compiled
         // already, entered with it in a register.
         let mut compiled = Contents::default();
         compiled.regs[0] = Some((0, false));

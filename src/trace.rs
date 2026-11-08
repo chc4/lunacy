@@ -34,8 +34,8 @@ pub enum Event {
     Read(usize),
     /// A window write of the slot.
     Write(usize),
-    /// A write of the slot with a value nothing uses: the frame a return leaves above its caller's
-    /// top.
+    /// A write of the slot with a value that is never live: the frame a return leaves above its
+    /// caller's top.
     Kill(usize),
     /// A residual that clobbers the window or reads the stack.
     Flush,
@@ -287,19 +287,22 @@ impl Policy {
 
 // Note [Window liveness]
 // ~~~~~~~~~~~~~~~~~~~~~~
-// A value's uses along each line it is on are where keeping it in a register
-// pays: a read of a slot naming the value, which keeping it saves a load; a store
-// of the window, at an exit, a thunk or a flush, while a slot naming it may be
-// dirty, written since the last flush along some path, as the store reads it
-// from its register; an edge leaving its line into a block a slot naming it is
-// live into; and its line's jump into a cold path that uses it. The region's
-// entry may be entered with slots dirty, as the window of a thunk linked into it
-// has them (Note [Thunk stitching]). A loop's back edge uses the values it
-// brings its header written whose stack homes the header observes, so that
-// they are carried round dirty.
+// A value is live where the code needs it, from a register or from its stack
+// home: at a read of a slot naming it; at a store of the window, at an exit, a
+// thunk or a flush, while a slot naming it may be dirty, written since the last
+// flush along some path; at an edge leaving its line into a block a slot naming
+// it is live into; and at its line's jump into a cold path it is live along. The
+// region's entry may be entered with slots dirty, as the window of a thunk
+// linked into it has them (Note [Thunk stitching]).
 // A slot is live into a block if the value naming it at the block's start is
-// used there or after along its trace, so liveness crosses from one trace to
+// live there or after along its trace, so liveness crosses from one trace to
 // another only by the edges between them.
+//
+// A value is worth its register where holding it there saves a load: at a read
+// of a slot naming it, and at its line's jump into a cold path that reads it.
+// A loop's back edge reads the values it brings its header written whose stack
+// homes the header observes, so that they are carried round dirty. A value is
+// live wherever it is worth its register.
 //
 // A slot's stack home is observed from a block's start if something may read it
 // before the slot is written: a read of the slot, a store of the window, an op
@@ -308,17 +311,17 @@ impl Policy {
 // before anything sees the value, so the edge drops the value instead of storing
 // it.
 //
-// A value's stack home is used where a slot naming it is read, which reloads it
+// A value's stack home is read where a slot naming it is read, which reloads it
 // if no register holds it then; where the stack is read while a slot names it;
-// where a jump goes into a block observing a slot naming it; and
-// where its line jumps into a cold path that uses its home. A dirty value is
-// stored where it loses its register only with such a use ahead, so one whose
-// slots are rewritten before anything observes them is let go. A return writes
-// the slots above its caller's top with values nothing uses, the callee's dead
-// frame: no register holds them and nothing stores them.
+// where a jump goes into a block observing a slot naming it; and where its line
+// jumps into a cold path along which its home is read. A dirty value is stored
+// where it loses its register only with such a read ahead, so one whose slots
+// are rewritten before anything observes them is let go. A return writes the
+// slots above its caller's top with values that are never live, the callee's
+// dead frame: no register holds them and nothing stores them.
 
 /// What a region's traces do, from their dataflow: where each block's trace goes on, the values
-/// its slots name, and where each is used, written and observed. See Notes [Value numbering] and
+/// its slots name, and where each is live, worth a register, written and observed. See Notes [Value numbering] and
 /// [Window liveness].
 pub struct HotPath {
     /// The block each block goes on into along its trace.
@@ -336,23 +339,23 @@ pub struct HotPath {
     pub headers: Vec<bool>,
     /// The values the loops each header heads read along them. See Note [Loops].
     pub loop_reads: Vec<Vec<u32>>,
-    /// Each value's uses along each line it is on, by its number and the line, in order, as places
-    /// on the line: a block's place on it, and a half residual, `2 * r` before residual `r` and
-    /// `2 * r + 1` after it. A trace's line is the trace's index, and a block's cold path the count
-    /// of traces and the block's index. See Note [Window liveness].
-    pub uses: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
-    /// Each value's reads along each line it is on, as `uses` has them: the uses holding it in a
-    /// register saves a load for, which rank the values a register is given up by.
-    pub reads: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
-    /// Each value's uses at edges leaving each line it is on, as `uses` has them: into a block that
-    /// wants it, or into a block compiled already whose window holds it.
-    pub leaving: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
-    /// Where ops read each value along each line it is on in one form, as `uses` has them, and
+    /// Where each value is live along each line it is on, by its number and the line, in order, as
+    /// places on the line: a block's place on it, and a half residual, `2 * r` before residual `r`
+    /// and `2 * r + 1` after it. A trace's line is the trace's index, and a block's cold path the
+    /// count of traces and the block's index. See Note [Window liveness].
+    pub live: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
+    /// Where each value is worth its register along each line it is on, as `live` has them, which
+    /// rank the values a register is given up by. See Note [Window liveness].
+    pub worth: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
+    /// Where each value is live at edges leaving each line it is on, as `live` has them: into a
+    /// block it is live into, or into a block compiled already whose window holds it.
+    pub live_off: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
+    /// Where ops read each value along each line it is on in one form, as `live` has them, and
     /// whether unboxed.
     pub forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher>,
-    /// Where each value's stack home is used along each line it is on, as `uses` has them. See
+    /// Where each value's stack home is read along each line it is on, as `live` has them. See
     /// Note [Window liveness].
-    pub homes: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
+    pub home_reads: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
 }
 
 /// A run of events along which slots name values, one after another. See Note [Value numbering].
@@ -374,7 +377,7 @@ pub struct Number {
     pub last: usize,
     /// The value's number: the lowest of those it is one value with.
     pub value: u32,
-    /// Whether a kill begins it: nothing uses it.
+    /// Whether a kill begins it: it is never live.
     pub dead: bool,
 }
 
@@ -455,7 +458,7 @@ ascent::ascent! {
     relation events(BlockId, usize);
     relation read(BlockId, usize, usize);
     relation write(BlockId, usize, usize);
-    // The writes of values nothing uses.
+    // The writes of values that are never live.
     relation kill(BlockId, usize, usize);
     relation flush(BlockId, usize);
     relation jump(BlockId, usize, BlockId);
@@ -640,58 +643,59 @@ ascent::ascent! {
     relation entered_across(BlockId);
     entered_across(*t) <-- crossing(_, _, t);
     entered_across(*t) <-- last_jump(_, _, t);
-    // Where each value is used along a line it is on: where it is read there; where the window is
-    // stored while a slot naming it may be dirty; and where its line jumps into a cold path that
-    // uses it. Apart from those, where an edge leaves the line into a block that wants it, or into
-    // a block compiled already whose window holds a slot naming it. A block wants the value a slot
-    // names at its start if it is used there or after along the block's trace.
-    relation used(u32, Line, (usize, usize));
-    // Where each value is read along a line it is on, which holding it in a register saves a load
-    // for: where a slot naming it is read; where its line jumps into a cold path that reads it; and
-    // at a loop's header, below.
-    relation read_at(u32, Line, (usize, usize));
-    used(*value, *line, *at) <-- read_at(value, line, at);
-    relation used_off(u32, Line, (usize, usize));
+    // Where each value is live along a line it is on: where it is read there; where the window is
+    // stored while a slot naming it may be dirty; and where its line jumps into a cold path it is
+    // live along. Apart from those, where an edge leaves the line into a block it is live into, or
+    // into a block compiled already whose window holds a slot naming it. A block wants the value a
+    // slot names at its start if it is live there or after along the block's trace. See Note
+    // [Window liveness].
+    relation live_at(u32, Line, (usize, usize));
+    // Where each value is worth its register along a line it is on, which holding it there saves a
+    // load for: where a slot naming it is read; where its line jumps into a cold path that reads
+    // it; and at a loop's back edges, below.
+    relation worth_at(u32, Line, (usize, usize));
+    live_at(*value, *line, *at) <-- worth_at(value, line, at);
+    relation live_off(u32, Line, (usize, usize));
     // Where each value is read along a line it is on by an op taking it in one form, and whether
     // unboxed.
     relation read_in(BlockId, usize, usize, bool);
     relation read_form(u32, Line, (usize, usize), bool);
     read_form(*value, *line, (*k, *i), *unboxed) <-- read_in(b, i, slot, unboxed), span(line, b, k, lo, hi), if lo <= i && i < hi,
         run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to;
-    read_at(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+    worth_at(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to;
-    used(*value, *line, (*k, *i)) <-- dirty_at(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+    live_at(*value, *line, (*k, *i)) <-- dirty_at(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to, !born_dead(value);
-    // The slots whose values at the start of a block an edge from another trace enters are used
+    // The slots whose values at the start of a block an edge from another trace enters are live
     // there or after along its trace.
     relation live_into(BlockId, usize);
     live_into(*t, *slot) <-- entered_across(t), trace(tr, k, t), let line = Line::Trace(*tr), named(slot), let start = (*k, 0),
-        run(line, slot, from, to, value), if *from <= start && start <= *to, used(value, line, at), if *at >= start;
+        run(line, slot, from, to, value), if *from <= start && start <= *to, live_at(value, line, at), if *at >= start;
     live_into(*t, *slot) <-- entered_across(t), trace(tr, k, t), let line = Line::Trace(*tr), named(slot), let start = (*k, 0),
-        run(line, slot, from, to, value), if *from <= start && start <= *to, used_off(value, line, at), if *at >= start;
-    used_off(*value, *line, (*k, *i)) <-- crossing(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+        run(line, slot, from, to, value), if *from <= start && start <= *to, live_off(value, line, at), if *at >= start;
+    live_off(*value, *line, (*k, *i)) <-- crossing(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to;
-    used(*value, *line, (*k, *i)) <-- last_jump(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+    live_at(*value, *line, (*k, *i)) <-- last_jump(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to;
-    used_off(*value, *line, (*k, *i)) <-- exit(b, i, slots), for slot in slots.iter(), span(line, b, k, lo, hi), if lo <= i && i < hi,
+    live_off(*value, *line, (*k, *i)) <-- exit(b, i, slots), for slot in slots.iter(), span(line, b, k, lo, hi), if lo <= i && i < hi,
         run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to;
-    used(*value, line, (*k, *e)) <-- run(cold, _, from, _, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
-        used(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
-    read_at(*value, line, (*k, *e)) <-- run(cold, _, from, _, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
-        read_at(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
+    live_at(*value, line, (*k, *e)) <-- run(cold, _, from, _, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
+        live_at(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
+    worth_at(*value, line, (*k, *e)) <-- run(cold, _, from, _, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
+        worth_at(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
     // A value a trace's jump hands on into its next block, which starts the slot with a value of
-    // its own, is used and read at the jump, or used at an edge leaving the line, where that value
-    // is along the line after: the jump carries it on in its register.
-    used(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), _, new), used(new, line, later), if *later > *at,
+    // its own, is live and worth its register at the jump, or live at an edge leaving the line,
+    // where that value is along the line after: the jump carries it on in its register.
+    live_at(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), _, new), live_at(new, line, later), if *later > *at,
         run(line, slot, from, to, old), if *from <= *at && *at <= *to;
-    used_off(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), _, new), used_off(new, line, later), if *later > *at,
+    live_off(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), _, new), live_off(new, line, later), if *later > *at,
         run(line, slot, from, to, old), if *from <= *at && *at <= *to;
-    read_at(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), _, new), read_at(new, line, later), if *later > *at,
+    worth_at(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), _, new), worth_at(new, line, later), if *later > *at,
         run(line, slot, from, to, old), if *from <= *at && *at <= *to;
     // A loop's back edge reads the values it may bring its header written whose stack homes the
     // header may observe, from the header's entry window, so that it carries them dirty and the
     // edges into the loop pay for them instead.
-    read_at(*value, *line, (*k, *i)) <-- back(b, h), jump(b, i, h), observed(h, seen), dirty_end(b, written), span(line, b, k, lo, hi),
+    worth_at(*value, *line, (*k, *i)) <-- back(b, h), jump(b, i, h), observed(h, seen), dirty_end(b, written), span(line, b, k, lo, hi),
         if lo <= i && i < hi, for slot in written.iter(), if seen.contains(slot), run(line, slot, from, to, value),
         if *from <= (*k, *i) && (*k, *i) <= *to;
     // Where along its block's trace each back edge leaves it: at its jump, or at the jump into its
@@ -702,28 +706,28 @@ ascent::ascent! {
     // The values each loop reads along its back edges' traces, which its header holds. See Note
     // [Loops].
     relation loop_read(BlockId, u32);
-    loop_read(*h, *value) <-- back_at(h, t, at), trace(th, kh, h), if th == t && (*kh, 0) <= *at, read_at(value, Line::Trace(*t), r),
+    loop_read(*h, *value) <-- back_at(h, t, at), trace(th, kh, h), if th == t && (*kh, 0) <= *at, worth_at(value, Line::Trace(*t), r),
         if (*kh, 0) <= *r && *r <= *at;
-    loop_read(*h, *value) <-- back_at(h, t, at), trace(th, kh, h), if th != t || (*kh, 0) > *at, read_at(value, Line::Trace(*th), r),
+    loop_read(*h, *value) <-- back_at(h, t, at), trace(th, kh, h), if th != t || (*kh, 0) > *at, worth_at(value, Line::Trace(*th), r),
         if *r >= (*kh, 0);
-    loop_read(*h, *ours) <-- back_at(h, t, at), trace(th, kh, h), if th != t || (*kh, 0) > *at, read_at(value, Line::Trace(*t), r), if *r <= *at,
+    loop_read(*h, *ours) <-- back_at(h, t, at), trace(th, kh, h), if th != t || (*kh, 0) > *at, worth_at(value, Line::Trace(*t), r), if *r <= *at,
         run(Line::Trace(*t), slot, (0, 0), _, value), observed(h, seen), if seen.contains(*slot), let start = (*kh, 0),
         run(Line::Trace(*th), slot, f, l, ours), if *f <= start && start <= *l;
 
-    // The values a kill begins, which nothing uses.
+    // The values a kill begins, which are never live.
     relation born_dead(u32);
     born_dead(*value) <-- kill(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi, let at = (*k, *i),
         begins(line, slot, from, value), if *from == at;
-    // Where each value's stack home is used along a line it is on. See Note [Window liveness].
-    relation home_used(u32, Line, (usize, usize));
-    home_used(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
+    // Where each value's stack home is read along a line it is on. See Note [Window liveness].
+    relation home_read(u32, Line, (usize, usize));
+    home_read(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to;
-    home_used(*value, *line, (*k, *i)) <-- reads_stack(b, i), span(line, b, k, lo, hi), if lo <= i && i < hi, named(slot),
+    home_read(*value, *line, (*k, *i)) <-- reads_stack(b, i), span(line, b, k, lo, hi), if lo <= i && i < hi, named(slot),
         run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to, !born_dead(value);
-    home_used(*value, *line, (*k, *i)) <-- jump(b, i, t), observed(t, seen), span(line, b, k, lo, hi), if lo <= i && i < hi,
+    home_read(*value, *line, (*k, *i)) <-- jump(b, i, t), observed(t, seen), span(line, b, k, lo, hi), if lo <= i && i < hi,
         named(slot), if seen.contains(*slot), run(line, slot, from, to, value), if *from <= (*k, *i) && (*k, *i) <= *to;
-    home_used(*value, line, (*k, *e)) <-- run(cold, _, from, _, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
-        home_used(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
+    home_read(*value, line, (*k, *e)) <-- run(cold, _, from, _, value), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
+        home_read(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
 }
 
 // The values a window or emitted op makes that the residual after it along its line reads, which
@@ -949,7 +953,7 @@ impl Region {
         for block in &mut numbers {
             block.sort_unstable_by_key(|number| (number.slot, number.start));
         }
-        // Each value's uses along each line it is on.
+        // Each value's places along each line it is on.
         let placed = |facts: &[(u32, Line, (usize, usize))]| {
             let mut places: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher> = HashMap::default();
             for &(value, line, at) in facts {
@@ -961,7 +965,7 @@ impl Region {
             }
             places
         };
-        let (uses, reads, leaving, homes) = (placed(&program.used), placed(&program.read_at), placed(&program.used_off), placed(&program.home_used));
+        let (live, worth, live_off, home_reads) = (placed(&program.live_at), placed(&program.worth_at), placed(&program.live_off), placed(&program.home_read));
         let mut forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher> = HashMap::default();
         for &(value, line, at, unboxed) in &program.read_form {
             forms.entry((first_of[&value], line_of(&line))).or_default().push((at, unboxed));
@@ -984,7 +988,7 @@ impl Region {
         }
         let stale = by_block(&program.dirty_start);
         let observed = by_block(&program.observed);
-        HotPath { next, jumps, numbers, stale, observed, headers, loop_reads, uses, reads, leaving, forms, homes }
+        HotPath { next, jumps, numbers, stale, observed, headers, loop_reads, live, worth, live_off, forms, home_reads }
     }
 
     /// The indices of `traces` in the order they are planned: the hottest first, by their hottest
@@ -1205,7 +1209,7 @@ pub(crate) mod tests {
     }
 
     /// A trace's last jump, into the block it would go on into, is the trace's own code: a value
-    /// that block wants is used there along the trace, not at an edge leaving it.
+    /// that block wants is live there along the trace, not at an edge leaving it.
     #[test]
     fn a_traces_last_jump_is_its_own() {
         // 0 -> 1 -> 2 and back to 1, which reads 5.
@@ -1215,8 +1219,8 @@ pub(crate) mod tests {
         let hot = r.hot_path(&traces, &Slots::default());
         let value = hot.numbers[2].iter().find(|number| number.slot == 5 && number.start == 0).expect("a value").value;
         let jump = (2, before(1));
-        assert!(hot.uses[&(value, 0)].contains(&jump), "{:?}", hot.uses[&(value, 0)]);
-        assert!(hot.leaving.get(&(value, 0)).is_none_or(|at| !at.contains(&jump)));
+        assert!(hot.live[&(value, 0)].contains(&jump), "{:?}", hot.live[&(value, 0)]);
+        assert!(hot.live_off.get(&(value, 0)).is_none_or(|at| !at.contains(&jump)));
     }
 
     /// A block after another in its trace is entered with the values the other's slots name as it
