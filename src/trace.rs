@@ -448,6 +448,46 @@ impl Lattice for Slots {
 
 ascent::ascent! {
     #![measure_rule_times]
+    /// The slots that may be written since the last flush at each block's start, along any edge
+    /// into it, or into a loop's header along its back edges alone: every other edge into a header
+    /// stores the rest. See Notes [Window liveness] and [Loops].
+    struct DirtyProgram;
+
+    relation edge(BlockId, BlockId);
+    relation events(BlockId, usize);
+    relation write(BlockId, usize, usize);
+    relation kill(BlockId, usize, usize);
+    relation flush(BlockId, usize);
+    relation back(BlockId, BlockId);
+    relation header(BlockId);
+    relation entering(BlockId, Slots);
+
+    // The slots a block leaves written after its last flush. A slot whose last write is a kill
+    // leaves the block dead, not written.
+    relation final_flush(BlockId, usize);
+    final_flush(*b, f) <-- flush(b, _), agg f = max(i) in flush(b, i);
+    relation last_write_at(BlockId, usize, usize);
+    last_write_at(*b, *slot, last) <-- write(b, _, slot), agg last = max(i) in write(b, i, slot);
+    lattice killed_at_end(BlockId, Slots);
+    killed_at_end(*b, Slots::default()) <-- events(b, _);
+    killed_at_end(*b, Slots::of(*slot)) <-- last_write_at(b, slot, last), kill(b, last, slot);
+    lattice written_after_flush(BlockId, Slots);
+    written_after_flush(*b, Slots::of(*slot)) <-- last_write_at(b, slot, last), !kill(b, last, slot), final_flush(b, f), if last > f;
+    written_after_flush(*b, Slots::of(*slot)) <-- last_write_at(b, slot, last), !kill(b, last, slot), !final_flush(b, _);
+
+    // An edge brings its target what its block writes after its last flush and, without one, what
+    // the block is entered with but doesn't kill last.
+    relation enters(BlockId, BlockId);
+    enters(*b, *n) <-- edge(b, n), !header(n);
+    enters(*b, *h) <-- back(b, h);
+    lattice dirty_start(BlockId, Slots);
+    dirty_start(*b, *slots) <-- entering(b, slots), !header(b);
+    dirty_start(*n, *slots) <-- enters(b, n), written_after_flush(b, slots);
+    dirty_start(*n, slots.without(killed)) <-- enters(b, n), dirty_start(b, slots), !final_flush(b, _), killed_at_end(b, killed);
+}
+
+ascent::ascent! {
+    #![measure_rule_times]
     /// What a region's traces do, over the blocks' events by their index. See Notes [Value
     /// numbering] and [Window liveness].
     struct HotPathProgram;
@@ -474,19 +514,6 @@ ascent::ascent! {
     // A block goes on at its last jump into the block it goes on into.
     relation end(BlockId, usize);
     end(*b, e) <-- step(b, n), agg e = max(i) in jump(b, i, n);
-    // The slots a block leaves written after its last flush. A slot whose last write is a kill
-    // leaves the block dead, not written.
-    relation final_flush(BlockId, usize);
-    final_flush(*b, f) <-- flush(b, _), agg f = max(i) in flush(b, i);
-    relation last_write_at(BlockId, usize, usize);
-    last_write_at(*b, *slot, last) <-- writes_slot(b, slot), agg last = max(i) in write(b, i, slot);
-    lattice killed_at_end(BlockId, Slots);
-    killed_at_end(*b, Slots::default()) <-- events(b, _);
-    killed_at_end(*b, Slots::of(*slot)) <-- last_write_at(b, slot, last), kill(b, last, slot);
-    lattice written_after_flush(BlockId, Slots);
-    written_after_flush(*b, Slots::of(*slot)) <-- last_write_at(b, slot, last), !kill(b, last, slot), final_flush(b, f), if last > f;
-    written_after_flush(*b, Slots::of(*slot)) <-- last_write_at(b, slot, last), !kill(b, last, slot), !final_flush(b, _);
-
     // The values each block's slots name. See Note [Value numbering].
     relation copy(BlockId, usize, usize, usize);
     relation class(BlockId, usize, u32);
@@ -580,24 +607,13 @@ ascent::ascent! {
         run(line, slot, g, m, theirs), if *g <= at && at <= *m;
     value(*output, *first) <-- joined(output, input), value(input, first);
     value(*input, *first) <-- joined(output, input), value(output, first);
-    // The slots that may be written since the last flush at each block's start, along any edge
-    // into it. See Note [Window liveness].
-    lattice dirty_end(BlockId, Slots);
-    dirty_end(*b, *slots) <-- written_after_flush(b, slots);
-    dirty_end(*b, slots.without(killed)) <-- dirty_start(b, slots), !final_flush(b, _), killed_at_end(b, killed);
     // The region's loops, by their back edges from latch to header. See Note [Loops].
     relation back(BlockId, BlockId);
     relation header(BlockId);
-    header(*h) <-- back(_, h);
-    // A loop's header is entered written only with what its back edges bring: every other edge
-    // into it stores the rest.
-    lattice dirty_reaching(BlockId, Slots);
-    dirty_reaching(*n, *slots) <-- edge(b, n, _), !header(n), dirty_end(b, slots);
-    dirty_reaching(*h, *slots) <-- back(b, h), dirty_end(b, slots);
     relation entering(BlockId, Slots);
-    dirty_reaching(*b, *slots) <-- entering(b, slots), !header(b);
-    lattice dirty_start(BlockId, Slots);
-    dirty_start(*b, *slots) <-- dirty_reaching(b, slots);
+    // The slots that may be written since the last flush at each block's start, as `DirtyProgram`
+    // finds them.
+    relation dirty_start(BlockId, Slots);
 
     // The slots whose stack homes may be read from each block's start before they are written.
     // See Note [Window liveness].
@@ -889,12 +905,26 @@ impl Region {
             program.way_on.extend(self.way_on(last).map(|s| (id(last), id(s))));
         }
         program.back.extend(self.back.iter().map(|&(latch, header)| (id(latch), id(header))));
+        program.header.extend(self.back.iter().map(|&(_, header)| (id(header),)));
         program.entering.push((id(0), *entering));
         program.entry.push((id(0),));
+        let mut dirty = DirtyProgram::default();
+        dirty.edge.extend(program.edge.iter().map(|&(b, n, _)| (b, n)));
+        dirty.events = program.events.clone();
+        dirty.write = program.write.clone();
+        dirty.kill = program.kill.clone();
+        dirty.flush = program.flush.clone();
+        dirty.back = program.back.clone();
+        dirty.header = program.header.clone();
+        dirty.entering = program.entering.clone();
+        dirty.run();
+        #[cfg(feature = "ascent_profiling")]
+        eprintln!("ascent rule times DirtyProgram\n{}{}", dirty.scc_times_summary(), dirty.relation_sizes_summary());
+        program.dirty_start = dirty.dirty_start;
         NEXT_VALUE.with(|next| next.set(0));
         program.run();
         #[cfg(feature = "ascent_profiling")]
-        eprintln!("ascent rule times\n{}{}", program.scc_times_summary(), program.relation_sizes_summary());
+        eprintln!("ascent rule times HotPathProgram\n{}{}", program.scc_times_summary(), program.relation_sizes_summary());
         assert_eq!(NEXT_VALUE.with(Cell::get) as usize, program.begins.len(), "a value numbered more than once");
         let by_block = |facts: &[(BlockId, Slots)]| {
             let mut sets = vec![Slots::default(); n];
