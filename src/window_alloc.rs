@@ -1092,14 +1092,26 @@ impl<'a> Planner<'a> {
     }
 
     /// Block `b`'s entry window, from the window `from` that brings it: the values `from` holds
-    /// that `b` wants, or for a loop's header, that the loop reads; in their registers, in their
-    /// forms if `b` goes on along a trace and isn't a loop's header. See Note [Window allocation].
+    /// that `b` wants; for a loop's header, the values the loop reads worth most holding, those
+    /// `from` brings in their registers and the rest loaded. Each is in its form if `b` goes on
+    /// along a trace and isn't a loop's header. See Note [Window allocation].
     fn entry(&self, from: &Contents, b: usize, continues: bool) -> Contents {
         let start: BTreeMap<usize, u32> = self.traced.hot.numbers[b].iter().filter(|number| number.start == 0).map(|number| (number.slot, number.value)).collect();
         let header = self.traced.hot.headers[b];
         let mut entry = Contents::default();
         let mut held: SmallVec<[u32; WINDOW]> = SmallVec::new();
-        let kept = |value: u32| if header { self.loop_reads(value, b) } else { self.wants(value, b) };
+        // A loop's header holds the values the loop reads that are read soonest along its trace,
+        // then those of the lowest slots, as many as the window has registers.
+        let mut reads: Vec<(Worth, usize, u32)> = Vec::new();
+        if header {
+            let (t, k) = self.places[b];
+            reads = start.iter().filter(|&(_, &value)| self.loop_reads(value, b)).map(|(&slot, &value)| (self.worth_by(&self.traced.hot.reads, value, t, (k, 0)), slot, value)).collect();
+            reads.sort_unstable();
+            let mut seen: SmallVec<[u32; WINDOW]> = SmallVec::new();
+            reads.retain(|&(_, _, value)| !seen.contains(&value) && { seen.push(value); true });
+            reads.truncate(WINDOW);
+        }
+        let kept = |value: u32| if header { reads.iter().any(|&(_, _, read)| read == value) } else { self.wants(value, b) };
         // A register whose value two of `b`'s slots start with values of their own for keeps the
         // first, and the others are split into registers of their own on the way in, as they are
         // in a register already.
@@ -1124,19 +1136,12 @@ impl<'a> Planner<'a> {
             entry.regs[reg] = Some(value);
         }
         held.retain(|value| entry.regs.iter().flatten().any(|&(held, _)| held == *value));
-        if header {
-            // The values the loop reads that the window doesn't bring, loaded on the way in, those
-            // read soonest first, then those of the lowest slots.
-            let (t, k) = self.places[b];
-            let mut loaded: Vec<(Worth, usize, u32)> = start.iter().filter(|&(_, &value)| !held.contains(&value) && self.loop_reads(value, b)).map(|(&slot, &value)| (self.worth_by(&self.traced.hot.reads, value, t, (k, 0)), slot, value)).collect();
-            loaded.sort_unstable();
-            let mut seen: SmallVec<[u32; WINDOW]> = SmallVec::new();
-            loaded.retain(|&(_, _, value)| !seen.contains(&value) && { seen.push(value); true });
-            let free: SmallVec<[usize; WINDOW]> = (0..WINDOW).filter(|&reg| entry.regs[reg].is_none()).collect();
-            for (reg, (_, _, value)) in free.into_iter().zip(loaded) {
-                entry.regs[reg] = Some((value, self.next_form(value, b).unwrap_or(false)));
-                held.push(value);
-            }
+        // The values the header holds that the window doesn't bring are loaded on the way in.
+        let loaded: SmallVec<[u32; WINDOW]> = reads.iter().map(|&(_, _, value)| value).filter(|value| !held.contains(value)).collect();
+        let free: SmallVec<[usize; WINDOW]> = (0..WINDOW).filter(|&reg| entry.regs[reg].is_none()).collect();
+        for (reg, value) in free.into_iter().zip(loaded) {
+            entry.regs[reg] = Some((value, self.next_form(value, b).unwrap_or(false)));
+            held.push(value);
         }
         let written = self.traced.hot.stale[b];
         let observed = self.traced.hot.observed[b];

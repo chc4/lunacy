@@ -250,10 +250,12 @@ impl Policy {
 // nothing, and every other edge into the header stores the rest once, rather
 // than the loop on every way round. The header holds the values read along each
 // back edge's trace up to where the edge leaves it. On the header's own trace
-// those are read from the header's start. On another trace they are read from
-// the trace's start, where a value the trace starts with stands for the value
-// its slot names at the header's start, if the header observes the slot: one it
-// doesn't is dead there, and no edge into the header need bring it.
+// those are read from the header's start. A back edge on another trace is
+// reached along the header's trace from its start and then along the edge's
+// own trace from that trace's start: there, a value the trace starts with
+// stands for the value its slot names at the header's start, if the header
+// observes the slot. One it doesn't is dead there, and no edge into the header
+// need bring it.
 // A loop's header is exposed to other regions as the region's entry is (Note
 // [Exposed blocks]).
 
@@ -292,9 +294,9 @@ impl Policy {
 // from its register; an edge leaving its line into a block a slot naming it is
 // live into; and its line's jump into a cold path that uses it. The region's
 // entry may be entered with slots dirty, as the window of a thunk linked into it
-// has them (Note [Thunk stitching]). A loop's header uses the values its back
-// edges bring written whose stack homes it observes, so that they are carried
-// round dirty.
+// has them (Note [Thunk stitching]). A loop's back edge uses the values it
+// brings its header written whose stack homes the header observes, so that
+// they are carried round dirty.
 // A slot is live into a block if the value naming it at the block's start is
 // used there or after along its trace, so liveness crosses from one trace to
 // another only by the edges between them.
@@ -674,11 +676,12 @@ ascent::ascent! {
         run(line, slot, from, to, old), if *from <= *at && *at <= *to;
     read_at(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), _, new), read_at(new, line, later), if *later > *at,
         run(line, slot, from, to, old), if *from <= *at && *at <= *to;
-    // A loop's header is entered with the values its back edges bring written that it may observe,
-    // so that the back edges carry them dirty, and the edges into the loop pay for them instead:
-    // its back edges read them from its entry window.
-    read_at(*value, line, (*k, 0)) <-- header(h), trace(t, k, h), let line = Line::Trace(*t), dirty_start(h, written), observed(h, seen),
-        for slot in written.iter(), if seen.contains(slot), let start = (*k, 0), run(line, slot, from, to, value), if *from <= start && start <= *to;
+    // A loop's back edge reads the values it may bring its header written whose stack homes the
+    // header may observe, from the header's entry window, so that it carries them dirty and the
+    // edges into the loop pay for them instead.
+    read_at(*value, *line, (*k, *i)) <-- back(b, h), jump(b, i, h), observed(h, seen), dirty_end(b, written), span(line, b, k, lo, hi),
+        if lo <= i && i < hi, for slot in written.iter(), if seen.contains(slot), run(line, slot, from, to, value),
+        if *from <= (*k, *i) && (*k, *i) <= *to;
     // Where along its block's trace each back edge leaves it: at its jump, or at the jump into its
     // block's cold path, where the cold path's reads are.
     relation back_at(BlockId, usize, (usize, usize));
@@ -689,6 +692,8 @@ ascent::ascent! {
     relation loop_read(BlockId, u32);
     loop_read(*h, *value) <-- back_at(h, t, at), trace(th, kh, h), if th == t && (*kh, 0) <= *at, read_at(value, Line::Trace(*t), r),
         if (*kh, 0) <= *r && *r <= *at;
+    loop_read(*h, *value) <-- back_at(h, t, at), trace(th, kh, h), if th != t || (*kh, 0) > *at, read_at(value, Line::Trace(*th), r),
+        if *r >= (*kh, 0);
     loop_read(*h, *ours) <-- back_at(h, t, at), trace(th, kh, h), if th != t || (*kh, 0) > *at, read_at(value, Line::Trace(*t), r), if *r <= *at,
         run(Line::Trace(*t), slot, (0, 0), _, value), observed(h, seen), if seen.contains(*slot), let start = (*kh, 0),
         run(Line::Trace(*th), slot, f, l, ours), if *f <= start && start <= *l;
@@ -1154,17 +1159,21 @@ pub(crate) mod tests {
     }
 
     /// A loop's header holds what the loop reads along each of its back edges' traces: on its own
-    /// trace from its start, on another from that trace's start, as the slot naming it there names
-    /// a value at the header's start.
+    /// trace from its start up to the back edge; for a back edge on another trace, along its own
+    /// trace from its start, and along the other from that trace's start, as the slot naming it
+    /// there names a value at the header's start.
     #[test]
     fn a_loop_header_holds_what_its_back_edges_traces_read() {
         let start = |hot: &HotPath, b: usize, slot: usize| hot.numbers[b].iter().find(|number| number.slot == slot && number.start == 0).expect("a value").value;
-        // 0 -> 1 -> 3, and the colder 1 -> 2, a trace of its own, which reads 4 and back to 1.
+        // 0 -> 1 -> 3, which reads 5 and 7, and the colder 1 -> 2, a trace of its own, which reads 4
+        // and back to 1.
         let r = region(&[&[E(1)], &[R(5), E(2), E(3)], &[R(4), W(6), E(1)], &[R(7)]], &[(2, 500)]);
         let traces = r.traces(Policy::Unidirectional);
         assert_eq!(traces, vec![vec![0, 1, 3], vec![2]]);
         let hot = r.hot_path(&traces, &Slots::default());
-        assert_eq!(hot.loop_reads[1], vec![start(&hot, 1, 4)]);
+        let mut reads = vec![start(&hot, 1, 4), start(&hot, 1, 5), start(&hot, 1, 7)];
+        reads.sort_unstable();
+        assert_eq!(hot.loop_reads[1], reads);
         // 0 -> 1 -> 2 -> 3, 2 back to 1: 1 and 2 read 5 and 4 before the back edge, 3 reads 7 after.
         let r = region(&[&[E(1)], &[R(5), E(2)], &[R(4), E(1), E(3)], &[R(7)]], &[]);
         let traces = r.traces(Policy::Unidirectional);
