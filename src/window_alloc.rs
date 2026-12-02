@@ -978,8 +978,7 @@ type Next = (u8, (usize, usize));
 type Places = HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>;
 
 /// Where each value the window holds in a register or an instruction reads is next live, and
-/// next worth its register, after the instruction: the planner asks for the same values many
-/// times while it plans the instruction.
+/// next worth its register, after the instruction, which its planning asks again and again.
 struct Ahead(SmallVec<[(u32, Next, Next); 2 * WINDOW]>);
 
 impl Ahead {
@@ -996,6 +995,12 @@ impl Ahead {
         self.of(value).1
     }
 }
+
+/// The places of each value along a line that a trace's pass hasn't passed yet, where it is live
+/// in the line's own code, live at an edge leaving it and worth its register, by the value and line
+/// and the place last asked about: the pass drops the places it passes from their fronts.
+#[derive(Default)]
+struct Cursors<'a>(Vec<(u32, usize, (usize, usize), [&'a [(usize, usize)]; 3])>);
 
 /// A jump to a block of the region, waiting for the block's entry to be known.
 struct Jumped {
@@ -1101,49 +1106,51 @@ impl<'a> Planner<'a> {
         if i < self.hots[b] { self.places[b].0 } else { self.traced.traces.len() + b }
     }
 
-    /// Where a value is next from `place` on, by its soonest place of `own` in its line's own code,
-    /// else of `off` at an edge leaving the line, each in order.
-    fn next_by(own: &[&[(usize, usize)]], off: &[&[(usize, usize)]], place: (usize, usize)) -> Next {
-        let next = |of: &[&[(usize, usize)]]| of.iter().filter_map(|at| at.get(at.partition_point(|&p| p < place)).copied()).min();
-        match (next(own), next(off)) {
+    /// Where a value is next, from its next place in its line's own code, else its next at an edge
+    /// leaving the line.
+    fn soonest(own: Option<(usize, usize)>, off: Option<(usize, usize)>) -> Next {
+        match (own, off) {
             (Some(at), _) => (0, at),
             (None, Some(at)) => (1, at),
             (None, None) => (2, (usize::MAX, usize::MAX)),
         }
     }
 
-    /// Where `value` on `line` is next live from `place` on.
-    fn liveness_from(&self, value: u32, line: usize, place: (usize, usize)) -> Next {
-        let hot = &self.traced.hot;
-        Self::next_by(&[hot.live.get(value, line)], &[hot.live_off.get(value, line)], place)
-    }
-
-    /// Where `value` is next live after instruction `i` of block `b`.
-    fn liveness(&self, value: u32, b: usize, i: usize) -> Next {
-        self.liveness_from(value, self.line(b, i), (self.places[b].1, 2 * i + 1))
-    }
-
-    /// The worth of `value` on `line` from `place` on, which ranks the values a register is given
-    /// up by: where holding it in a register next saves a load.
-    fn worth_from(&self, value: u32, line: usize, place: (usize, usize)) -> Next {
-        let hot = &self.traced.hot;
-        let [own, off] = self.entered.each_ref().map(|at| at.get(&(value, line)).map_or(&[][..], Vec::as_slice));
-        Self::next_by(&[hot.worth.get(value, line), own], &[hot.live_off.get(value, line), off], place)
-    }
-
-    /// The worth of `value` after instruction `i` of block `b`.
-    fn worth(&self, value: u32, b: usize, i: usize) -> Next {
-        self.worth_from(value, self.line(b, i), (self.places[b].1, 2 * i + 1))
+    /// Where `value` on `line` is next live and next worth its register from `place` on: its next
+    /// places from `cursors`, which it moves up to `place`, and its next at a jump into a block
+    /// whose entry is planned. The worth ranks the values a register is given up by.
+    fn looked(&self, cursors: &mut Cursors<'a>, value: u32, line: usize, place: (usize, usize)) -> (Next, Next) {
+        let hot: &'a HotPath = &self.traced.hot;
+        let cursor = match cursors.0.iter().position(|&(held, on, ..)| held == value && on == line) {
+            Some(cursor) => cursor,
+            None => {
+                cursors.0.push((value, line, place, [hot.live.get(value, line), hot.live_off.get(value, line), hot.worth.get(value, line)]));
+                cursors.0.len() - 1
+            }
+        };
+        let (_, _, last, at) = &mut cursors.0[cursor];
+        assert!(*last <= place, "the planner reads {value}'s places along line {line} out of order: {place:?} after {last:?}");
+        *last = place;
+        let [live, off, worth] = at.each_mut().map(|places| {
+            while places.first().is_some_and(|&p| p < place) {
+                *places = &places[1..];
+            }
+            places.first().copied()
+        });
+        let [own_entered, off_entered] = self.entered.each_ref().map(|at| at.get(&(value, line)).and_then(|at| at.get(at.partition_point(|&p| p < place)).copied()));
+        (Self::soonest(live, off), Self::soonest(worth.into_iter().chain(own_entered).min(), off.into_iter().chain(off_entered).min()))
     }
 
     /// Where the values `window` holds in registers and those instruction `i` of block `b` reads
     /// from `operands` are next live and next worth their registers after it.
-    fn ahead(&self, window: &Contents, operands: &[Operand], b: usize, i: usize) -> Ahead {
+    fn ahead(&self, window: &Contents, operands: &[Operand], b: usize, i: usize, cursors: &mut Cursors<'a>) -> Ahead {
+        let (line, place) = (self.line(b, i), (self.places[b].1, 2 * i + 1));
         let mut ahead = Ahead(SmallVec::new());
         let read = operands.iter().filter(|operand| operand.access.reads()).map(|operand| window.value(operand.slot).expect("an input's value"));
         for value in window.regs.iter().flatten().map(|&(value, _)| value).chain(read) {
             if !ahead.0.iter().any(|&(held, ..)| held == value) {
-                ahead.0.push((value, self.liveness(value, b, i), self.worth(value, b, i)));
+                let (live, worth) = self.looked(cursors, value, line, place);
+                ahead.0.push((value, live, worth));
             }
         }
         ahead
@@ -1163,39 +1170,41 @@ impl<'a> Planner<'a> {
         reads.get(reads.partition_point(|&(place, _)| place < (k, 0))).map(|&(_, unboxed)| unboxed)
     }
 
-    /// Whether block `b` wants `value`, which a slot holds at its start: whether it is live there or
-    /// after along `b`'s trace. See Note [Window liveness].
-    fn wants(&self, value: u32, b: usize) -> bool {
-        let (t, k) = self.places[b];
-        self.liveness_from(value, t, (k, 0)).0 < 2
-    }
-
     /// Whether the loops block `b` heads read `value` along them. See Note [Loops].
     fn loop_reads(&self, value: u32, b: usize) -> bool {
         self.traced.hot.loop_reads[b].binary_search(&value).is_ok()
     }
 
     /// Block `b`'s entry window, from the window `from` that brings it: the values `from` holds
-    /// that `b` wants; for a loop's header, the values the loop reads worth most holding, those
-    /// `from` brings in their registers and the rest loaded. Each is in its form if `b` goes on
-    /// along a trace and isn't a loop's header. See Note [Window allocation].
-    fn entry(&self, from: &Contents, b: usize, continues: bool) -> Contents {
+    /// that `b` wants, those live at its start or after along its trace; for a loop's header, the
+    /// values the loop reads worth most holding, those `from` brings in their registers and the rest
+    /// loaded. Each is in its form if `b` goes on along a trace and isn't a loop's header. See Note
+    /// [Window allocation].
+    fn entry(&self, from: &Contents, b: usize, continues: bool, cursors: &mut Cursors<'a>) -> Contents {
         let start: BTreeMap<usize, u32> = self.traced.hot.numbers[b].iter().filter(|number| number.start == 0).map(|number| (number.slot, number.value)).collect();
         let header = self.traced.hot.headers[b];
+        let (t, k) = self.places[b];
+        let mut looked: Vec<(u32, Next, Next)> = Vec::new();
+        for &value in start.values() {
+            if !looked.iter().any(|&(held, ..)| held == value) {
+                let (live, worth) = self.looked(cursors, value, t, (k, 0));
+                looked.push((value, live, worth));
+            }
+        }
+        let of = |value: u32| looked.iter().find(|&&(held, ..)| held == value).map(|&(_, live, worth)| (live, worth)).expect("a value a slot holds at the block's start");
         let mut entry = Contents::default();
         let mut held: SmallVec<[u32; WINDOW]> = SmallVec::new();
         // A loop's header holds the values the loop reads that are read soonest along its trace,
         // then those of the lowest slots, as many as the window has registers.
         let mut reads: Vec<(Next, usize, u32)> = Vec::new();
         if header {
-            let (t, k) = self.places[b];
-            reads = start.iter().filter(|&(_, &value)| self.loop_reads(value, b)).map(|(&slot, &value)| (self.worth_from(value, t, (k, 0)), slot, value)).collect();
+            reads = start.iter().filter(|&(_, &value)| self.loop_reads(value, b)).map(|(&slot, &value)| (of(value).1, slot, value)).collect();
             reads.sort_unstable();
             let mut seen: SmallVec<[u32; WINDOW]> = SmallVec::new();
             reads.retain(|&(_, _, value)| !seen.contains(&value) && { seen.push(value); true });
             reads.truncate(WINDOW);
         }
-        let kept = |value: u32| if header { reads.iter().any(|&(_, _, read)| read == value) } else { self.wants(value, b) };
+        let kept = |value: u32| if header { reads.iter().any(|&(_, _, read)| read == value) } else { of(value).0.0 < 2 };
         // A register whose value two of `b`'s slots start with values of their own for keeps the
         // first, and the others are split into registers of their own on the way in, as they are
         // in a register already.
@@ -1314,7 +1323,7 @@ impl<'a> Planner<'a> {
 
     /// Instruction `i` of block `b`, a window op on `operands` at one of `skips`: the code before
     /// it, where it runs, and where it leaves its outputs.
-    fn window_op(&self, window: &mut Contents, b: usize, i: usize, operands: &[Operand], skips: &[usize], copy: bool, stack: &Stack) -> (SmallVec<[Emit; 16]>, At, Written) {
+    fn window_op(&self, window: &mut Contents, b: usize, i: usize, operands: &[Operand], skips: &[usize], copy: bool, stack: &Stack, cursors: &mut Cursors<'a>) -> (SmallVec<[Emit; 16]>, At, Written) {
         let mut emits = SmallVec::new();
         // Its stack homes current for it. See Note [Window memory].
         for slot in stack.reads.iter().filter(|&slot| window.is_unflushed(slot)).collect::<SmallVec<[usize; WINDOW]>>() {
@@ -1323,7 +1332,7 @@ impl<'a> Planner<'a> {
         }
         let mut rewritten = Slots::default();
         operands.iter().filter(|operand| operand.access.writes()).for_each(|operand| rewritten.insert(operand.slot));
-        let ahead = self.ahead(window, operands, b, i);
+        let ahead = self.ahead(window, operands, b, i, cursors);
         if copy {
             // A copy renames: its output holds its input's value, which a register must hold.
             let input = operands[0];
@@ -1358,8 +1367,8 @@ impl<'a> Planner<'a> {
     /// registers, and where it leaves its outputs. Each input stays where a register holds it in
     /// its form, else takes a free one; each output takes the register of an input not live after
     /// it, else a free one.
-    fn emitted_op(&self, window: &mut Contents, b: usize, i: usize, operands: &[Operand]) -> (SmallVec<[Emit; 16]>, At, Written) {
-        let ahead = self.ahead(window, operands, b, i);
+    fn emitted_op(&self, window: &mut Contents, b: usize, i: usize, operands: &[Operand], cursors: &mut Cursors<'a>) -> (SmallVec<[Emit; 16]>, At, Written) {
+        let ahead = self.ahead(window, operands, b, i, cursors);
         let mut want = window.regs;
         let mut regs: SmallVec<[usize; WINDOW]> = SmallVec::new();
         for operand in operands.iter() {
@@ -1395,7 +1404,7 @@ impl<'a> Planner<'a> {
     /// Block `b`'s allocation, entered with `entry`, its jumps to blocks of the region, and its
     /// bailing instructions' snapshots. The window's symbol table takes each value numbering run of
     /// the block as the instruction it starts in runs.
-    fn block(&self, b: usize, entry: &Contents) -> (BlockOut, Vec<Jumped>, Vec<((usize, usize), SmallVec<[Emit; WINDOW]>)>) {
+    fn block(&self, b: usize, entry: &Contents, cursors: &mut Cursors<'a>) -> (BlockOut, Vec<Jumped>, Vec<((usize, usize), SmallVec<[Emit; WINDOW]>)>) {
         let mut runs: Vec<&Number> = self.traced.hot.numbers[b].iter().filter(|number| number.start > 0).collect();
         runs.sort_unstable_by_key(|number| (number.start, number.slot));
         let mut runs = runs.into_iter().peekable();
@@ -1414,9 +1423,9 @@ impl<'a> Planner<'a> {
             let (before, at, written) = match &inst.kind {
                 Kind::Window { operands, skips, copy, stack: memory } => {
                     stack = memory.writes;
-                    self.window_op(&mut window, b, i, operands, skips, *copy, memory)
+                    self.window_op(&mut window, b, i, operands, skips, *copy, memory, cursors)
                 }
-                Kind::Emitted { operands } => self.emitted_op(&mut window, b, i, operands),
+                Kind::Emitted { operands } => self.emitted_op(&mut window, b, i, operands, cursors),
                 &Kind::Guard(slot) => {
                     let value = window.value(slot).expect("a guarded slot's value");
                     (SmallVec::new(), At::Guard(window.holding(value, false)), Written::default())
@@ -1484,24 +1493,25 @@ pub fn allocate(traced: &Traced) -> Allocation {
     let mut waiting = Vec::new();
     let mut snapshots = BTreeMap::new();
     for trace in &traced.traces {
+        let mut cursors = Cursors::default();
         for (k, &b) in trace.iter().enumerate() {
             let entry = match k {
                 0 => {
                     let hint = if b == 0 { input.entered.clone() } else { hints[b].take().map(|(_, window)| window).unwrap_or_default() };
-                    let entry = planner.entry(&hint, b, false);
+                    let entry = planner.entry(&hint, b, false, &mut cursors);
                     planner.planned(b, &entry);
                     entry
                 }
                 _ => entries[b].clone().expect("a block entered by the jump of the one before it in its trace"),
             };
             entries[b] = Some(entry.clone());
-            let (out, jumped, snapped) = planner.block(b, &entry);
+            let (out, jumped, snapped) = planner.block(b, &entry, &mut cursors);
             snapshots.extend(snapped);
             for jump in jumped {
                 let to = jump.to;
                 // The trace goes on by the jump to its next block that ends its line.
                 if trace.get(k + 1) == Some(&to) && jump.at + 1 == planner.hots[b] {
-                    let entry = planner.entry(&jump.window, to, true);
+                    let entry = planner.entry(&jump.window, to, true, &mut cursors);
                     planner.planned(to, &entry);
                     entries[to] = Some(entry);
                 } else if entries[to].is_none() {
