@@ -24,6 +24,8 @@ CAP := "prlimit --as=" + MEM_CAP
 TIMED := "flock " + BENCH_LOCK + " taskset -c " + CPU + " " + CAP
 # A sampled command holds the lock and is under the memory cap.
 SAMPLED := "flock " + BENCH_LOCK + " " + CAP
+# The event perf samples. Instructions count the same however loaded the machine is.
+PERF_EVENT := "cycles"
 # The prefix of a build, test or other run that loads the machine without
 # measuring: the lock shared, so that any number run together, but none while a
 # timed or sampled run holds it, nor one while they do. It is under the memory cap too, and
@@ -154,7 +156,7 @@ profile-golden name freq='997' build='release':
         *) echo "build is release or debug, not {{build}}"; exit 1 ;;
     esac
     bin=$({{SHARED}} cargo test $flags --test golden_tests --no-run --message-format=json | jq -r 'select(.reason == "compiler-artifact" and .target.name == "golden_tests" and .executable != null) | .executable')
-    LUNACY_GOLDEN={{name}} {{SAMPLED}} perf record -F {{freq}} --call-graph $graph -g -o working/perf-golden-{{name}}.data -- $bin test_golden > /dev/null 2>&1 || true
+    LUNACY_GOLDEN={{name}} {{SAMPLED}} perf record -e {{PERF_EVENT}} -F {{freq}} --call-graph $graph -g -o working/perf-golden-{{name}}.data -- $bin test_golden > /dev/null 2>&1 || true
     perf report -i working/perf-golden-{{name}}.data --no-children -g none --sort sym --stdio 2>/dev/null | grep '%' | head -n 30
 
 # `trace-golden` of this checkout's lua_tests/<name>.lua at revision `ref`, from
@@ -820,14 +822,14 @@ flamegraph benchmark times='10' ref='' freq='997' features='unsafe perf':
     # `-Z build-std`, which `cargo flamegraph` takes from the environment.
     export CARGO_UNSTABLE_BUILD_STD=core,std,panic_abort
     if [ -z "{{ref}}" ]; then
-        (cd working && {{SAMPLED}} cargo flamegraph -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "{{features}}" --bin bench -- {{benchmark}}.bin {{times}})
+        (cd working && {{SAMPLED}} cargo flamegraph --no-inline -c "record -e {{PERF_EVENT}} -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "{{features}}" --bin bench -- {{benchmark}}.bin {{times}})
         firefox -new-tab working/flamegraph.svg || true
     else
         dir=target/compare/{{ref}}
         just _compare-worktree {{ref}}
         bin=$(realpath working/{{benchmark}}.bin)
         svg=$(realpath working)/flamegraph-{{ref}}.svg
-        (cd $dir && {{SAMPLED}} cargo flamegraph -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "{{features}}" --bin bench -o $svg -- $bin {{times}})
+        (cd $dir && {{SAMPLED}} cargo flamegraph --no-inline -c "record -e {{PERF_EVENT}} -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "{{features}}" --bin bench -o $svg -- $bin {{times}})
     fi
 
 # Each of `profiles` (perf.data files, as `flamegraph` records them) by what spent its cycles
@@ -858,9 +860,9 @@ flamegraph-vs ref benchmark times='10' freq='997' top='25':
     bin=$(realpath working/{{benchmark}}.bin)
     dir=target/compare/{{ref}}
     just _compare-worktree {{ref}}
-    (cd $dir && {{SAMPLED}} cargo flamegraph -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "unsafe perf" --bin bench -o $here/flamegraph-{{benchmark}}-{{ref}}.svg -- $bin {{times}})
+    (cd $dir && {{SAMPLED}} cargo flamegraph --no-inline -c "record -e {{PERF_EVENT}} -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "unsafe perf" --bin bench -o $here/flamegraph-{{benchmark}}-{{ref}}.svg -- $bin {{times}})
     mv $dir/perf.data working/perf-{{benchmark}}-{{ref}}.data
-    (cd working && {{SAMPLED}} cargo flamegraph -c "record -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "unsafe perf" --bin bench -o flamegraph-{{benchmark}}.svg -- {{benchmark}}.bin {{times}})
+    (cd working && {{SAMPLED}} cargo flamegraph --no-inline -c "record -e {{PERF_EVENT}} -F {{freq}} --call-graph fp -g" --profile flamegraph --no-default-features --features "unsafe perf" --bin bench -o flamegraph-{{benchmark}}.svg -- {{benchmark}}.bin {{times}})
     mv working/perf.data working/perf-{{benchmark}}.data
     # `head` closing the pipe early isn't a failure.
     set +o pipefail
@@ -886,7 +888,7 @@ flamegraphs freq='19997' *runs:
         benchmark=${run%:*}; times=${run#*:}
         just _luac $benchmark
         # A run that fails is left out, and said so.
-        if ! (cd working && {{SAMPLED}} perf record -F {{freq}} --call-graph fp -g -o perf-$benchmark-$times.data -- ../target/flamegraph/bench $benchmark.bin $times > /dev/null); then
+        if ! (cd working && {{SAMPLED}} perf record -e {{PERF_EVENT}} -F {{freq}} --call-graph fp -g -o perf-$benchmark-$times.data -- ../target/flamegraph/bench $benchmark.bin $times > /dev/null); then
             echo "skipped $benchmark $times: the run failed"
             continue
         fi
