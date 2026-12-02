@@ -977,6 +977,26 @@ type Next = (u8, (usize, usize));
 /// Places along lines by value and line, as `HotPath::live` has them.
 type Places = HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>;
 
+/// Where each value the window holds in a register or an instruction reads is next live, and
+/// next worth its register, after the instruction: the planner asks for the same values many
+/// times while it plans the instruction.
+struct Ahead(SmallVec<[(u32, Next, Next); 2 * WINDOW]>);
+
+impl Ahead {
+    fn of(&self, value: u32) -> (Next, Next) {
+        let &(_, live, worth) = self.0.iter().find(|&&(held, ..)| held == value).expect("a value the window holds or the instruction reads");
+        (live, worth)
+    }
+
+    fn liveness(&self, value: u32) -> Next {
+        self.of(value).0
+    }
+
+    fn worth(&self, value: u32) -> Next {
+        self.of(value).1
+    }
+}
+
 /// A jump to a block of the region, waiting for the block's entry to be known.
 struct Jumped {
     at: usize,
@@ -1119,6 +1139,19 @@ impl<'a> Planner<'a> {
         self.worth_from(value, self.line(b, i), (self.places[b].1, 2 * i + 1))
     }
 
+    /// Where the values `window` holds in registers and those instruction `i` of block `b` reads
+    /// from `operands` are next live and next worth their registers after it.
+    fn ahead(&self, window: &Contents, operands: &[Operand], b: usize, i: usize) -> Ahead {
+        let mut ahead = Ahead(SmallVec::new());
+        let read = operands.iter().filter(|operand| operand.access.reads()).map(|operand| window.value(operand.slot).expect("an input's value"));
+        for value in window.regs.iter().flatten().map(|&(value, _)| value).chain(read) {
+            if !ahead.0.iter().any(|&(held, ..)| held == value) {
+                ahead.0.push((value, self.liveness(value, b, i), self.worth(value, b, i)));
+            }
+        }
+        ahead
+    }
+
     /// Whether anything reads the stack home of `value` from instruction `i` of block `b` on,
     /// along its line. See Note [Window liveness].
     fn home_read(&self, value: u32, b: usize, i: usize) -> bool {
@@ -1211,39 +1244,39 @@ impl<'a> Planner<'a> {
         entry
     }
 
-    /// A register for a value worth `worth` after instruction `i` of block `b`, in the register
-    /// window `want` will be, of those not in `taken`: one holding nothing, else one holding a
+    /// A register for a value worth `worth` after an instruction, in the register window `want`
+    /// will be, of those not in `taken`, by what `ahead` says of the instruction: one holding nothing, else one holding a
     /// value no longer live, else the one whose value is worth least, of those the one with the
     /// fewest unflushed slots to store, if that is worth less than `worth`; with no `worth`,
     /// whatever value it holds.
-    fn free(&self, want: &[Option<(u32, bool)>; WINDOW], window: &Contents, taken: &[usize], b: usize, i: usize, worth: Option<Next>) -> Option<usize> {
-        let unused = |value: u32| self.liveness(value, b, i).0 == 2;
+    fn free(&self, want: &[Option<(u32, bool)>; WINDOW], window: &Contents, taken: &[usize], ahead: &Ahead, worth: Option<Next>) -> Option<usize> {
+        let unused = |value: u32| ahead.liveness(value).0 == 2;
         let key = |reg: usize| match want[reg] {
             None => (2, (0, (0, 0)), std::cmp::Reverse(0)),
-            Some((value, _)) => (u8::from(unused(value)), self.worth(value, b, i), std::cmp::Reverse(window.of(value).map_or(0, |named| named.unflushed))),
+            Some((value, _)) => (u8::from(unused(value)), ahead.worth(value), std::cmp::Reverse(window.of(value).map_or(0, |named| named.unflushed))),
         };
         let reg = (0..WINDOW).filter(|reg| !taken.contains(reg)).max_by_key(|&reg| (key(reg), std::cmp::Reverse(reg)))?;
         match (want[reg], worth) {
             (None, _) | (_, None) => Some(reg),
-            (Some((value, _)), Some(worth)) => (unused(value) || self.worth(value, b, i) > worth).then_some(reg),
+            (Some((value, _)), Some(worth)) => (unused(value) || ahead.worth(value) > worth).then_some(reg),
         }
     }
 
     /// The code bringing `window`'s registers to `want` before instruction `i` of block `b` runs,
     /// its operands in `operands`, it overwriting `outputs` and rewriting `rewritten`: each value
     /// live after it kept outside `outputs`, where it fits, and the unflushed values let go stored.
-    fn settle(&self, window: &mut Contents, mut want: [Option<(u32, bool)>; WINDOW], operands: &[usize], outputs: &[usize], rewritten: &Slots, b: usize, i: usize) -> SmallVec<[Emit; 16]> {
+    fn settle(&self, window: &mut Contents, mut want: [Option<(u32, bool)>; WINDOW], operands: &[usize], outputs: &[usize], rewritten: &Slots, ahead: &Ahead, b: usize, i: usize) -> SmallVec<[Emit; 16]> {
         let survives = |want: &[Option<(u32, bool)>; WINDOW], value: u32| (0..WINDOW).any(|reg| !outputs.contains(&reg) && want[reg].is_some_and(|(v, _)| v == value));
         // The values live after it, those worth most first, then by the lowest slot naming them.
         let lowest = |value: u32| window.names(value).min().unwrap_or(usize::MAX);
         let mut needed: SmallVec<[(Next, usize, bool, u32); 2 * WINDOW]> = window.regs.iter().chain(want.iter()).flatten()
-            .filter(|&&(value, _)| self.liveness(value, b, i).0 < 2)
-            .map(|&(value, unboxed)| (self.worth(value, b, i), lowest(value), unboxed, value))
+            .filter(|&&(value, _)| ahead.liveness(value).0 < 2)
+            .map(|&(value, unboxed)| (ahead.worth(value), lowest(value), unboxed, value))
             .collect();
         needed.sort_unstable();
         needed.dedup_by_key(|&mut (.., value)| value);
         for (worth, _, unboxed, value) in needed {
-            if !survives(&want, value) && let Some(reg) = self.free(&want, window, operands, b, i, Some(worth)) {
+            if !survives(&want, value) && let Some(reg) = self.free(&want, window, operands, ahead, Some(worth)) {
                 want[reg] = Some((value, unboxed));
             }
         }
@@ -1293,15 +1326,16 @@ impl<'a> Planner<'a> {
         }
         let mut rewritten = Slots::default();
         operands.iter().filter(|operand| operand.access.writes()).for_each(|operand| rewritten.insert(operand.slot));
+        let ahead = self.ahead(window, operands, b, i);
         if copy {
             // A copy renames: its output holds its input's value, which a register must hold.
             let input = operands[0];
             let value = window.value(input.slot).expect("a copy's input's value");
             if window.holding(value, input.unboxed).is_none() {
                 let mut want = window.regs;
-                let reg = self.free(&want, window, &[], b, i, None).expect("a register");
+                let reg = self.free(&want, window, &[], &ahead, None).expect("a register");
                 want[reg] = Some((value, input.unboxed));
-                emits.extend(self.settle(window, want, &[reg], &[], &Slots::default(), b, i));
+                emits.extend(self.settle(window, want, &[reg], &[], &Slots::default(), &ahead, b, i));
             }
             return (emits, At::Renamed, Written { unflushed: Slots::of(operands[1].slot), outputs: SmallVec::new() });
         }
@@ -1313,7 +1347,7 @@ impl<'a> Planner<'a> {
             }
             let outputs: SmallVec<[usize; WINDOW]> = operands.iter().zip(&run).filter(|(operand, _)| operand.access.writes()).map(|(_, &reg)| reg).collect();
             let mut tried = window.clone();
-            let emits = self.settle(&mut tried, want, &run, &outputs, &rewritten, b, i);
+            let emits = self.settle(&mut tried, want, &run, &outputs, &rewritten, &ahead, b, i);
             (cost(&emits), skip, emits, tried, run)
         };
         let (_, skip, code, settled, run) = skips.iter().map(|&skip| placed(skip)).min_by_key(|&(cost, skip, ..)| (cost, skip)).expect("a window op with a SKIP");
@@ -1328,6 +1362,7 @@ impl<'a> Planner<'a> {
     /// its form, else takes a free one; each output takes the register of an input not live after
     /// it, else a free one.
     fn emitted_op(&self, window: &mut Contents, b: usize, i: usize, operands: &[Operand]) -> (SmallVec<[Emit; 16]>, At, Written) {
+        let ahead = self.ahead(window, operands, b, i);
         let mut want = window.regs;
         let mut regs: SmallVec<[usize; WINDOW]> = SmallVec::new();
         for operand in operands.iter() {
@@ -1336,18 +1371,18 @@ impl<'a> Planner<'a> {
                 match (0..WINDOW).find(|&reg| want[reg] == Some((value, operand.unboxed))) {
                     Some(reg) => reg,
                     None => {
-                        let reg = self.free(&want, window, &regs, b, i, None).expect("a register for an input");
+                        let reg = self.free(&want, window, &regs, &ahead, None).expect("a register for an input");
                         want[reg] = Some((value, operand.unboxed));
                         reg
                     }
                 }
             } else {
                 let spent = regs.iter().copied().zip(operands).find(|&(reg, input)| {
-                    input.access.reads() && !operands.iter().zip(&regs).any(|(other, &r)| r == reg && other.access.writes()) && self.liveness(want[reg].expect("an input").0, b, i).0 == 2
+                    input.access.reads() && !operands.iter().zip(&regs).any(|(other, &r)| r == reg && other.access.writes()) && ahead.liveness(want[reg].expect("an input").0).0 == 2
                 });
                 match spent {
                     Some((reg, _)) => reg,
-                    None => self.free(&want, window, &regs, b, i, None).expect("a register for an output"),
+                    None => self.free(&want, window, &regs, &ahead, None).expect("a register for an output"),
                 }
             };
             regs.push(reg);
@@ -1355,7 +1390,7 @@ impl<'a> Planner<'a> {
         let outputs: SmallVec<[usize; WINDOW]> = operands.iter().zip(&regs).filter(|(operand, _)| operand.access.writes()).map(|(_, &reg)| reg).collect();
         let mut rewritten = Slots::default();
         operands.iter().filter(|operand| operand.access.writes()).for_each(|operand| rewritten.insert(operand.slot));
-        let emits = self.settle(window, want, &regs, &outputs, &rewritten, b, i);
+        let emits = self.settle(window, want, &regs, &outputs, &rewritten, &ahead, b, i);
         let outputs = operands.iter().zip(&regs).filter(|(operand, _)| operand.access.writes()).map(|(operand, &reg)| (reg, operand.slot, operand.unboxed)).collect();
         (emits, At::Registers(regs), Written { unflushed: rewritten, outputs })
     }
