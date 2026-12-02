@@ -319,6 +319,39 @@ impl Policy {
 // slots above its caller's top with values that are never live, the callee's
 // dead frame: no register holds them and nothing stores them.
 
+/// Items by value and line, each value's items on a line in order: a sorted run of them per value
+/// and line, found by its key.
+#[derive(Debug, Clone)]
+pub struct Grouped<T> {
+    keys: Vec<(u32, usize)>,
+    starts: Vec<usize>,
+    items: Vec<T>,
+}
+
+impl<T: Ord> Grouped<T> {
+    fn new(mut facts: Vec<((u32, usize), T)>) -> Self {
+        facts.sort_unstable();
+        facts.dedup();
+        let (mut keys, mut starts, mut items) = (Vec::new(), Vec::new(), Vec::with_capacity(facts.len()));
+        for (key, item) in facts {
+            if keys.last() != Some(&key) {
+                keys.push(key);
+                starts.push(items.len());
+            }
+            items.push(item);
+        }
+        Grouped { keys, starts, items }
+    }
+
+    /// The items of `value` on `line`, in order.
+    pub fn get(&self, value: u32, line: usize) -> &[T] {
+        match self.keys.binary_search(&(value, line)) {
+            Ok(group) => &self.items[self.starts[group]..self.starts.get(group + 1).copied().unwrap_or(self.items.len())],
+            Err(_) => &[],
+        }
+    }
+}
+
 /// What a region's traces do, from their dataflow: where each block's trace goes on, the values
 /// its slots name, and where each is live, worth a register, written and observed. See Notes [Value numbering] and
 /// [Window liveness].
@@ -344,19 +377,19 @@ pub struct HotPath {
     /// places on the line: a block's place on it, and a half residual, `2 * r` before residual `r`
     /// and `2 * r + 1` after it. A trace's line is the trace's index, and a block's cold path the
     /// count of traces and the block's index. See Note [Window liveness].
-    pub live: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
+    pub live: Grouped<(usize, usize)>,
     /// Where each value is worth its register along each line it is on, as `live` has them, which
     /// rank the values a register is given up by. See Note [Window liveness].
-    pub worth: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
+    pub worth: Grouped<(usize, usize)>,
     /// Where each value is live at edges leaving each line it is on, as `live` has them: into a
     /// block it is live into, or into a block compiled already whose window holds it.
-    pub live_off: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
+    pub live_off: Grouped<(usize, usize)>,
     /// Where ops read each value along each line it is on in one form, as `live` has them, and
     /// whether unboxed.
-    pub forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher>,
-    /// The last place along each line it is on that each value's stack home is read, as `live`
-    /// has places. See Note [Window liveness].
-    pub home_reads: HashMap<(u32, usize), (usize, usize), FxBuildHasher>,
+    pub forms: Grouped<((usize, usize), bool)>,
+    /// Where along each line it is on each value's stack home is read last, as `live` has
+    /// places: the last of the value's items. See Note [Window liveness].
+    pub home_reads: Grouped<(usize, usize)>,
 }
 
 /// A run of events along which slots name values, one after another. See Note [Value numbering].
@@ -966,13 +999,19 @@ impl Region {
         // starts, and values joined into one are known by the lowest of their numbers.
         let mut begun: Vec<(usize, usize, (usize, usize), u32)> = program.begins.iter().map(|&(line, slot, from, value)| (line_of(&line), slot, from, value)).collect();
         begun.sort_unstable();
-        let place: HashMap<u32, u32, FxBuildHasher> = begun.iter().enumerate().map(|(n, &(.., value))| (value, n as u32)).collect();
-        let mut lowest: HashMap<u32, u32, FxBuildHasher> = HashMap::default();
-        for &(value, Dual(first)) in &program.value {
-            let entry = lowest.entry(first).or_insert(u32::MAX);
-            *entry = (*entry).min(place[&value]);
+        // fresh() numbers the values from 0 up, so tables over them are vectors.
+        let mut place = vec![u32::MAX; begun.len()];
+        for (n, &(.., value)) in begun.iter().enumerate() {
+            place[value as usize] = n as u32;
         }
-        let first_of: HashMap<u32, u32, FxBuildHasher> = program.value.iter().map(|&(value, Dual(first))| (value, lowest[&first])).collect();
+        let mut lowest = vec![u32::MAX; begun.len()];
+        for &(value, Dual(first)) in &program.value {
+            lowest[first as usize] = lowest[first as usize].min(place[value as usize]);
+        }
+        let mut first_of = vec![u32::MAX; begun.len()];
+        for &(value, Dual(first)) in &program.value {
+            first_of[value as usize] = lowest[first as usize];
+        }
         let dead: HashSet<u32, FxBuildHasher> = program.born_dead.iter().map(|&(value,)| value).collect();
         // Each value's part in each block of its line it reaches.
         let mut spans: HashMap<(Line, usize), (BlockId, usize, usize), FxBuildHasher> = HashMap::default();
@@ -988,7 +1027,7 @@ impl Region {
                 let last = if to.0 == k { to.1 } else { hi - 1 };
                 if start <= last {
                     assert!(runs.insert((b, slot, start)), "a run of {slot}'s positions with two values");
-                    numbers[index[&b]].push(Number { slot, start, last, value: first_of[&value], dead: dead.contains(&value) });
+                    numbers[index[&b]].push(Number { slot, start, last, value: first_of[value as usize], dead: dead.contains(&value) });
                 }
             }
         }
@@ -996,38 +1035,16 @@ impl Region {
             block.sort_unstable_by_key(|number| (number.slot, number.start));
         }
         // Each value's places along each line it is on.
-        let placed = |facts: &[(u32, Line, (usize, usize))]| {
-            let mut places: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher> = HashMap::default();
-            for &(value, line, at) in facts {
-                places.entry((first_of[&value], line_of(&line))).or_default().push(at);
-            }
-            for at in places.values_mut() {
-                at.sort_unstable();
-                at.dedup();
-            }
-            places
-        };
-        let (live, worth, live_off) = (placed(&program.live_at), placed(&program.worth_at), placed(&program.live_off));
-        let mut home_reads: HashMap<(u32, usize), (usize, usize), FxBuildHasher> = HashMap::default();
-        for &(value, line, at) in &program.home_read {
-            let last = home_reads.entry((first_of[&value], line_of(&line))).or_insert(at);
-            *last = (*last).max(at);
-        }
-        let mut forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher> = HashMap::default();
-        for &(value, line, at, unboxed) in &program.read_form {
-            forms.entry((first_of[&value], line_of(&line))).or_default().push((at, unboxed));
-        }
-        for at in forms.values_mut() {
-            at.sort_unstable();
-            at.dedup();
-        }
+        let placed = |facts: &[(u32, Line, (usize, usize))]| Grouped::new(facts.iter().map(|&(value, line, at)| ((first_of[value as usize], line_of(&line)), at)).collect());
+        let (live, worth, live_off, home_reads) = (placed(&program.live_at), placed(&program.worth_at), placed(&program.live_off), placed(&program.home_read));
+        let forms = Grouped::new(program.read_form.iter().map(|&(value, line, at, unboxed)| ((first_of[value as usize], line_of(&line)), (at, unboxed))).collect());
         let mut headers = vec![false; n];
         for &(h,) in &program.header {
             headers[index[&h]] = true;
         }
         let mut loop_reads = vec![Vec::new(); n];
         for &(h, value) in &program.loop_read {
-            loop_reads[index[&h]].push(first_of[&value]);
+            loop_reads[index[&h]].push(first_of[value as usize]);
         }
         for reads in &mut loop_reads {
             reads.sort_unstable();
@@ -1266,8 +1283,8 @@ pub(crate) mod tests {
         let hot = r.hot_path(&traces, &Slots::default());
         let value = hot.numbers[2].iter().find(|number| number.slot == 5 && number.start == 0).expect("a value").value;
         let jump = (2, before(1));
-        assert!(hot.live[&(value, 0)].contains(&jump), "{:?}", hot.live[&(value, 0)]);
-        assert!(hot.live_off.get(&(value, 0)).is_none_or(|at| !at.contains(&jump)));
+        assert!(hot.live.get(value, 0).contains(&jump), "{:?}", hot.live.get(value, 0));
+        assert!(!hot.live_off.get(value, 0).contains(&jump));
     }
 
     /// A block after another in its trace is entered with the values the other's slots name as it

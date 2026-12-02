@@ -974,7 +974,7 @@ fn resolve<I: Copy + Eq>(holding: &[(Loc, I)], wants: &[(Loc, From<I>)], emits: 
 /// else at an edge leaving the line, else nowhere, and the place; less is sooner.
 type Next = (u8, (usize, usize));
 
-/// Places along lines by value and line, as `HotPath::live` has them.
+/// Places along lines by value and line, as `HotPath::live` has them, which the planner adds to.
 type Places = HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>;
 
 /// Where each value the window holds in a register or an instruction reads is next live, and
@@ -1101,15 +1101,10 @@ impl<'a> Planner<'a> {
         if i < self.hots[b] { self.places[b].0 } else { self.traced.traces.len() + b }
     }
 
-    /// Where `value` on `line` is next from `place` on, by its soonest next place of `own` in its
-    /// line's own code, else of `off` at an edge leaving the line.
-    fn next_by(&self, own: &[&Places], off: &[&Places], value: u32, line: usize, place: (usize, usize)) -> Next {
-        let next = |of: &[&Places]| {
-            of.iter().filter_map(|at| {
-                let at = at.get(&(value, line))?;
-                at.get(at.partition_point(|&p| p < place)).copied()
-            }).min()
-        };
+    /// Where a value is next from `place` on, by its soonest place of `own` in its line's own code,
+    /// else of `off` at an edge leaving the line, each in order.
+    fn next_by(own: &[&[(usize, usize)]], off: &[&[(usize, usize)]], place: (usize, usize)) -> Next {
+        let next = |of: &[&[(usize, usize)]]| of.iter().filter_map(|at| at.get(at.partition_point(|&p| p < place)).copied()).min();
         match (next(own), next(off)) {
             (Some(at), _) => (0, at),
             (None, Some(at)) => (1, at),
@@ -1119,7 +1114,8 @@ impl<'a> Planner<'a> {
 
     /// Where `value` on `line` is next live from `place` on.
     fn liveness_from(&self, value: u32, line: usize, place: (usize, usize)) -> Next {
-        self.next_by(&[&self.traced.hot.live], &[&self.traced.hot.live_off], value, line, place)
+        let hot = &self.traced.hot;
+        Self::next_by(&[hot.live.get(value, line)], &[hot.live_off.get(value, line)], place)
     }
 
     /// Where `value` is next live after instruction `i` of block `b`.
@@ -1130,8 +1126,9 @@ impl<'a> Planner<'a> {
     /// The worth of `value` on `line` from `place` on, which ranks the values a register is given
     /// up by: where holding it in a register next saves a load.
     fn worth_from(&self, value: u32, line: usize, place: (usize, usize)) -> Next {
-        let [own, off] = &self.entered;
-        self.next_by(&[&self.traced.hot.worth, own], &[&self.traced.hot.live_off, off], value, line, place)
+        let hot = &self.traced.hot;
+        let [own, off] = self.entered.each_ref().map(|at| at.get(&(value, line)).map_or(&[][..], Vec::as_slice));
+        Self::next_by(&[hot.worth.get(value, line), own], &[hot.live_off.get(value, line), off], place)
     }
 
     /// The worth of `value` after instruction `i` of block `b`.
@@ -1155,14 +1152,14 @@ impl<'a> Planner<'a> {
     /// Whether anything reads the stack home of `value` from instruction `i` of block `b` on,
     /// along its line. See Note [Window liveness].
     fn home_read(&self, value: u32, b: usize, i: usize) -> bool {
-        self.traced.hot.home_reads.get(&(value, self.line(b, i))).is_some_and(|&last| last >= (self.places[b].1, 2 * i))
+        self.traced.hot.home_reads.get(value, self.line(b, i)).last().is_some_and(|&last| last >= (self.places[b].1, 2 * i))
     }
 
     /// The form the next op reading `value` in one form along block `b`'s trace from its start
     /// takes it in, if one does.
     fn next_form(&self, value: u32, b: usize) -> Option<bool> {
         let (t, k) = self.places[b];
-        let reads = self.traced.hot.forms.get(&(value, t))?;
+        let reads = self.traced.hot.forms.get(value, t);
         reads.get(reads.partition_point(|&(place, _)| place < (k, 0))).map(|&(_, unboxed)| unboxed)
     }
 
