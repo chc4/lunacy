@@ -1122,8 +1122,7 @@ impl<'a> Planner<'a> {
     /// Whether anything reads the stack home of `value` from instruction `i` of block `b` on,
     /// along its line. See Note [Window liveness].
     fn home_read(&self, value: u32, b: usize, i: usize) -> bool {
-        let reads = self.traced.hot.home_reads.get(&(value, self.line(b, i)));
-        reads.and_then(|at| at.last()).is_some_and(|&last| last >= (self.places[b].1, 2 * i))
+        self.traced.hot.home_reads.get(&(value, self.line(b, i))).is_some_and(|&last| last >= (self.places[b].1, 2 * i))
     }
 
     /// The form the next op reading `value` in one form along block `b`'s trace from its start

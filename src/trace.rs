@@ -354,9 +354,9 @@ pub struct HotPath {
     /// Where ops read each value along each line it is on in one form, as `live` has them, and
     /// whether unboxed.
     pub forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher>,
-    /// Where each value's stack home is read along each line it is on, as `live` has them. See
-    /// Note [Window liveness].
-    pub home_reads: HashMap<(u32, usize), Vec<(usize, usize)>, FxBuildHasher>,
+    /// The last place along each line it is on that each value's stack home is read, as `live`
+    /// has places. See Note [Window liveness].
+    pub home_reads: HashMap<(u32, usize), (usize, usize), FxBuildHasher>,
 }
 
 /// A run of events along which slots name values, one after another. See Note [Value numbering].
@@ -670,6 +670,14 @@ ascent::ascent! {
     // slot names at its start if it is live there or after along the block's trace. See Note
     // [Window liveness].
     relation live_at(u32, Line, (usize, usize));
+    // The last place along each line each value is live, live at an edge leaving it, and worth its
+    // register: whether it is anywhere after a place is whether its last place is.
+    lattice last_live(u32, Line, (usize, usize));
+    last_live(*value, *line, *at) <-- live_at(value, line, at);
+    lattice last_live_off(u32, Line, (usize, usize));
+    last_live_off(*value, *line, *at) <-- live_off(value, line, at);
+    lattice last_worth(u32, Line, (usize, usize));
+    last_worth(*value, *line, *at) <-- worth_at(value, line, at);
     // Where each value is worth its register along a line it is on, which holding it there saves a
     // load for: where a slot naming it is read; and where its line jumps into a cold path that
     // reads it.
@@ -690,9 +698,9 @@ ascent::ascent! {
     // there or after along its trace.
     relation live_into(BlockId, usize);
     live_into(*t, *slot) <-- entered_across(t), trace(tr, k, t), let line = Line::Trace(*tr), named(slot), let start = (*k, 0),
-        run(line, slot, from, value, ?Dual(to)), if *from <= start && start <= *to, live_at(value, line, at), if *at >= start;
+        run(line, slot, from, value, ?Dual(to)), if *from <= start && start <= *to, last_live(value, line, at), if *at >= start;
     live_into(*t, *slot) <-- entered_across(t), trace(tr, k, t), let line = Line::Trace(*tr), named(slot), let start = (*k, 0),
-        run(line, slot, from, value, ?Dual(to)), if *from <= start && start <= *to, live_off(value, line, at), if *at >= start;
+        run(line, slot, from, value, ?Dual(to)), if *from <= start && start <= *to, last_live_off(value, line, at), if *at >= start;
     live_off(*value, *line, (*k, *i)) <-- crossing(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         run(line, slot, from, value, ?Dual(to)), if *from <= (*k, *i) && (*k, *i) <= *to;
     live_at(*value, *line, (*k, *i)) <-- last_jump(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
@@ -706,11 +714,11 @@ ascent::ascent! {
     // A value a trace's jump hands on into its next block, which starts the slot with a value of
     // its own, is live and worth its register at the jump, or live at an edge leaving the line,
     // where that value is along the line after: the jump carries it on in its register.
-    live_at(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), new, _), live_at(new, line, later), if *later > *at,
+    live_at(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), new, _), last_live(new, line, later), if *later > *at,
         run(line, slot, from, old, ?Dual(to)), if *from <= *at && *at <= *to;
-    live_off(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), new, _), live_off(new, line, later), if *later > *at,
+    live_off(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), new, _), last_live_off(new, line, later), if *later > *at,
         run(line, slot, from, old, ?Dual(to)), if *from <= *at && *at <= *to;
-    worth_at(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), new, _), worth_at(new, line, later), if *later > *at,
+    worth_at(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), new, _), last_worth(new, line, later), if *later > *at,
         run(line, slot, from, old, ?Dual(to)), if *from <= *at && *at <= *to;
     // Where along its block's trace each back edge leaves it: at its jump, or at the jump into its
     // block's cold path, where the cold path's reads are.
@@ -732,8 +740,9 @@ ascent::ascent! {
     relation born_dead(u32);
     born_dead(*value) <-- kill(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi, let at = (*k, *i),
         begins(line, slot, from, value), if *from == at;
-    // Where each value's stack home is read along a line it is on. See Note [Window liveness].
-    relation home_read(u32, Line, (usize, usize));
+    // The last place along each line it is on that each value's stack home is read. See Note
+    // [Window liveness].
+    lattice home_read(u32, Line, (usize, usize));
     home_read(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
         run(line, slot, from, value, ?Dual(to)), if *from <= (*k, *i) && (*k, *i) <= *to;
     home_read(*value, *line, (*k, *i)) <-- reads_stack(b, i), span(line, b, k, lo, hi), if lo <= i && i < hi, named(slot),
@@ -998,7 +1007,12 @@ impl Region {
             }
             places
         };
-        let (live, worth, live_off, home_reads) = (placed(&program.live_at), placed(&program.worth_at), placed(&program.live_off), placed(&program.home_read));
+        let (live, worth, live_off) = (placed(&program.live_at), placed(&program.worth_at), placed(&program.live_off));
+        let mut home_reads: HashMap<(u32, usize), (usize, usize), FxBuildHasher> = HashMap::default();
+        for &(value, line, at) in &program.home_read {
+            let last = home_reads.entry((first_of[&value], line_of(&line))).or_insert(at);
+            *last = (*last).max(at);
+        }
         let mut forms: HashMap<(u32, usize), Vec<((usize, usize), bool)>, FxBuildHasher> = HashMap::default();
         for &(value, line, at, unboxed) in &program.read_form {
             forms.entry((first_of[&value], line_of(&line))).or_default().push((at, unboxed));
