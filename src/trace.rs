@@ -444,6 +444,12 @@ thread_local! {
     static NEXT_VALUE: Cell<u32> = const { Cell::new(0) };
 }
 
+/// The aggregate of where a value that begins at `from` ends along its line: its slot's first cut
+/// at or after `from`, else the line's last position `last`.
+fn cut_after<'a, Cuts: Iterator<Item = (&'a (usize, usize),)>>(from: (usize, usize), last: (usize, usize)) -> impl Fn(Cuts) -> std::option::IntoIter<(usize, usize)> {
+    move |cuts| Some(cuts.map(|(&at,)| at).filter(|&at| at >= from).min().unwrap_or(last)).into_iter()
+}
+
 /// A new value's number.
 fn fresh() -> u32 {
     NEXT_VALUE.with(|next| {
@@ -612,23 +618,22 @@ ascent::ascent! {
     // its last position: the slot's next cut, else the line's end. A trace's start or a cut begins
     // one, and a cold path starts with the value each slot names on its trace at its block's jump
     // into the next.
-    lattice run(Line, usize, (usize, usize), u32, Dual<(usize, usize)>);
-    run(*line, *slot, *from, *value, Dual(*last)) <-- begins(line, slot, from, value), bounds(line, _, last);
-    run(*line, *slot, *from, *value, Dual(*at)) <-- begins(line, slot, from, value), cut(line, slot, at), if at >= from;
-    run(Line::Cold(*b), *slot, (*k, *l), *value, Dual(*last)) <-- cold_from(b, slot, from), trace(t, k, b), limit(b, l),
-        begins(Line::Trace(*t), slot, from, value), bounds(Line::Cold(*b), _, last);
-    run(Line::Cold(*b), *slot, (*k, *l), *value, Dual(*at)) <-- cold_from(b, slot, from), trace(t, k, b), limit(b, l),
-        begins(Line::Trace(*t), slot, from, value), cut(Line::Cold(*b), slot, at), if *at >= (*k, *l);
+    relation run(Line, usize, (usize, usize), u32, (usize, usize));
+    run(*line, *slot, *from, *value, end) <-- begins(line, slot, from, value), bounds(line, _, last),
+        agg end = (cut_after(*from, *last))(at) in cut(line, slot, at);
+    run(cold, *slot, start, *value, end) <-- cold_from(b, slot, from), trace(t, k, b), limit(b, l),
+        begins(Line::Trace(*t), slot, from, value), let cold = Line::Cold(*b), let start = (*k, *l), bounds(cold, _, last),
+        agg end = (cut_after(start, *last))(at) in cut(cold, slot, at);
     // The values a copy joins, and those the slots of a class name at a block's start, are one,
     // known by the lowest of their numbers.
     lattice value(u32, Dual<u32>);
     value(*value, Dual(*value)) <-- begins(_, _, _, value);
     value(*ours, *first) <-- class(b, slot, class), trace(t, k, b), let line = Line::Trace(*t), let start = (*k, 0),
-        run(line, slot, f, ours, ?Dual(l)), if *f <= start && start <= *l, class(b, other, class), run(line, other, g, theirs, ?Dual(m)), if *g <= start && start <= *m,
+        run(line, slot, f, ours, l), if *f <= start && start <= *l, class(b, other, class), run(line, other, g, theirs, m), if *g <= start && start <= *m,
         value(theirs, first);
     relation joined(u32, u32);
     joined(*output, *input) <-- copy(b, i, from, to), span(line, b, k, lo, hi), if lo <= i && i < hi, run(line, to, (*k, *i), output, _),
-        let read = (*k, *i - 1), run(line, from, f, input, ?Dual(l)), if *f <= read && read <= *l;
+        let read = (*k, *i - 1), run(line, from, f, input, l), if *f <= read && read <= *l;
     // A block one jump enters, from inside the region alone, starts with the values its slots
     // name at the jump.
     relation entry(BlockId);
@@ -639,8 +644,8 @@ ascent::ascent! {
     relation entered_by(BlockId, BlockId);
     entered_by(*n, *b) <-- entered_once(n, b, _);
     joined(*ours, *theirs) <-- entered_once(n, b, i), named(slot), !shares(n, slot), trace(t, kn, n), let start = (*kn, 0),
-        run(Line::Trace(*t), slot, f, ours, ?Dual(l)), if *f <= start && start <= *l, span(line, b, k, lo, hi), if lo <= i && i < hi, let at = (*k, *i),
-        run(line, slot, g, theirs, ?Dual(m)), if *g <= at && at <= *m;
+        run(Line::Trace(*t), slot, f, ours, l), if *f <= start && start <= *l, span(line, b, k, lo, hi), if lo <= i && i < hi, let at = (*k, *i),
+        run(line, slot, g, theirs, m), if *g <= at && at <= *m;
     value(*output, *first) <-- joined(output, input), value(input, first);
     value(*input, *first) <-- joined(output, input), value(output, first);
     // The region's loops, by their back edges from latch to header. See Note [Loops].
@@ -722,24 +727,24 @@ ascent::ascent! {
     relation read_in(BlockId, usize, usize, bool);
     relation read_form(u32, Line, (usize, usize), bool);
     read_form(*value, *line, (*k, *i), *unboxed) <-- read_in(b, i, slot, unboxed), span(line, b, k, lo, hi), if lo <= i && i < hi,
-        run(line, slot, from, value, ?Dual(to)), if *from <= (*k, *i) && (*k, *i) <= *to;
+        run(line, slot, from, value, to), if *from <= (*k, *i) && (*k, *i) <= *to;
     worth_at(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
-        run(line, slot, from, value, ?Dual(to)), if *from <= (*k, *i) && (*k, *i) <= *to;
+        run(line, slot, from, value, to), if *from <= (*k, *i) && (*k, *i) <= *to;
     live_at(*value, *line, (*k, *i)) <-- dirty_at(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
-        run(line, slot, from, value, ?Dual(to)), if *from <= (*k, *i) && (*k, *i) <= *to, !born_dead(value);
+        run(line, slot, from, value, to), if *from <= (*k, *i) && (*k, *i) <= *to, !born_dead(value);
     // The slots whose values at the start of a block an edge from another trace enters are live
     // there or after along its trace.
     relation live_into(BlockId, usize);
     live_into(*t, *slot) <-- entered_across(t), trace(tr, k, t), let line = Line::Trace(*tr), named(slot), let start = (*k, 0),
-        run(line, slot, from, value, ?Dual(to)), if *from <= start && start <= *to, last_live(value, line, at), if *at >= start;
+        run(line, slot, from, value, to), if *from <= start && start <= *to, last_live(value, line, at), if *at >= start;
     live_into(*t, *slot) <-- entered_across(t), trace(tr, k, t), let line = Line::Trace(*tr), named(slot), let start = (*k, 0),
-        run(line, slot, from, value, ?Dual(to)), if *from <= start && start <= *to, last_live_off(value, line, at), if *at >= start;
+        run(line, slot, from, value, to), if *from <= start && start <= *to, last_live_off(value, line, at), if *at >= start;
     live_off(*value, *line, (*k, *i)) <-- crossing(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
-        run(line, slot, from, value, ?Dual(to)), if *from <= (*k, *i) && (*k, *i) <= *to;
+        run(line, slot, from, value, to), if *from <= (*k, *i) && (*k, *i) <= *to;
     live_at(*value, *line, (*k, *i)) <-- last_jump(b, i, t), live_into(t, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
-        run(line, slot, from, value, ?Dual(to)), if *from <= (*k, *i) && (*k, *i) <= *to;
+        run(line, slot, from, value, to), if *from <= (*k, *i) && (*k, *i) <= *to;
     live_off(*value, *line, (*k, *i)) <-- exit(b, i, slots), for slot in slots.iter(), span(line, b, k, lo, hi), if lo <= i && i < hi,
-        run(line, slot, from, value, ?Dual(to)), if *from <= (*k, *i) && (*k, *i) <= *to;
+        run(line, slot, from, value, to), if *from <= (*k, *i) && (*k, *i) <= *to;
     live_at(*value, line, (*k, *e)) <-- run(cold, _, from, value, _), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
         live_at(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
     worth_at(*value, line, (*k, *e)) <-- run(cold, _, from, value, _), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
@@ -748,11 +753,11 @@ ascent::ascent! {
     // its own, is live and worth its register at the jump, or live at an edge leaving the line,
     // where that value is along the line after: the jump carries it on in its register.
     live_at(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), new, _), last_live(new, line, later), if *later > *at,
-        run(line, slot, from, old, ?Dual(to)), if *from <= *at && *at <= *to;
+        run(line, slot, from, old, to), if *from <= *at && *at <= *to;
     live_off(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), new, _), last_live_off(new, line, later), if *later > *at,
-        run(line, slot, from, old, ?Dual(to)), if *from <= *at && *at <= *to;
+        run(line, slot, from, old, to), if *from <= *at && *at <= *to;
     worth_at(*old, *line, *at) <-- handed(line, slot, at), run(line, slot, (at.0, at.1 + 1), new, _), last_worth(new, line, later), if *later > *at,
-        run(line, slot, from, old, ?Dual(to)), if *from <= *at && *at <= *to;
+        run(line, slot, from, old, to), if *from <= *at && *at <= *to;
     // Where along its block's trace each back edge leaves it: at its jump, or at the jump into its
     // block's cold path, where the cold path's reads are.
     relation back_at(BlockId, usize, (usize, usize));
@@ -767,7 +772,7 @@ ascent::ascent! {
         if *r >= (*kh, 0);
     loop_read(*h, *ours) <-- back_at(h, t, at), trace(th, kh, h), if th != t || (*kh, 0) > *at, worth_at(value, Line::Trace(*t), r), if *r <= *at,
         run(Line::Trace(*t), slot, (0, 0), value, _), observed(h, seen), if seen.contains(*slot), let start = (*kh, 0),
-        run(Line::Trace(*th), slot, f, ours, ?Dual(l)), if *f <= start && start <= *l;
+        run(Line::Trace(*th), slot, f, ours, l), if *f <= start && start <= *l;
 
     // The values a kill begins, which are never live.
     relation born_dead(u32);
@@ -777,11 +782,11 @@ ascent::ascent! {
     // [Window liveness].
     lattice home_read(u32, Line, (usize, usize));
     home_read(*value, *line, (*k, *i)) <-- read(b, i, slot), span(line, b, k, lo, hi), if lo <= i && i < hi,
-        run(line, slot, from, value, ?Dual(to)), if *from <= (*k, *i) && (*k, *i) <= *to;
+        run(line, slot, from, value, to), if *from <= (*k, *i) && (*k, *i) <= *to;
     home_read(*value, *line, (*k, *i)) <-- reads_stack(b, i), span(line, b, k, lo, hi), if lo <= i && i < hi, named(slot),
-        run(line, slot, from, value, ?Dual(to)), if *from <= (*k, *i) && (*k, *i) <= *to, !born_dead(value);
+        run(line, slot, from, value, to), if *from <= (*k, *i) && (*k, *i) <= *to, !born_dead(value);
     home_read(*value, *line, (*k, *i)) <-- jump(b, i, t), observed(t, seen), span(line, b, k, lo, hi), if lo <= i && i < hi,
-        named(slot), if seen.contains(*slot), run(line, slot, from, value, ?Dual(to)), if *from <= (*k, *i) && (*k, *i) <= *to;
+        named(slot), if seen.contains(*slot), run(line, slot, from, value, to), if *from <= (*k, *i) && (*k, *i) <= *to;
     home_read(*value, line, (*k, *e)) <-- run(cold, _, from, value, _), if let Line::Cold(b) = cold, bounds(cold, first, _), if from == first,
         home_read(value, cold, _), trace(t, k, b), end(b, e), let line = Line::Trace(*t);
 }
@@ -1020,7 +1025,7 @@ impl Region {
         }
         let mut runs: HashSet<(BlockId, usize, usize), FxBuildHasher> = HashSet::default();
         let mut numbers = vec![Vec::new(); n];
-        for &(line, slot, from, value, Dual(to)) in &program.run {
+        for &(line, slot, from, value, to) in &program.run {
             for k in from.0..=to.0 {
                 let (b, lo, hi) = spans[&(line, k)];
                 let start = if from.0 == k { from.1 } else { lo };
